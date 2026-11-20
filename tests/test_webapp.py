@@ -2511,7 +2511,10 @@ class DashboardThemeTest(unittest.TestCase):
         self.assertIn("main>.task-board-block{grid-area:2 / 1;margin:0;min-height:0;overflow:auto;scrollbar-width:none}", PAGE_SOURCE)
         self.assertIn("main>.task-board-block::-webkit-scrollbar{display:none}", PAGE_SOURCE)
         # 对话区只占左栏底行，右沿跟待办摘要对齐，不横跨到地图底下。
-        self.assertIn("main>#agent-dock{grid-area:3 / 1;align-self:stretch;position:relative;width:100%;max-width:none;margin:0;min-height:0;overflow:hidden;z-index:5}", PAGE_SOURCE)
+        # 待机时收成 120px 贴住栏底，展开时高度跟内容走（align-self:end + height:100%），
+        # 地图与面板的底边不动——stretch 那版会把待机条拉满整行。
+        self.assertIn("main>#agent-dock{grid-area:3 / 1;align-self:end;position:relative;width:100%;max-width:none;height:100%;margin:0;min-height:0;overflow:hidden;z-index:5}", PAGE_SOURCE)
+        self.assertIn("main>#agent-dock[data-state=idle]{height:calc(120px * var(--ui-scale));max-height:100%}", PAGE_SOURCE)
         self.assertNotIn("grid-area:3 / 1 / 4 / 3", PAGE_SOURCE)
         # 「待办 N」是绝对定位压在对话条上的，两栏里正好盖住输入提示，待机时藏掉。
         self.assertNotIn("main>#agent-dock[data-state=idle] .agent-count{display:none}", PAGE_SOURCE)
@@ -2546,7 +2549,8 @@ class DashboardThemeTest(unittest.TestCase):
         self.assertIn("main>.task-board-block .timeline-cards .task{", PAGE_SOURCE)
         self.assertIn("display:flex;flex-direction:row;align-items:flex-start;justify-content:space-between;", PAGE_SOURCE)
         self.assertIn("flex:0 0 auto;", PAGE_SOURCE)
-        self.assertIn("width:100%;min-width:0;max-width:none;padding:var(--space-3) var(--space-4);", PAGE_SOURCE)
+        # min-height:88px 是这一版补的：卡片被挤到 84 高时悬停区露不出来（浏览器用例钉的是 88）。
+        self.assertIn("width:100%;min-width:0;max-width:none;min-height:88px;padding:var(--space-3) var(--space-4);", PAGE_SOURCE)
 
     def test_map_mode_bar_hides_when_the_map_is_a_strip(self) -> None:
         # 地图退成扁带（唤醒对话后 132 像素那种）就没有画布了，那排底图按钮和「＋地点」

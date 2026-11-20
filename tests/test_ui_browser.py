@@ -2725,6 +2725,13 @@ class QrViewportBrowserTest(unittest.TestCase):
                     context.route("**/api/setup/status*", lambda route: route.fulfill(
                         status=200, content_type="application/json",
                         body=json.dumps({"ok": True, "platforms": {}})))
+                    # 公告卡也是 sticky，而且由页面自己异步拉（/api/announcements，服务端还会
+                    # 顺带去 GitHub 取一次）。它落在这 15 张中间时，被挤掉的是谁、什么时候退场
+                    # 都不再由用例决定——门禁上就数出过 12 张用例卡 + 3 张公告 = 15。
+                    # 这一条要的是淘汰循环本身，公告也钉成空。
+                    context.route("**/api/announcements*", lambda route: route.fulfill(
+                        status=200, content_type="application/json",
+                        body=json.dumps({"ok": True, "items": []})))
                     open_authed_page(context, page, self.base, TOKEN)
                     page.set_default_timeout(15000)
                     page.wait_for_selector("#announce-bell", state="visible", timeout=15000)
