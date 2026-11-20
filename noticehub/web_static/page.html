@@ -2186,7 +2186,7 @@ html[data-theme=dark] .journey-step[data-state=current]{background:var(--paper-s
    板子那一条必须是 column：留在行向 flex 里，车道按内容取宽，一张长 chip 的卡
    就能把整列撑到 1197 宽（390 实测），右侧全被推出屏幕。 */
   main>.task-board-block .timeline-board{
-    display:flex;flex-direction:column;gap:var(--space-3);overflow:visible;width:100%;padding-top:0;
+    display:flex;flex-direction:column;gap:var(--space-3);overflow:visible;width:100%;padding-top:2px;
     -webkit-mask-image:none;mask-image:none;
   }
   /* 左列是色条，右列是这一天的卡片。色条宽度写死 8px：JS 仍按旧车道把
@@ -2212,7 +2212,7 @@ html[data-theme=dark] .journey-step[data-state=current]{background:var(--paper-s
     /* 基线那条车规给的是 flex:0 0 240px，在纵向列表里它成了「每张卡固定 240 高」，
        必须显式改回按内容走，否则卡片高矮由这条旧基线决定，跟里面写了多少无关。 */
     flex:0 0 auto;
-    width:100%;min-width:0;max-width:none;padding:var(--space-3) var(--space-4);
+    width:100%;min-width:0;max-width:none;min-height:88px;padding:var(--space-3) var(--space-4);
     gap:var(--space-2) var(--space-4);
   }
   main>.task-board-block .timeline-cards .task .body{flex:1 1 auto;min-width:0}
@@ -2242,12 +2242,13 @@ html[data-theme=dark] .journey-step[data-state=current]{background:var(--paper-s
   main>.task-board-block .timeline-cards .task .confidence{grid-area:conf}
   main>.task-board-block .timeline-cards .task .acts{
     display:flex;flex:none;flex-wrap:wrap;justify-content:flex-end;gap:var(--space-2);
-    width:auto;margin:0;padding-top:0;
+    width:auto;min-width:0;max-width:100%;margin:0;padding-top:0;
   }
 @media(min-width:1100px){
   /* 对话区只占左栏底下那五分之二，左右沿跟上面的待办摘要对齐。
      待机时输入框居中，点一下才把记录区展开、输入框移到底部。 */
-  main>#agent-dock{grid-area:3 / 1;align-self:stretch;position:relative;width:100%;max-width:none;margin:0;min-height:0;overflow:hidden;z-index:5}
+  main>#agent-dock{grid-area:3 / 1;align-self:end;position:relative;width:100%;max-width:none;height:100%;margin:0;min-height:0;overflow:hidden;z-index:5}
+  main>#agent-dock[data-state=idle]{height:calc(120px * var(--ui-scale));max-height:100%}
   /* 右栏跨全部三行，接到页面底：地图定高，行程列表吃掉下面多出来的高度。
      基线给 .trip-stage 写了 width:calc(100% - 2 * var(--gutter)) + margin-inline:auto，
      那是给整页居中的；右栏里再减一次边距，地图只剩 336 宽，右边空出 64 像素。 */

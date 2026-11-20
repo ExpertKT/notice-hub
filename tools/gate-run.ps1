@@ -218,7 +218,7 @@ try {
             round   = $Round
             when    = (Get-Date -Format 'yyyy-MM-dd HH:mm:ss')
         }
-        # --- 带上历史轮次：钩子只看这一轮是否绿，history 留给事后对账，不参与放行 ---
+        # --- 带上历史轮次：钩子要「同一产品树连续两轮都绿」才放行，history 是判据的一部分 ---
         # 旧的整份记录降级成 history 的第一条，history 本身一起带过来，只留最近 3 轮。
         $recPath = Join-Path $gateDir 'last-full.json'
         $history = @()
