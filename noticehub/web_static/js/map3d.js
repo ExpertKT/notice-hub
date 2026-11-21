@@ -636,19 +636,47 @@ function aim(state, dist) {
   state.camera.updateMatrixWorld();
 }
 
+// 控件压住的那几条边不要用：两侧工具条、下沿署名各顶掉一条，取景按「中间这块」算。
+// 1280 右栏最窄时画布只有 458×338，两侧各占五十来像素，楼名投影落进去就只能整块藏掉
+// （立德楼、立言楼就是这么没的）——取景缩一圈，楼一间都不用少。
+function reservedPad(state) {
+  var pad = { l: 0, r: 0, t: 0, b: 8 };
+  if (!state.host || !state.host.parentNode) return pad;
+  var hostBox = state.host.getBoundingClientRect();
+  if (!hostBox.width || !hostBox.height) return pad;
+  state.host.parentNode.querySelectorAll('.map-modes,.map-tools,.trip-map-note,.map-here-marker').forEach(function (tool) {
+    var rect = tool.getBoundingClientRect();
+    if (!rect.width || !rect.height) return;
+    var left = rect.left - hostBox.left;
+    var right = rect.right - hostBox.left;
+    var top = rect.top - hostBox.top;
+    var bottom = rect.bottom - hostBox.top;
+    // 只有贴边的一条算边；横穿画面中间的（比如整个遮罩）不该把图挤成一条缝。
+    if (left < hostBox.width * 0.25 && right < hostBox.width * 0.5) pad.l = Math.max(pad.l, right);
+    else if (right > hostBox.width * 0.75 && left > hostBox.width * 0.5) pad.r = Math.max(pad.r, hostBox.width - left);
+    else if (top < hostBox.height * 0.25 && bottom < hostBox.height * 0.5) pad.t = Math.max(pad.t, bottom);
+    else if (bottom > hostBox.height - 6) pad.b = Math.max(pad.b, hostBox.height - top);
+  });
+  return pad;
+}
+
 // 需要多远才刚好装下：按同一方向摆相机，把取景点的 NDC 投影算出来，乘回去就是距离。
 // 一轮不够——透视下近处的楼长得比远处快，按远处量出的尺寸缩回来，近端会顶出画框
 // （东侧那栋被面板右界切掉半边就是这么来的）。拿同一个式子迭代到收敛，装的就是真的那圈。
+// 控件占掉的边按 NDC 折成可用范围，装的是中间那块，不是整张画布。
 function distanceFor(state) {
   var dist = state.reach * 2.5;
+  var pad = state.pad || { l: 0, r: 0, t: 0, b: 8 };
+  var allowX = Math.max(state.W - pad.l - pad.r, state.W * 0.4) / state.W;
+  var allowY = Math.max(state.Hh - pad.t - pad.b, state.Hh * 0.4) / state.Hh;
   var v = new THREE.Vector3();
   for (var pass = 0; pass < 3; pass += 1) {
     aim(state, dist);
     var m = 0;
     state.fitPts.forEach(function (p) {
       v.copy(p).project(state.camera);
-      if (Math.abs(v.x) > m) m = Math.abs(v.x);
-      if (Math.abs(v.y) > m) m = Math.abs(v.y);
+      if (Math.abs(v.x) / allowX > m) m = Math.abs(v.x) / allowX;
+      if (Math.abs(v.y) / allowY > m) m = Math.abs(v.y) / allowY;
     });
     if (!(m > 0)) return dist;
     // 1.1 留一圈呼吸：楼名是贴着楼顶往上写的，装太满字会顶出画框。
@@ -659,6 +687,7 @@ function distanceFor(state) {
 
 function paint(state) {
   // 「刚好装下」那圈距离是基准，缩放是在它上面乘除：拉到哪儿、窗口多大都还是同一张图。
+  state.pad = reservedPad(state);
   aim(state, distanceFor(state) / state.zoom);
   state.renderer.render(state.scene, state.camera);
   // 缩放分层：远只写路线上的楼，中加认路的几栋，近才全写。名字本身是 HTML，永远不糊。
