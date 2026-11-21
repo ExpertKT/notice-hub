@@ -75,6 +75,8 @@ _SYSTEM = (
     "对不上唯一一条时不要调用，在 say 里问是哪一条。"
     "rename 的新标题必须是用户说过的字；自己编的标题会被拒，用户没说改名就不要 rename。"
     "用户只是问今天怎么走、哪一趟去哪，自己没说换地方时直接调 day_plan，不要调 here。"
+    "算钱、查知识、闲聊这类不是待办的事，say 里说做不了就够了，不要 create 一件假装记下的待办。"
+    "create 的 summary 只能用用户这句话里有的字，凭空编的会被拒。"
     "没写进表就不要说已经记下、已经记、已经改好——工具没返回成功就一个字都不能说成功。"
 )
 _RETRY = (
@@ -451,6 +453,14 @@ def _run_call(
             # 模型偶尔发裸 {"name":"create"}：摘要本来就该保留用户原话，空的时候退回原话当标题，
             # 否则会抛「请填写待办内容」，什么都没建，界面却已经说了「已记」。
             summary = str(call.get("summary") or "").strip() or str(user_text or "").strip()
+            # 实测踩过：用户只说了「嗯」，模型拿上一轮的班费问题建了一件待办。新建只许照着
+            # 用户这一句建——两个字都对不上就是它自己编的，一个字都不写库。
+            if summary and not _title_from_user(summary, user_text):
+                return {
+                    "ok": False,
+                    "changed": False,
+                    "detail": "没记：这句话里没有要办的事，想记哪件说一遍。",
+                }
             result = create_task(store, summary, _coerce_deadline(call.get("deadline")))
             return {"ok": True, "changed": True, "id": result.get("task_id"), "detail": "已新建「%s」" % result.get("summary")}
         if name == "rename":

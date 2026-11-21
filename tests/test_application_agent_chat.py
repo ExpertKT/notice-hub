@@ -222,6 +222,19 @@ class AgentChatTurnTest(unittest.TestCase):
         self.assertEqual(result['say'], call['detail'])
         self.assertFalse(result['changed'])
 
+    def test_create_with_a_summary_the_user_never_said_does_not_write(self) -> None:
+        # 实测踩过：用户只说了「嗯」，模型拿上一轮的班费问题建了一件待办。
+        result = chat_turn(
+            self.store, self.settings, "session1234", "嗯",
+            poster=lambda messages: _reply(
+                "好的，已添加待办「算班费」",
+                [{"name": "create", "summary": "帮我把这个月的班费算一下"}],
+            ),
+        )
+        self.assertFalse(result["changed"])
+        self.assertEqual(self.store.list_tasks(), [])
+        self.assertIn("没记", result["say"])
+
     def test_here_without_a_place_uses_the_building_named_in_the_sentence(self) -> None:
         # 实测踩过：用户说了「我在博雅居」，模型还是把 place 发成空的，
         # 工具报错、回复回头问用户在哪儿——用户上一句刚说完。

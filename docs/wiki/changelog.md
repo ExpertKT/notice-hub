@@ -5,6 +5,7 @@
 最新版本看代码里的 `noticehub/version.py`。发版时把「未发布」整理成新的一节。
 
 ## 未发布
+- 新建待办也守同一条线：模型的 summary 只能用你这句话里有的字。实测出现过你说一句「嗯」，它拿上一轮聊的班费建了一件待办——现在这种凭空编的不写库，回你「没记：这句话里没有要办的事」。算钱、查知识、闲聊也提示模型别再 create 一件假装记下。`test_create_with_a_summary_the_user_never_said_does_not_write` 锁着。
 - 说「我在博雅居」时，模型偶尔仍然把「在哪」这个参数漏成空的，助手就报错、回头再问你一遍你在哪——你上一句刚说完。现在这句话里认得出楼名就直接用；认不出（比如你只是在问第一趟去哪）才回一句问你在哪。`tests/test_application_agent_chat.py` 的 `test_here_without_a_place_uses_the_building_named_in_the_sentence` 与 `..._still_asks` 锁着这两种。另外提示词里加了一句：只问今天怎么走、自己没说换地方时用 day_plan，不要调 here。
 - 让你改某一件事时，模型偶尔会把「是哪一件」这个参数漏成空的，回你一句「没有标题里含「」的待办」——什么都没改，也没说为什么。现在漏了参数就回到你那句话里找：恰好只对得上一件就跟上照做，对上好几件就列出来问，一件都对不上才说没找到。`tests/test_application_agent_chat.py` 的 `test_blank_task_id_falls_back_to_the_title_in_the_sentence` 与 `..._with_two_named_tasks_does_not_write` 锁着这两条。
 - 让它改标题时，它偶尔会自己编一个标题就写进库里。实测那一句「帮我把这个月的班费算一下」，它把「算这个月的班费」改名成「交班会材料」——答非所问，还把用户的事改掉了。现在改名只照着用户这句话改：新标题里连着的两个字在这句话里一处都找不到，就一个字节都不写库，改成问一句「想改成什么，说一遍我再改」。`tests/test_application_agent_chat.py::test_rename_with_a_title_the_user_never_said_does_not_write` 锁着这条失败路径。
