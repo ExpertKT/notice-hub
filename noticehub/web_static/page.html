@@ -498,8 +498,6 @@ body[data-tab]:not([data-tab=tasks]) .trip-stage{display:none}
    工具栏被吃掉、切不回自绘就是这个原因。抬到 z-index:2 让工具栏始终浮在底图之上。 */
 .map-modes{order:-1;position:relative;z-index:2;display:flex;flex-wrap:wrap;align-items:center;gap:1px;flex:none;
   padding:4px 6px;background:var(--paper-raise);border-bottom:1px solid var(--line)}
-/* 底图四档和「沿路/直线」两档挤在一条里，中间的竖线说明这是两组开关。 */
-.map-modes-gap{width:1px;align-self:stretch;margin:2px 3px;background:var(--line)}
 /* 内边距 4px 而不是 7px：四档全放出来后这条要装 4 + 2 个开关、一个下拉、一个 ＋地点，
    右栏只有 398 宽，多 3px 就顶成第二排，把画布从 243 压到 211（3D 那层差点掉进扁带档）。 */
 .map-modes button{min-height:30px;padding:0 4px;font-family:inherit;font-size:var(--fs-1);line-height:1;
@@ -2231,7 +2229,7 @@ html[data-theme=dark] .journey-step[data-state=current]{background:var(--paper-s
 @keyframes rail-in{from{opacity:0;transform:translateX(16px)}to{opacity:1;transform:none}}
 @media(min-width:1100px){
   body:not([data-tab]) main,body[data-tab=tasks] main{
-    display:grid;grid-template-columns:minmax(0,1fr) 460px;grid-template-rows:auto minmax(0,1fr) minmax(0,40%);
+    display:grid;grid-template-columns:minmax(0,1fr) 460px;grid-template-rows:auto minmax(0,1fr) auto;
     column-gap:var(--space-5);row-gap:var(--space-5);align-content:start;padding-inline:var(--gutter);
     /* 最下面一行占整页高度的五分之二。左边是对话区，右边交给地图那一栏。 */
     position:relative;
@@ -2240,7 +2238,7 @@ html[data-theme=dark] .journey-step[data-state=current]{background:var(--paper-s
   main>#overview{grid-area:1 / 1;width:100%;max-width:none;margin:0}
   /* 板子自己滚的时候，那条竖滚动条会占掉 15px，卡片右沿就比上面的概览卡窄一截
      （实测概览 647、卡片 638）。滚动条收起来，两块用同一个宽度，底边那只渐隐就是「下面还有」。 */
-  main>.task-board-block{grid-area:2 / 1;margin:0;min-height:0;height:100%;overflow:auto;scrollbar-width:none}
+  main>.task-board-block{grid-area:2 / 1;margin:0;min-height:0;overflow:auto;scrollbar-width:none}
   main>.task-board-block::-webkit-scrollbar{display:none}
   /* 三列等宽、每列的卡片竖排：以前车道按内容抢宽度（实测 369.5 / 115.8 / 272.7），
      同一排里卡片也就 115.8 和 85.6 两种宽，标题折成五六行。现在一列一个宽度，
@@ -2322,6 +2320,14 @@ html[data-theme=dark] .journey-step[data-state=current]{background:var(--paper-s
      待机时输入框居中，点一下才把记录区展开、输入框移到底部。 */
   main>#agent-dock{grid-area:3 / 1;align-self:end;position:relative;width:100%;max-width:none;height:100%;margin:0;min-height:0;overflow:hidden;z-index:5}
   main>#agent-dock[data-state=idle]{height:calc(120px * var(--ui-scale));max-height:100%}
+  /* 第 3 行默认收缩成内容高（待机时就是那条 120px 输入条），左栏棋盘才吃得到第 2 行整行；
+     唤醒对话后才把这一行放开到 40% 上限，让记录区有地方长，又不会把棋盘压没。 */
+  main:has(#agent-dock[data-state=awake]){grid-template-rows:auto minmax(0,1fr) minmax(0,40%)}
+  /* 待机时计数跟输入框排成一行（跟 390 一个路子）：计数当左边的小标签，
+     输入框 flex:1 一路铺到麦克风前，别再让 form 缩到 70%、左半边空着难看。 */
+  main>#agent-dock[data-state=idle]{flex-direction:row;align-items:center;justify-content:flex-start;gap:var(--space-2)}
+  main>#agent-dock[data-state=idle] .agent-count{width:auto;flex:none;align-self:center;padding:0 0 0 var(--space-4);white-space:nowrap}
+  main>#agent-dock[data-state=idle] .agent-form{flex:1 1 auto;width:auto;min-width:0;padding:0 var(--space-4) 0 0}
   /* 右栏跨全部三行，接到页面底：地图定高，行程列表吃掉下面多出来的高度。
      基线给 .trip-stage 写了 width:calc(100% - 2 * var(--gutter)) + margin-inline:auto，
      那是给整页居中的；右栏里再减一次边距，地图只剩 336 宽，右边空出 64 像素。 */

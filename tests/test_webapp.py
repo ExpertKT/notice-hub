@@ -1521,8 +1521,6 @@ class DashboardThemeTest(unittest.TestCase):
         self.assertIn("if (lineMode() === 'road' && trip.line && trip.line.length >= 2) return trip.line;", page,
                       "没有折线时要退回直连，不能因为缺数据就不画路线")
         self.assertIn("var line = trip && trip.line;", map3d)
-        self.assertIn(".map-modes-gap{width:1px;align-self:stretch;margin:2px 3px;background:var(--line)}",
-                      PAGE_SOURCE, "两组开关之间要有一道竖线，否则六个按钮看着像一排并列的底图")
 
     def test_map_here_picker_and_visible_start(self) -> None:
         """「我在哪」能在地图上标，标完起点从这儿算；起点在图上要看得见。
@@ -2511,7 +2509,9 @@ class DashboardThemeTest(unittest.TestCase):
         # 对话拉开 = 盖上来：dock 绝对定位贴着待机那条的底边，行高留成待机条的 70。
         # 以前是把它搬到左列 + 压扁地图 + 收起待办，一次点击重排三处，输入框从指针底下挪走，
         # 真实点击永远醒不过来——所以这里锁「不重排」。
-        self.assertIn("grid-template-rows:auto minmax(0,1fr) minmax(0,40%)", PAGE_SOURCE)
+        self.assertIn("grid-template-rows:auto minmax(0,1fr) auto", PAGE_SOURCE)
+        # 第 3 行只在唤醒对话时才放开到 40% 上限；待机时收缩成内容高，棋盘才吃得到整行。
+        self.assertIn("main:has(#agent-dock[data-state=awake]){grid-template-rows:auto minmax(0,1fr) minmax(0,40%)}", PAGE_SOURCE)
         self.assertNotIn("grid-template-rows:auto minmax(0,1fr) 70px", PAGE_SOURCE)
         self.assertNotIn("position:absolute;left:0;right:0;bottom:0;height:auto;max-height:min(62vh,540px)", PAGE_SOURCE)
         self.assertIn(".agent-dock[data-state=idle] .agent-form{width:min(480px,70%)", PAGE_SOURCE)
@@ -2519,8 +2519,9 @@ class DashboardThemeTest(unittest.TestCase):
         # 高度跟内容走：写死 540 的时候，只有一句回复的对话里 400 多像素是白的（1280 实测）。
         self.assertNotIn("main>#agent-dock[data-state=awake] .agent-log{min-height:96px}", PAGE_SOURCE)
         # 板子自己滚，那条滚动条会吃掉 15px，卡片右沿比概览卡窄一截；收起来两块同宽。
-        # height:100% 让它吃满网格那一行（1fr），否则左栏只铺到第 3.5 张卡、底下留一大片空白。
-        self.assertIn("main>.task-board-block{grid-area:2 / 1;margin:0;min-height:0;height:100%;overflow:auto;scrollbar-width:none}", PAGE_SOURCE)
+        # 棋盘是 grid 第 2 行的唯一滚动容器：grid-area 钉在第 2 行 + overflow:auto 自己滚。
+        # 吃满整行靠的是第 3 行待机时收缩成内容高（上面那条 grid-template-rows），不是 height:100%。
+        self.assertIn("main>.task-board-block{grid-area:2 / 1;margin:0;min-height:0;overflow:auto;scrollbar-width:none}", PAGE_SOURCE)
         self.assertIn("main>.task-board-block::-webkit-scrollbar{display:none}", PAGE_SOURCE)
         # 对话区只占左栏底行，右沿跟待办摘要对齐，不横跨到地图底下。
         # 待机时收成 120px 贴住栏底，展开时高度跟内容走（align-self:end + height:100%），
