@@ -73,6 +73,7 @@ _SYSTEM = (
     "来源是群、状态还是 open 的，用户说删，用 dismiss，不要 delete。"
     "delete 和 clear_finished 第一次不要带 confirm。等用户同意后，下一句再对同一个操作带 confirm true。"
     "对不上唯一一条时不要调用，在 say 里问是哪一条。"
+    "rename 的新标题必须是用户说过的字；自己编的标题会被拒，用户没说改名就不要 rename。"
     "没写进表就不要说已经记下、已经记、已经改好——工具没返回成功就一个字都不能说成功。"
 )
 _RETRY = (
@@ -446,6 +447,17 @@ def _run_call(
             result = create_task(store, summary, _coerce_deadline(call.get("deadline")))
             return {"ok": True, "changed": True, "id": result.get("task_id"), "detail": "已新建「%s」" % result.get("summary")}
         if name == "rename":
+            summary = str(call.get("summary") or "")
+            # 实测踩过：让用户「算这个月的班费」，模型把「算这个月的班费」改名成「交班会材料」——
+            # 用户那句话里根本没有这个新标题，是模型自己编的。改名只许照着用户的话改，编的一个字都不写库。
+            if not _title_from_user(summary, user_text):
+                return {
+                    "ok": False,
+                    "changed": False,
+                    "detail": "没改成：这句话里没有「%s」，怕改错一件。想改成什么，说一遍我再改。" % (
+                        summary or "（空标题）",
+                    ),
+                }
             task_id, error = _resolve(store, call.get("task_id"), reopen=False)
             if error:
                 return {"ok": False, "changed": False, "detail": error}
@@ -556,6 +568,15 @@ def _resolve(store: Any, raw: Any, *, reopen: bool) -> tuple[int | None, str]:
         return None, "没有标题里含「%s」的待办" % text
     titles = "、".join(str(task.get("summary") or "") for task in hits[:6])
     return None, "有 %d 条：%s。再说全一点。" % (len(hits), titles)
+
+
+def _title_from_user(title: str, user_text: str) -> bool:
+    """新标题能不能在用户这句话里找到：连着的两个字一处都没有，就不是用户在改名，是模型编的。"""
+    text = "".join(str(user_text or "").split())
+    name = "".join(str(title or "").split())
+    if not name:
+        return False
+    return any(name[i:i + 2] in text for i in range(max(1, len(name) - 1)))
 
 
 def _resolve_for_place(store: Any, call: dict[str, Any]) -> tuple[int | None, str]:

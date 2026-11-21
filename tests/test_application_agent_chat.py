@@ -817,6 +817,19 @@ class AgentChatTurnTest(unittest.TestCase):
         self.assertTrue(result["changed"])
         self.assertEqual(self.store.get_task(task_id)["summary"], "去立德楼见学长")
 
+    def test_rename_with_a_title_the_user_never_said_does_not_write(self) -> None:
+        # 实测过的那一条：用户让算班费，模型把「算这个月的班费」改名成「交班会材料」，
+        # 用户这句话里没有「班会材料」几个字——编出来的标题一个字都不许写库。
+        task_id = self.store.upsert_task(task_key="manual:fee", summary="算这个月的班费", source="manual", status="open")
+        result = chat_turn(
+            self.store, self.settings, "session1234", "帮我把这个月的班费算一下",
+            poster=lambda messages: _reply("改好了", [{"name": "rename", "task_id": str(task_id), "summary": "交班会材料"}]),
+        )
+        self.assertFalse(result["changed"])
+        self.assertEqual(self.store.get_task(task_id)["summary"], "算这个月的班费")
+        self.assertIn("没改成", result["say"])
+        self.assertNotIn("改好了", result["say"])
+
     def test_open_group_task_is_not_deleted(self) -> None:
         task_id = self.store.upsert_task(task_key="digest:group", summary="劳动课", source="qq", status="open")
         seen = []
