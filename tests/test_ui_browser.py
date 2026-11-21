@@ -941,7 +941,16 @@ class QrViewportBrowserTest(unittest.TestCase):
                         "() => document.getElementById('tasks-clear-done').textContent.indexOf('确认清空') === 0",
                         timeout=5000)
                     self.assertEqual(posts, [], "第一次点就发请求了，两段式确认被破坏：%s" % posts)
-                    self.assertIn("4 秒内再点一次", page.inner_text("#tasks-clear-done"))
+                    self.assertIn("再点一次生效", page.inner_text("#tasks-clear-done"))
+                    # 四秒内没点第二下要自己退回常态，否则按钮永远停在「确认清空？」。
+                    page.wait_for_function(
+                        "() => document.getElementById('tasks-clear-done').textContent === '清空已完成'",
+                        timeout=6000)
+                    self.assertEqual(posts, [], "退回常态时也发请求了：%s" % posts)
+                    page.click("#tasks-clear-done")
+                    page.wait_for_function(
+                        "() => document.getElementById('tasks-clear-done').textContent.indexOf('确认清空') === 0",
+                        timeout=5000)
                     # 第二次点才真清。
                     page.click("#tasks-clear-done")
                     page.wait_for_function(
@@ -1268,7 +1277,7 @@ class QrViewportBrowserTest(unittest.TestCase):
                     )
                     self.assertEqual(
                         kinds,
-                        ["全部", "文字", "图片", "链接", "文件", "含占位符"],
+                        ["全部", "文字", "图片", "链接", "文件", "占位"],
                         "收件箱类型筛选入口不齐：%s" % kinds,
                     )
                     pressed = page.eval_on_selector_all(
@@ -4267,8 +4276,8 @@ class QrViewportBrowserTest(unittest.TestCase):
                         self.assertEqual(item["links"], 1, "说明行要有「项目地址」入口")
                         self.assertEqual(item["buttons"], 1, "说明行要有「什么是 agent？」入口")
                     leads = [item["leadText"] for item in data]
-                    self.assertEqual(leads.count("建议让 agent 来装"), 2)
-                    self.assertEqual(leads.count("建议让 agent 来更新"), 1)
+                    self.assertEqual(leads.count("让 agent 来装"), 2)
+                    self.assertEqual(leads.count("让 agent 来更新"), 1)
                     for item in data:
                         self.assertIn("项目地址", item["noteText"])
                         self.assertIn("什么是 agent？", item["noteText"])
@@ -4287,7 +4296,7 @@ class QrViewportBrowserTest(unittest.TestCase):
                         page.wait_for_selector("#agent-help-dialog[open]", timeout=10000)
                         dialog_text = page.eval_on_selector(
                             "#agent-help-dialog", "el => el.textContent || ''")
-                        self.assertIn("agent 是什么", dialog_text)
+                        self.assertIn("agent 能做什么", dialog_text)
                         self.assertIn("Trae", dialog_text)
                         self.assertIn("WorkBuddy", dialog_text)
                         self.assertTrue(page.evaluate(
@@ -4625,10 +4634,10 @@ class QrViewportBrowserTest(unittest.TestCase):
                 browser.close()
 
     def test_trip_map_note_not_covered_by_legend(self) -> None:
-        """地图不再画出「校园示意」说明行和「第 N 趟」图例。
+        """「校园示意」署名压在画布下沿，图例不再占高度、也不盖住它。
 
-        两趟的排法会让脚本把图例的 hidden 拿掉。说明行和图例仍须是 display:none、
-        高度为 0。两种宽度 × 明暗两套都量一次。
+        署名是底图来源的交代，必须看得见；图例让位给行程条之后是 display:none、高度为 0。
+        两种宽度 × 明暗两套都量一次。
         """
         # 两趟才会出现图例（drawMeta 里 trips.length > 1 才显示）；坐标表不能空——
         # drawMap 开头 pois 为空就直接 return，图例和署名都不会画出来，那样这条用例是空过。
@@ -4683,9 +4692,11 @@ class QrViewportBrowserTest(unittest.TestCase):
                                 };
                             }""")
                             where = "%dpx %s" % (width, scheme)
-                            self.assertEqual("none", state["noteDisplay"], "%s：说明行还在：%s" % (where, state))
+                            # 「校园示意，非测绘」那段署名现在直接压在画布下沿（.trip-map-wrap 的直接子节点），
+                            # 图例让位给行程条、不再占高度；两者不再抢同一块地方。
+                            self.assertEqual("block", state["noteDisplay"], "%s：说明行不见了：%s" % (where, state))
+                            self.assertGreater(state["noteH"], 0, "%s：说明行没有高度：%s" % (where, state))
                             self.assertEqual("none", state["legendDisplay"], "%s：图例还在：%s" % (where, state))
-                            self.assertEqual(0, state["noteH"], "%s：说明行还占高度：%s" % (where, state))
                             self.assertEqual(0, state["legendH"], "%s：图例还占高度：%s" % (where, state))
                         finally:
                             safe_close(context)
