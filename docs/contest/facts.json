@@ -19,7 +19,7 @@
  },
  "code_lines": {
   "python": {
-   "value": 37808,
+   "value": 37809,
    "files": 93,
    "includes_blank": true,
    "source": "noticehub/**/*.py 行数（含空行）"
