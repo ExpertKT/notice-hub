@@ -1488,6 +1488,25 @@ class DashboardThemeTest(unittest.TestCase):
         page = PAGE_DIR.joinpath("js", "trip.js").read_text(encoding="utf-8")
         self.assertNotIn("pruneLinks", page, "连接线该不该藏不许靠量布局定（量完一藏布局又变，会来回抖）")
 
+    def test_unscheduled_blocks_use_human_dates_not_machine_reason(self) -> None:
+        """没排进今天的那几档：卡片化 + 人话日期。
+        以前抬头后面直接贴后端那句「安排在 2026-11-23，不排入今天的行程」，十几条重复十几遍，
+        条目里也只有「标题 空格 地点」。现在原因归到抬头（换成一句下一步），条目右侧报它自己的日子。"""
+        page = PAGE_DIR.joinpath("js", "trip.js").read_text(encoding="utf-8")
+        self.assertIn("var REST_NOTES = {", page, "每一档要有一句人话的下一步，别再贴机器原因")
+        self.assertIn("no_place: '补个地点就能排进今天的路线'", page)
+        self.assertIn("future_deadline: '到那天再排进路线'", page)
+        self.assertIn("function humanDay(iso, todayIso) {", page, "ISO 日期要变成「明天 18:00」")
+        self.assertIn("if (diff === 1) head = '明天';", page)
+        self.assertIn("var when = humanDay(item.deadline, todayIso);", page,
+                      "条目右侧的日子按计划日期算相对，而不是贴原始 deadline")
+        self.assertIn("'<section class=\"trip-rest-block\" data-reason=\"'", page,
+                      "没排进今天的那几档要各成一张卡，跟行程卡分得清")
+        # 失败路径：别再把「原因一致」的那句话塞进抬头——那正是「日子还没到」被读成机器日志的来源。
+        self.assertNotIn("class=\\\"trip-rest-why\\\"", page)
+        self.assertNotIn("trip-rest-why", page, "统一原因已经换成抬头那句人话，这一类名不该再有出处")
+        self.assertIn("restBlocks(plan.unscheduled, plan.date)", page, "相对日子要拿计划当天当基准")
+
     def test_trip_map_3d_asset_and_dispose_contract(self) -> None:
         """3D 地图：three 打进静态目录、等 load 之后再拉模块，重画前必须能释放上一块画布。"""
         page = PAGE_DIR.joinpath("js", "trip.js").read_text(encoding="utf-8")

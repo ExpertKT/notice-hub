@@ -531,22 +531,35 @@
     return (trip.stops || []).map(stopRow).join('');
   }
 
+  // 每一档给一句「下一步能怎么办」。以前抬头后面直接贴后端那句机器原因（还带 ISO 日期
+  // 「安排在 2026-11-23，不排入今天的行程」），十几条重复十几遍，读起来像日志。
+  var REST_NOTES = {
+    no_place: '补个地点就能排进今天的路线',
+    future_deadline: '到那天再排进路线'
+  };
+
   // 「没说地点」那一段以前把四十多条全铺开，一条一行还带一句原因，手机上是一大坨
-  // 滚不到头的字。现在：原因一致时只写在头上（每条都是「没说地点」，重复四十遍
-  // 等于没说），前五条先露出来，其余折在「展开全部」后面。
-  function restBlock(label, items) {
+  // 滚不到头的字。现在：原因归到卡片抬头，前五条先露出来，其余折在「展开全部」后面。
+  function restBlock(label, items, code, todayIso) {
     var reasons = items.map(function (item) { return String(item.reason || ''); });
     var uniform = reasons.every(function (reason) { return reason === reasons[0]; }) ? reasons[0] : '';
-    var head = '<p class="trip-rest-head">' + esc(label) + '（' + items.length + ' 件）' +
-      (uniform ? '<span class="trip-rest-why">' + esc(uniform) + '</span>' : '') + '</p>';
+    var note = REST_NOTES[code] || uniform;
+    var head = '<p class="trip-rest-head">' + esc(label) + '（' + items.length + ' 件）</p>' +
+      (note ? '<p class="trip-rest-note">' + esc(note) + '</p>' : '');
     var rows = items.map(function (item) {
-      return '<li>' + esc(item.title) +
-        (uniform ? '' : '<em>' + esc(item.reason || '') + '</em>') + '</li>';
+      // 条目右侧报它自己的日子（明天 18:00），不再把机器日期塞进原因那句话里。
+      var when = humanDay(item.deadline, todayIso);
+      // 原因一致的已经归到抬头去了；不一致时才各自说明。
+      var why = uniform ? '' : String(item.reason || '');
+      return '<li><span class="trip-rest-what">' + esc(item.title) + '</span>' +
+        (when ? '<span class="trip-rest-when">' + esc(when) + '</span>' : '') +
+        (why ? '<em>' + esc(why) + '</em>' : '') + '</li>';
     });
-    if (rows.length <= 5) return head + '<ul class="trip-rest-list">' + rows.join('') + '</ul>';
-    return head + '<ul class="trip-rest-list" data-more="1">' + rows.join('') + '</ul>' +
+    var body = rows.length <= 5 ? '<ul class="trip-rest-list">' + rows.join('') + '</ul>' :
+      '<ul class="trip-rest-list" data-more="1">' + rows.join('') + '</ul>' +
       '<button class="trip-rest-more" type="button" aria-expanded="false" ' +
       'data-label="展开全部 ' + rows.length + ' 条">展开全部 ' + rows.length + ' 条</button>';
+    return '<section class="trip-rest-block" data-reason="' + esc(code || '') + '">' + head + body + '</section>';
   }
 
   // 没排进今天的每一件，后端都给了 reason_code（trips.py:30-35 明说界面按它分组）。
@@ -557,7 +570,28 @@
     ['no_place', '没说地点，先放着'],
     ['future_deadline', '日子还没到，不排今天']
   ];
-  function restBlocks(items) {
+  // 后端给的 reason 是「安排在 2026-11-23，不排入今天的行程」这种机器句子：日期是给人看的，
+  // 不该长成 ISO。这里把它换成「明天 18:00」这类人话；一周内报星期几，再远才报月日。
+  var DAY_NAMES = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'];
+  function humanDay(iso, todayIso) {
+    var parts = /^(\d{4})-(\d{1,2})-(\d{1,2})/.exec(String(iso || ''));
+    if (!parts) return '';
+    var day = new Date(+parts[1], +parts[2] - 1, +parts[3]);
+    var base = /^(\d{4})-(\d{1,2})-(\d{1,2})/.exec(String(todayIso || ''));
+    var today = base ? new Date(+base[1], +base[2] - 1, +base[3]) : new Date();
+    today = new Date(today.getFullYear(), today.getMonth(), today.getDate());
+    var diff = Math.round((day - today) / 86400000);
+    var head;
+    if (diff === 0) head = '今天';
+    else if (diff === 1) head = '明天';
+    else if (diff === 2) head = '后天';
+    else if (diff > 2 && diff < 7) head = DAY_NAMES[day.getDay()];
+    else head = (day.getMonth() + 1) + ' 月 ' + day.getDate() + ' 日';
+    var hm = /[T ](\d{2}):(\d{2})/.exec(String(iso || ''));
+    return head + (hm ? ' ' + hm[1] + ':' + hm[2] : '');
+  }
+
+  function restBlocks(items, todayIso) {
     var byCode = {};
     var others = [];
     items.forEach(function (item) {
@@ -568,9 +602,9 @@
     });
     var blocks = REST_LABELS.map(function (pair) {
       var rows = byCode[pair[0]];
-      return rows && rows.length ? restBlock(pair[1], rows) : '';
+      return rows && rows.length ? restBlock(pair[1], rows, pair[0], todayIso) : '';
     });
-    if (others.length) blocks.push(restBlock('另有原因', others));
+    if (others.length) blocks.push(restBlock('另有原因', others, '', todayIso));
     return blocks.join('');
   }
 
@@ -617,8 +651,8 @@
       if ((plan.warnings || []).length) {
         blocks.push('<div class="trip-warn">' + plan.warnings.map(function (line) { return '<p>' + esc(line) + '</p>'; }).join('') + '</div>');
       }
-      if ((plan.unscheduled || []).length) blocks.push(restBlocks(plan.unscheduled));
-      if ((plan.overflow || []).length) blocks.push(restBlock('今天塞不下', plan.overflow));
+      if ((plan.unscheduled || []).length) blocks.push(restBlocks(plan.unscheduled, plan.date));
+      if ((plan.overflow || []).length) blocks.push(restBlock('今天塞不下', plan.overflow, '', plan.date));
       if ((plan.checks || []).length) {
         blocks.push('<ul class="trip-checks">' + plan.checks.map(function (line) { return '<li>' + esc(line) + '</li>'; }).join('') + '</ul>');
       }
