@@ -398,7 +398,7 @@ body:not([data-tab]) .workspace,body[data-tab=tasks] .workspace{display:none}
 .agent-count:not(:empty){border-left-color:var(--teal)}
 /* 这行「待办 N 件」在待机态是横跨整栏的绝对定位说明文字，盒子会盖住右边居中的输入框，
    实测点输入框命中的是它，桌面宽度下等于打不了字。它不需要接收点击，直接让开。 */
-.agent-dock[data-state=idle] .agent-count{position:absolute;top:0;left:0;right:0;pointer-events:none}
+.agent-dock[data-state=idle] .agent-count{position:static;width:100%;pointer-events:none}
 .agent-dock[data-state=idle] .agent-log{position:absolute;inset:0;opacity:0;transform:translateY(8px);visibility:hidden;pointer-events:none}
 /* 只过渡 opacity/transform：visibility 是离散属性，放进过渡里会让「待机→对话」那 180 毫秒内
    记录区一直不可见也不可点，圆点探针与快速点击都会落空。 */
@@ -557,7 +557,12 @@ body[data-tab]:not([data-tab=tasks]) .trip-stage{display:none}
   .map3d-zoom{position:absolute;right:8px;top:100%;margin:8px 0 0;z-index:5}
 }
 /* 地图侧边工具：不占画布高度；左边视图与渠道，右边路线、位置和缩放。 */
-.trip-map-wrap,.trip-stage>.trip-map-wrap{isolation:isolate}
+.trip-stage{min-width:0}
+.trip-map-wrap,.trip-stage>.trip-map-wrap{isolation:isolate;min-width:0;max-width:100%;overflow:hidden}
+.trip-map{min-width:0;max-width:100%;overflow:hidden}
+.trip-map>canvas,.trip-map>svg{display:block;max-width:100%}
+.map-line-tools svg{width:20px;height:20px}
+.map-line-label{display:block;font-size:11px;line-height:14px}
 .map-modes{position:absolute;left:8px;top:8px;right:auto;bottom:auto;z-index:6;display:flex;flex-direction:column;align-items:stretch;gap:6px;padding:0;background:transparent;border:0;max-height:calc(100% - 44px);overflow-y:auto;scrollbar-width:none}
 .map-views,.map-channels,.map-tools,.map-line-tools{display:flex;flex-direction:column;gap:2px;padding:3px;border:1px solid var(--line);border-radius:16px;background:color-mix(in srgb,var(--paper-raise) 84%,transparent);backdrop-filter:blur(12px);box-shadow:0 2px 8px #0000000a}
 .map-tools{width:52px;box-sizing:border-box}
@@ -751,7 +756,7 @@ main:has(#agent-dock[data-state=awake]) .task-board-block{animation:surface-fade
     width:calc(100% - 2 * var(--gutter));margin-inline:auto;overflow:hidden}
   .trip-stage{order:2}
   .task-board-block{order:3}
-  .summary{order:4}
+  .summary{order:-1}
   .agent-dock{order:5}
   main:has(#agent-dock[data-state=awake]) .task-spotlight{display:none}
   .trip-stage{display:block;flex:none;height:auto;overflow:visible}
@@ -780,7 +785,9 @@ main:has(#agent-dock[data-state=awake]) .task-board-block{animation:surface-fade
   /* 390 宽下「待办 N 件」以前绝对定位压在输入框左边框上：改成自成一行。 */
   /* 待机输入栏钉在底部，滑到底时用 scroll-padding 给最后一条留出高度，别被压住。 */
   main:has(#agent-dock[data-state=idle]){scroll-padding-bottom:120px}
-  .agent-dock[data-state=idle]{position:sticky;bottom:0;z-index:5;flex:none;flex-direction:column;justify-content:center;align-items:stretch;padding:var(--space-2) 0}
+  /* 待机输入栏钉在底部：给实底 + 顶边线，跟上面的行程内容分开，
+     不然透明底让行程卡看起来被一刀切断（390#2）。 */
+  .agent-dock[data-state=idle]{position:sticky;bottom:0;z-index:5;flex:none;flex-direction:column;justify-content:center;align-items:stretch;padding:var(--space-2) 0;background:var(--paper);border:0;border-top:1px solid var(--line);border-radius:0}
   .agent-dock[data-state=idle] .agent-count{position:static;padding:0 var(--space-4)}
   .agent-dock[data-state=idle] .agent-form{width:100%;padding:0 var(--space-4) var(--space-1)}
 }
@@ -2244,11 +2251,8 @@ html[data-theme=dark] .journey-step[data-state=current]{background:var(--paper-s
   /* 概览与列表之间那条分隔线在列表形态里是多余的：组头自己带一条上边线，
      两条线只隔 25px，上下留白还一宽一窄（实测 36 比 17）。只留组头那条。 */
   main>.task-board-block>.ov-rule{display:none}
-  /* 板子内部滚，底边一刀切会把一张卡横着切断。28px 渐隐替代那条硬边。 */
-  main>.task-board-block{
-    -webkit-mask-image:linear-gradient(to bottom,#000 calc(100% - 28px),transparent);
-    mask-image:linear-gradient(to bottom,#000 calc(100% - 28px),transparent);
-  }
+  /* 板子内部滚：去掉底边渐隐遮罩——它会横着切掉最后一张卡，看起来像被裁半。
+     滚动条本身已经暗示「下面还有」，不需要额外的渐隐。 */
 }
 /* 列表形态（组头吸顶 + 卡片整行）不只桌面用：390 上车道是横着铺的，卡片钉死 240 宽，
    一屏两列还被右缘切掉。手机也走同一套规则——只是它没有右栏，整页跟着滚。
@@ -2639,7 +2643,7 @@ html[data-device="1"] #device-mode{display:none}
     </div>
     <p id="agent-count" class="agent-count"></p>
     <div id="agent-log" class="agent-log" role="log" aria-live="polite"><p class="agent-empty">今天还有什么事？或者：把取快递改到明天</p></div>
-    <section id="agent-routines" class="agent-routines" aria-label="常做的事" hidden><h3>常做的事</h3><div id="agent-routines-slot"><div id="trip-routine-chips" class="trip-routine-chips"></div></div></section>
+    <section id="agent-routines" class="agent-routines" aria-label="常做的事"><h3>常做的事</h3><div id="agent-routines-slot"><div id="trip-routine-chips" class="trip-routine-chips"></div></div></section>
     <form id="agent-form" class="agent-form">
       <div id="agent-selected" class="agent-selected" aria-label="已选常做事项" hidden></div>
       <label class="sr-only" for="agent-input">跟它说</label>
@@ -6528,8 +6532,8 @@ function renderAgentChoices() {
 function applyAgentRoutines(awake) {
   var band = document.getElementById('agent-routines');
   if (!band) return;
-  band.hidden = !awake;
-  if (awake && window.nhTrip && window.nhTrip.loadRoutines) window.nhTrip.loadRoutines();
+  band.hidden = false;
+  if (window.nhTrip && window.nhTrip.loadRoutines) window.nhTrip.loadRoutines();
 }
 function animateAgentDock(dock, before, formBefore) {
   if (!dock.animate || motionIsPaused() || dock.dataset.input === 'keyboard') return;

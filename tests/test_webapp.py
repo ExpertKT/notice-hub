@@ -2229,7 +2229,7 @@ class DashboardThemeTest(unittest.TestCase):
         self.assertNotIn("count.textContent = '待办' + brief.count + '件'", PAGE_SOURCE)
         self.assertIn('id="agent-count"', PAGE_SOURCE)
         self.assertNotIn("agentLine('bot', '待办' + brief.count + '件')", PAGE_SOURCE)
-        self.assertIn(".agent-dock[data-state=idle] .agent-count{position:absolute;top:0;left:0;right:0;pointer-events:none}", PAGE_SOURCE)
+        self.assertIn(".agent-dock[data-state=idle] .agent-count{position:static;width:100%;pointer-events:none}", PAGE_SOURCE)
         self.assertIn("#agent-send{height:40px;min-height:40px", PAGE_SOURCE,
                       "发送按钮与触控审计一致，保留至少40px高度")
         wake = PAGE_SOURCE.split("function wakeAgentDock()", 1)[1].split("function initAgentDock()", 1)[0]
