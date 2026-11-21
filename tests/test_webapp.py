@@ -526,11 +526,13 @@ class PageStructureTest(unittest.TestCase):
         # 平台配置总览面板不放。
         wizard = PAGE_HTML.split('id="platform-setup-wizard"', 1)[1].split('id="announce-modal"', 1)[0]
         self.assertNotIn('class="agent-hint"', wizard, "通用平台配置面板不放 agent 提示")
-        # 文案从「建议让 agent 来…」收敛为「让 agent 来…」：page.html 两块主句改「让 agent 来装」，
-        # settings.js 版本更新卡片主句改「让 agent 来更新」（不在本页源，另测），本页源命中 2 处。
-        self.assertEqual(PAGE_SOURCE.count(block), 2)
-        self.assertEqual(PAGE_SOURCE.count('class="agent-hint-open"'), 2)
-        self.assertEqual(PAGE_SOURCE.count("让 agent 来装"), 2)
+        # 文案从「建议让 agent 来…」收敛：page.html 两块主句改「让 agent 来装」，
+        # settings.js 版本更新卡片主句改「让 agent 来更新」。三块分布不变（页内 2 块 + settings.js 1 块），
+        # PAGE_SOURCE 含 JS，所以合计是 3 不是 2。
+        # 计数按元素而非裸文案：CSS 注释「让 agent 来装/更新」也会命中裸文案，按元素数才不误计。
+        self.assertEqual(PAGE_SOURCE.count(block), 3)
+        self.assertEqual(PAGE_SOURCE.count('class="agent-hint-open"'), 3)
+        self.assertEqual(PAGE_SOURCE.count('class="agent-hint-lead"'), 3)
 
         # 层级是这次的重点：主句字号必须大于说明行，且主句更实、说明更淡。
         lead_css = PAGE_HTML.split('agent-hint-lead{', 1)[1].split('}', 1)[0]
@@ -548,7 +550,7 @@ class PageStructureTest(unittest.TestCase):
         # 三处共用一个原生 dialog，文案要点出几个现成的 agent 工具。
         self.assertEqual(PAGE_HTML.count('id="agent-help-dialog"'), 1)
         dialog = PAGE_HTML.split('id="agent-help-dialog"', 1)[1].split('</dialog>', 1)[0]
-        self.assertIn('agent 是什么', dialog)
+        self.assertIn('agent 能做什么', dialog)
         self.assertIn('Trae', dialog)
         self.assertIn('WorkBuddy', dialog)
         self.assertIn('Cursor', dialog)
