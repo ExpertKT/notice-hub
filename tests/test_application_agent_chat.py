@@ -830,6 +830,29 @@ class AgentChatTurnTest(unittest.TestCase):
         self.assertIn("没改成", result["say"])
         self.assertNotIn("改好了", result["say"])
 
+    def test_blank_task_id_falls_back_to_the_title_in_the_sentence(self) -> None:
+        # 实测过：模型把 task_id 漏成空串，用户明明说了「把还书那一件标成完成」。
+        # 这句话里恰好能定到一件，就跟上；不定到就不写，绝不拿表里第一条顶。
+        task_id = self.store.upsert_task(task_key="manual:book", summary="去图书馆还书", source="manual", status="open")
+        result = chat_turn(
+            self.store, self.settings, "session1234", "把还书那一件标成完成",
+            poster=lambda messages: _reply("改好了", [{"name": "act", "task_id": "", "action": "done"}]),
+        )
+        self.assertTrue(result["changed"])
+        self.assertEqual(self.store.get_task(task_id)["status"], "done")
+
+    def test_blank_task_id_with_two_named_tasks_does_not_write(self) -> None:
+        left = self.store.upsert_task(task_key="manual:a", summary="交材料给老师", source="manual", status="open")
+        right = self.store.upsert_task(task_key="manual:b", summary="印材料两份", source="manual", status="open")
+        result = chat_turn(
+            self.store, self.settings, "session1234", "把材料那件标成完成",
+            poster=lambda messages: _reply("改好了", [{"name": "act", "task_id": "", "action": "done"}]),
+        )
+        self.assertFalse(result["changed"])
+        self.assertEqual(self.store.get_task(left)["status"], "open")
+        self.assertEqual(self.store.get_task(right)["status"], "open")
+        self.assertIn("说清是哪一件", result["say"])
+
     def test_open_group_task_is_not_deleted(self) -> None:
         task_id = self.store.upsert_task(task_key="digest:group", summary="劳动课", source="qq", status="open")
         seen = []

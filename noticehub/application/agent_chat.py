@@ -458,7 +458,7 @@ def _run_call(
                         summary or "（空标题）",
                     ),
                 }
-            task_id, error = _resolve(store, call.get("task_id"), reopen=False)
+            task_id, error = _resolve(store, call.get("task_id"), reopen=False, user_text=user_text)
             if error:
                 return {"ok": False, "changed": False, "detail": error}
             session["pending"] = ""
@@ -469,7 +469,10 @@ def _run_call(
         if name == "clear_finished":
             return _confirm(session, "clear_finished", "", bool(call.get("confirm") is True and allow_confirm), lambda: _clear(store))
         if name in {"act", "pin", "urgent", "reschedule"}:
-            task_id, error = _resolve(store, call.get("task_id"), reopen=str(call.get("action") or "") == "reopen")
+            task_id, error = _resolve(
+                store, call.get("task_id"), reopen=str(call.get("action") or "") == "reopen",
+                user_text=user_text,
+            )
             if error:
                 return {"ok": False, "changed": False, "detail": error}
             if name == "pin":
@@ -549,10 +552,27 @@ def _act(store: Any, settings: Any, task_id: int, action: str) -> dict[str, Any]
     return {"ok": True, "changed": True, "detail": "已%s %s" % (action, task_id)}
 
 
-def _resolve(store: Any, raw: Any, *, reopen: bool) -> tuple[int | None, str]:
+def _resolve(store: Any, raw: Any, *, reopen: bool, user_text: str = "") -> tuple[int | None, str]:
     text = str(raw or "").strip()
     if text.isdigit():
         return int(text), ""
+    if not text and user_text:
+        # 实测踩过：模型把 task_id 漏成空串，用户明明说了「把还书那一件标成完成」。
+        # 空参数不拿表里第一条去猜，只在用户这句话里恰好能定到一件时才认。
+        named = [
+            task for task in store.list_tasks()
+            if str(task.get("status") or "") not in {"dismissed", "expired"}
+            and (str(task.get("status") or "") != "done" or reopen)
+            and _title_from_user(task.get("summary"), user_text)
+        ]
+        if len(named) == 1:
+            return int(named[0]["id"]), ""
+        if not named:
+            return None, "没说要改哪一件，说标题里的几个字。"
+        titles = "、".join(str(task.get("summary") or "") for task in named[:6])
+        return None, "有好几件都沾边：%s。说清是哪一件。" % titles
+    if not text:
+        return None, "没说要改哪一件，说标题里的几个字。"
     hits = []
     for task in store.list_tasks():
         status = str(task.get("status") or "")
