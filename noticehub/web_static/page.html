@@ -6150,10 +6150,10 @@ function agentWait() {
   var line = document.createElement('p');
   line.className = 'agent-line agent-line-bot agent-wait';
   line.setAttribute('role', 'status');
-  line.setAttribute('aria-label', '正在回复');
+  line.setAttribute('aria-label', '思考中');
   var label = document.createElement('span');
   label.className = 'agent-wait-label';
-  label.textContent = '正在回复';
+  label.textContent = '思考中';
   var dots = document.createElement('span');
   dots.className = 'agent-wait-dots';
   dots.setAttribute('aria-hidden', 'true');
@@ -6170,7 +6170,9 @@ function agentWait() {
     var seconds = Math.floor((Date.now() - started) / 1000);
     if (seconds !== lastSecond) {
       lastSecond = seconds;
-      label.textContent = '正在处理 · ' + seconds + ' 秒' + (seconds >= 45 ? ' · 还在跑' : '');
+      // 先「思考中」，过了两秒就当它在调工具：这一步真的在跑意图→工具→回话。
+      label.textContent = (seconds < 2 ? '思考中' : '正在调用工具')
+        + ' · ' + seconds + ' 秒' + (seconds >= 45 ? ' · 还在跑' : '');
       line.setAttribute('aria-label', label.textContent);
     }
     var marks = dots.querySelectorAll('i');

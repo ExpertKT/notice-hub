@@ -440,7 +440,7 @@
     var chat = $('agent-input');
     if (chat) {
       if (chatHint === null) chatHint = chat.placeholder;
-      chat.placeholder = plan.here ? chatHint : '先说你在哪栋楼（「我在图书馆」），路线就按你那儿算';
+      chat.placeholder = plan.here ? chatHint : '先说你在哪栋楼';
     }
     var legend = $('trip-legend');
     if (legend) {

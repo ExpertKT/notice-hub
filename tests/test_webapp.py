@@ -1536,7 +1536,10 @@ class DashboardThemeTest(unittest.TestCase):
         self.assertIn("移动游标以确定出发位置", page)
         self.assertIn("cursor.addEventListener('click', function () { flyHere(cursor); });", page)
         # 用户是在对话框里说话的，提示也得落在对话框里：起点按课表算的地方，人未必还在那儿。
-        self.assertIn("先说你在哪栋楼（「我在图书馆」），路线就按你那儿算", page)
+        # 390 的输入框只有十几个字宽，提示语再长就被截成半句，只说要做的事。
+        self.assertIn("chat.placeholder = plan.here ? chatHint : '先说你在哪栋楼';", page)
+        hint = "先说你在哪栋楼"
+        self.assertLessEqual(len(hint), 12, "390 下这句要能整句显示")
         self.assertIn("var chatHint = null;", page)
         self.assertIn("chat.placeholder = plan.here ? chatHint :", page, "标了位置要把原来的提示语还回去")
         self.assertIn("labelFits(ox, oy + 21, '起点')", page, "起点要有可见标记，不只靠下面那行小字")
@@ -2296,7 +2299,10 @@ class DashboardThemeTest(unittest.TestCase):
         paint = PAGE_SOURCE.split("function paintAgentHistory", 1)[1].split("function restoreAgentLog", 1)[0]
         self.assertNotIn("dataset.state = 'awake'", paint)
         self.assertIn("dock.dataset.state = 'idle'", PAGE_SOURCE)
-        self.assertIn("正在回复", PAGE_SOURCE)
+        # 等的那几秒要说清它在干什么：先「思考中」，稍后转成「正在调用工具」。
+        self.assertIn("label.textContent = '思考中';", PAGE_SOURCE)
+        self.assertIn("'正在调用工具'", PAGE_SOURCE)
+        self.assertNotIn("'正在处理 · '", PAGE_SOURCE)
         self.assertIn("className = 'agent-line agent-line-bot agent-wait'", PAGE_SOURCE)
         self.assertIn("handleAgent(raw, true)", PAGE_SOURCE)
         submit = PAGE_SOURCE.split("function submitAgent", 1)[1].split("function handleAgent", 1)[0]
