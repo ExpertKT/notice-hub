@@ -652,15 +652,14 @@ function place(state, items) {
   var v = new THREE.Vector3();
   var taken = [], groups = [], byGroup = {};
   var pad = state.pad || { l: 0, r: 0, t: 0, b: 0 };
-  // 手机上「我在…」那个选择器浮在地图上（见 page.html 的 720 断点），当成已占位，
-  // 否则「起点」这枚标签正好钻到它底下，只露出半个字。
-  var pick = document.getElementById('map-here-select');
-  if (pick && pick.offsetParent && state.host) {
-    var hostBox = state.host.getBoundingClientRect(); var pickBox = pick.getBoundingClientRect();
-    if (pickBox.top < hostBox.bottom && pickBox.bottom > hostBox.top) {
-      taken.push([pickBox.left - hostBox.left, pickBox.top - hostBox.top,
-        pickBox.right - hostBox.left, pickBox.bottom - hostBox.top]);
-    }
+  // 两侧工具和署名都是已占区域，楼名不能钻到半透明控件下面。
+  if (state.host && state.host.parentNode) {
+    var hostBox = state.host.getBoundingClientRect();
+    state.host.parentNode.querySelectorAll('.map-modes,.map-tools,.trip-map-note').forEach(function (tool) {
+      var rect = tool.getBoundingClientRect();
+      if (rect.width && rect.height) taken.push([rect.left - hostBox.left, rect.top - hostBox.top,
+        rect.right - hostBox.left, rect.bottom - hostBox.top]);
+    });
   }
   // 手机上站号徽标和楼名挨得太近就读成「图书馆3」：要 4px 缝，桌面 2px 就够。
   var gap = state.compact ? 4 : 2;
@@ -727,7 +726,7 @@ function zoomBox(host) {
       zoomTo(state, state.zoom * (what === 'in' ? 1.35 : 1 / 1.35));
     });
     // 挂到工具栏那一排里（有的话）：压在画布上会吃掉右上角三分之一的可视面积。
-    var bar = wrap.querySelector('.map-modes');
+    var bar = wrap.querySelector('.map-tools');
     (bar || wrap).appendChild(box);
   }
   box.hidden = false;

@@ -1,0 +1,232 @@
+"""Map-side controls and cursor behavior on an isolated real web server."""
+from __future__ import annotations
+
+import json
+import os
+import tempfile
+import unittest
+import urllib.request
+from pathlib import Path
+
+from noticehub.config import Settings
+from noticehub.store import Store
+from noticehub.webapp import TaskWebServer
+from tests import open_authed_page
+
+try:
+    from playwright.sync_api import sync_playwright
+except ImportError:
+    sync_playwright = None
+    if os.environ.get("NH_REQUIRE_BROWSER") == "1":
+        raise RuntimeError("NH_REQUIRE_BROWSER=1 requires the installed Playwright package")
+
+
+@unittest.skipUnless(sync_playwright, "Playwright is not installed on this host")
+class MapToolsTest(unittest.TestCase):
+    def setUp(self):
+        root = Path(os.environ.get("TEMP") or tempfile.gettempdir())
+        root.mkdir(parents=True, exist_ok=True)
+        self.tmp = tempfile.TemporaryDirectory(dir=root)
+        self.addCleanup(self.tmp.cleanup)
+        self.data = Path(self.tmp.name)
+        settings = Settings(web_host="127.0.0.1", web_port=0, web_token="map-probe",
+                            data_dir=self.data)
+        self.server = TaskWebServer(settings, Store(self.data / "probe.sqlite3"))
+        self.assertTrue(self.server.start())
+        self.addCleanup(self.server.stop)
+        self.base = "http://127.0.0.1:%d" % self.server.server.server_address[1]
+        self.request("/api/onboarding/accept", {})
+        for title in ("去博雅居取快递", "立功楼交报告", "图文信息楼还书"):
+            self.request("/api/tasks/create", {"summary": title})
+
+    def request(self, path, payload):
+        request = urllib.request.Request(self.base + path, data=json.dumps(payload).encode(),
+                                        headers={"X-Token": "map-probe", "Content-Type": "application/json"})
+        with urllib.request.urlopen(request, timeout=20) as response:
+            return json.load(response)
+
+    def shot(self, page, name):
+        output = os.environ.get("NH_MAP_SHOTS")
+        if output:
+            folder = Path(output)
+            folder.mkdir(parents=True, exist_ok=True)
+            page.screenshot(path=str(folder / (name + ".png")))
+
+    def test_views_cursor_lens_and_persistence(self):
+        with sync_playwright() as pw:
+            browser = pw.chromium.launch(channel=os.environ.get("NH_BROWSER_CHANNEL", "msedge"), headless=True)
+            for width in (1280, 390):
+                for theme in ("light", "dark"):
+                    with self.subTest(width=width, theme=theme):
+                        context = browser.new_context(viewport={"width": width, "height": 900 if width == 1280 else 844}, color_scheme=theme, has_touch=width == 390)
+                        page = context.new_page()
+                        errors = []
+                        page.on("pageerror", lambda error: errors.append(str(error)))
+                        page.add_init_script("localStorage.setItem('nh_theme', '%s');localStorage.setItem('nh_map_mode','sketch');" % theme)
+                        open_authed_page(context, page, self.base, "map-probe")
+                        page.wait_for_function("document.querySelector('#trip-map').dataset.map3d === '1'")
+                        page.locator('.map-cursor-tool').wait_for(state="visible")
+                        tag = "%d-%s" % (width, theme)
+                        page.evaluate('document.fonts.ready')
+                        collisions = page.evaluate("""() => {
+                            const nodes=[...document.querySelectorAll('.map3d-label')]
+                              .filter(el=>el.getClientRects().length).map(el=>({text:el.textContent,r:el.getBoundingClientRect()}));
+                            return nodes.flatMap((a,i)=>nodes.slice(i+1).filter(b=>
+                              Math.min(a.r.right,b.r.right)-Math.max(a.r.left,b.r.left)>.5 &&
+                              Math.min(a.r.bottom,b.r.bottom)-Math.max(a.r.top,b.r.top)>.5)
+                              .map(b=>[a.text,b.text]));
+                        }""")
+                        self.assertEqual([], collisions, 'visible labels must not intersect after fonts load')
+                        self.assertLessEqual(page.locator('.map-tools').bounding_box()['width'], 52)
+                        self.assertEqual(0, page.evaluate("""() => {
+                            const labels=[...document.querySelectorAll('.map3d-label')].filter(el=>el.getClientRects().length);
+                            const tools=[...document.querySelectorAll('.map-modes,.map-tools,.trip-map-note')].map(el=>el.getBoundingClientRect());
+                            return labels.filter(el=>{const r=el.getBoundingClientRect();return tools.some(t=>
+                              Math.min(r.right,t.right)-Math.max(r.left,t.left)>.5 &&
+                              Math.min(r.bottom,t.bottom)-Math.max(r.top,t.top)>.5);}).length;
+                        }"""), 'labels must clear side controls and attribution')
+                        self.assertFalse(page.locator('#map-channels').is_visible())
+                        self.assertEqual(0, page.locator('.trip-map-wrap .map-add').count())
+                        self.assertEqual(2, page.locator('.map-views button:visible').count())
+                        self.shot(page, tag + '-controls')
+                        page.locator('[data-map-view="2d"]').click()
+                        self.assertTrue(page.locator('#map-channels').is_visible())
+                        self.assertGreaterEqual(page.locator('#map-channels button:visible').count(), 4)
+                        page.wait_for_function("!!document.querySelector('#trip-map > svg')")
+                        self.assertGreater(page.locator('#trip-map svg polyline').count(), 10)
+                        self.assertGreater(page.locator('#trip-map svg rect').count(), 10)
+                        self.shot(page, tag + '-2d')
+                        page.locator('[data-map-view="2d"]').press('Escape')
+                        self.assertFalse(page.locator('#map-channels').is_visible())
+                        page.locator('[data-map-view="3d"]').click()
+                        page.wait_for_function("document.querySelector('#trip-map').dataset.map3d === '1'")
+                        page.locator('.map-cursor-tool').click()
+                        page.evaluate("() => {const a=document.querySelector('.map-here-marker').getAnimations()[0]; if(a){a.pause();a.currentTime=180;}}")
+                        self.shot(page, tag + '-flight')
+                        page.evaluate("document.querySelector('.map-here-marker').getAnimations().forEach(a=>a.finish())")
+                        marker = page.locator('.map-here-marker')
+                        box = marker.bounding_box()
+                        self.assertGreaterEqual(box['width'], 44)
+                        self.assertGreaterEqual(box['height'], 44)
+                        camera = page.locator('.map3d-label').first.get_attribute('style')
+                        page.mouse.move(box['x'] + 22, box['y'] + 22)
+                        page.mouse.down()
+                        page.mouse.move(box['x'] + 47, box['y'] + 35, steps=5)
+                        self.assertTrue(page.locator('.map-cursor-lens.is-visible').is_visible())
+                        self.assertGreater(page.locator('.map-cursor-lens svg polyline').count(), 10)
+                        page.wait_for_function("getComputedStyle(document.querySelector('.map-cursor-lens')).opacity === '1'")
+                        self.assertEqual('2D · 2×', page.locator('.map-lens-scale').inner_text())
+                        self.assertEqual('solid', page.locator('.map-cursor-lens').evaluate("el=>getComputedStyle(el,'::after').borderTopStyle"))
+                        self.assertEqual(camera, page.locator('.map3d-label').first.get_attribute('style'))
+                        self.shot(page, tag + '-lens')
+                        with page.expect_response(lambda r: '/api/agent/plan' in r.url and r.request.method == 'POST') as response:
+                            page.mouse.up()
+                        self.assertEqual(200, response.value.status)
+                        saved = self.data / 'campus_here.json'
+                        self.assertTrue(saved.exists())
+                        self.assertIn('x', json.loads(saved.read_text(encoding='utf-8')))
+                        self.assertEqual(0, page.locator('.map-cursor-lens.is-visible').count())
+                        self.assertEqual([], errors)
+                        context.close()
+            browser.close()
+
+    def test_touch_lens_uses_twofold_scale_without_webgl(self):
+        with sync_playwright() as pw:
+            browser = pw.chromium.launch(channel=os.environ.get('NH_BROWSER_CHANNEL', 'msedge'), headless=True)
+            try:
+                context = browser.new_context(viewport={"width": 390, "height": 844}, has_touch=True, reduced_motion='reduce')
+                page = context.new_page()
+                page.add_init_script("""const get=HTMLCanvasElement.prototype.getContext;
+                    HTMLCanvasElement.prototype.getContext=function(kind,...args){
+                      return /webgl/.test(kind)?null:get.call(this,kind,...args);
+                    }; localStorage.setItem('nh_map_mode','sketch');""")
+                open_authed_page(context, page, self.base, 'map-probe')
+                page.locator('#trip-map > svg').wait_for()
+                self.assertNotEqual('1', page.locator('#trip-map').get_attribute('data-map3d'))
+                page.locator('[data-map-view="2d"]').click()
+                page.locator('[data-map-view="2d"]').press('Escape')
+                marker = page.locator('.map-here-marker')
+                self.assertTrue(marker.is_visible())
+                box = marker.bounding_box()
+                x, y = box['x'] + 22, box['y'] + 22
+                cdp = context.new_cdp_session(page)
+                cdp.send('Input.dispatchTouchEvent', {'type':'touchStart', 'touchPoints':[{'x':x,'y':y}]})
+                cdp.send('Input.dispatchTouchEvent', {'type':'touchMove', 'touchPoints':[{'x':x+20,'y':y+15}]})
+                page.locator('.map-cursor-lens.is-visible').wait_for()
+                scale = page.evaluate("""() => {
+                    const main=document.querySelector('#trip-map > svg');
+                    const lens=document.querySelector('.map-cursor-lens svg');
+                    return lens.getScreenCTM().a/main.getScreenCTM().a;
+                }""")
+                self.assertAlmostEqual(2, scale, delta=.02)
+                self.shot(page, '390-touch-lens')
+                with page.expect_response(lambda r: '/api/agent/plan' in r.url and r.request.method == 'POST') as response:
+                    cdp.send('Input.dispatchTouchEvent', {'type':'touchEnd','touchPoints':[]})
+                self.assertEqual(200, response.value.status)
+                self.assertTrue((self.data / 'campus_here.json').exists())
+                self.assertEqual(0, page.locator('.map-cursor-lens.is-visible').count())
+                context.close()
+            finally:
+                browser.close()
+
+    def test_demo_map_fits_viewport(self):
+        with sync_playwright() as pw:
+            browser = pw.chromium.launch(channel=os.environ.get('NH_BROWSER_CHANNEL', 'msedge'), headless=True)
+            try:
+                for width in (390, 1280):
+                    for theme in ('light', 'dark'):
+                        with self.subTest(width=width, theme=theme):
+                            context = browser.new_context(viewport={'width': 1280, 'height': 844}, color_scheme=theme)
+                            try:
+                                page = context.new_page()
+                                open_authed_page(context, page, self.base, 'map-probe')
+                                page.goto(self.base + '/?demo=1&nowiz=1')
+                                page.wait_for_function("document.querySelector('#trip-map').dataset.map3d === '1'")
+                                page.set_viewport_size({'width': width, 'height': 844})
+                                page.evaluate('document.fonts.ready')
+                                self.assertEqual(['绕楼', '直线'], page.locator('.map-line-label').all_text_contents())
+                                self.assertEqual('hidden', page.locator('.trip-map-wrap').evaluate('el=>getComputedStyle(el).overflowX'))
+                                metrics = page.evaluate("""() => {
+                                    const wrap=document.querySelector('.trip-map-wrap').getBoundingClientRect();
+                                    const stage=document.querySelector('.trip-stage').getBoundingClientRect();
+                                    return {scroll:document.documentElement.scrollWidth,viewport:innerWidth,
+                                      left:wrap.left,right:wrap.right,stageWidth:stage.width};
+                                }""")
+                                self.shot(page, '%d-%s-demo' % (width, theme))
+                                self.assertLessEqual(metrics['scroll'], width, metrics)
+                                self.assertGreaterEqual(metrics['left'], 0, metrics)
+                                self.assertLessEqual(metrics['right'], width, metrics)
+                            finally:
+                                context.close()
+            finally:
+                browser.close()
+
+    def test_cursor_cancel_and_failed_save_leave_no_lens(self):
+        with sync_playwright() as pw:
+            browser = pw.chromium.launch(channel=os.environ.get('NH_BROWSER_CHANNEL', 'msedge'), headless=True)
+            try:
+                context = browser.new_context(viewport={"width": 390, "height": 844}, reduced_motion="reduce")
+                page = context.new_page()
+                open_authed_page(context, page, self.base, 'map-probe')
+                page.wait_for_function("document.querySelector('#trip-map').dataset.map3d === '1'")
+                page.locator('.map-cursor-tool').click()
+                self.assertEqual(0, page.locator('.map-here-marker').evaluate('(m)=>m.getAnimations().length'))
+                marker = page.locator('.map-here-marker')
+                marker.dispatch_event('pointerdown', {"pointerId": 42, "button": 0, "clientX": 180, "clientY": 200})
+                marker.dispatch_event('pointermove', {"pointerId": 42, "clientX": 190, "clientY": 210})
+                marker.dispatch_event('pointercancel', {"pointerId": 42})
+                self.assertEqual(0, page.locator('.map-cursor-lens.is-visible').count())
+                self.assertFalse((self.data / 'campus_here.json').exists())
+                page.route('**/api/agent/plan', lambda route: route.fulfill(status=503, content_type='application/json', body='{"ok":false,"error":"probe unavailable"}') if route.request.method == 'POST' else route.continue_())
+                marker.focus()
+                page.keyboard.press('ArrowRight')
+                page.wait_for_function("document.querySelector('#trip-order-note') && document.querySelector('#trip-order-note').textContent.includes('起点没挪过去')")
+                self.assertFalse((self.data / 'campus_here.json').exists())
+                self.assertTrue(marker.is_visible())
+                context.close()
+            finally:
+                browser.close()
+
+
+if __name__ == '__main__':
+    unittest.main()

@@ -118,6 +118,78 @@
   }
 
   function strips(inner) { return '<div class="trip-strip-line">' + inner + '</div>'; }
+  // 主图和拖动放大镜共用同一份俯视图，不截取 3D 画布冒充平面图。
+  function planeMap(plan, width, height, center, scale) {
+    var data = window.NH_CAMPUS_OSM || {};
+    var pois = plan.pois || [];
+    var points = [].concat.apply([], data.campus || []);
+    if (!points.length) points = pois.map(function (p) { return [p.x, p.y]; });
+    if (!points.length) return null;
+    var xs = points.map(function (p) { return p[0]; });
+    var ys = points.map(function (p) { return p[1]; });
+    var x0 = Math.min.apply(null, xs), x1 = Math.max.apply(null, xs);
+    var y0 = Math.min.apply(null, ys), y1 = Math.max.apply(null, ys);
+    scale = scale || Math.min((width - 100) / Math.max(1, x1 - x0), (height - 48) / Math.max(1, y1 - y0)) * planeZoom;
+    center = center || { x: (x0 + x1) / 2, y: (y0 + y1) / 2 };
+    var vw = width / scale, vh = height / scale;
+    var frame = { x: center.x - vw / 2, y: center.y - vh / 2, scale: scale };
+    var out = ['<svg xmlns="http://www.w3.org/2000/svg" viewBox="' + frame.x + ' ' + frame.y + ' ' + vw + ' ' + vh + '" aria-hidden="true">'];
+    out.push('<rect x="' + frame.x + '" y="' + frame.y + '" width="' + vw + '" height="' + vh + '" fill="' + token('--map-ground') + '"/>');
+    function polygon(pts, color) {
+      out.push('<polygon points="' + pts.map(function (p) { return p.join(','); }).join(' ') + '" fill="' + token(color) + '"/>');
+    }
+    function waterArea(shape) {
+      return Math.abs(shape.pts.reduce(function (sum, p, i, pts) {
+        var next = pts[(i + 1) % pts.length];
+        return sum + p[0] * next[1] - next[0] * p[1];
+      }, 0) / 2);
+    }
+    // 大湖在校园底色下，小塘在上，与 3D 底图层级一致。
+    (data.water || []).filter(function (shape) { return waterArea(shape) >= 20000; }).forEach(function (shape) { polygon(shape.pts, '--map-water'); });
+    (data.campus || []).forEach(function (ring) { polygon(ring, '--map-campus'); });
+    (data.water || []).filter(function (shape) { return waterArea(shape) < 20000; }).forEach(function (shape) { polygon(shape.pts, '--map-water'); });
+    [['green', '--map-green'], ['sport', '--map-green']].forEach(function (item) {
+      (data[item[0]] || []).forEach(function (shape) { polygon(shape.pts, item[1]); });
+    });
+    (data.roads || []).forEach(function (road) {
+      out.push('<polyline points="' + road.pts.map(function (p) { return p.join(','); }).join(' ') + '" fill="none" stroke="' + token('--map-road-line') + '" stroke-width="6" stroke-linecap="round"/>');
+    });
+    var byId = {}, live = {};
+    pois.forEach(function (p) { byId[p.id] = p; });
+    (plan.trips || []).forEach(function (trip, ti) {
+      (trip.stops || []).forEach(function (stop) { live[stop.place_id] = true; });
+      var line = tripPoints(trip, plan.origin && byId[plan.origin.id], byId);
+      if (line.length > 1) out.push('<polyline points="' + line.map(function (p) { return p.join(','); }).join(' ') + '" fill="none" stroke="' + token(ti ? '--map-road2' : '--map-road1') + '" stroke-width="' + (2 / scale) + '"/>');
+    });
+    var taken = [];
+    pois.slice().sort(function (a, b) { return Number(!!live[b.id]) - Number(!!live[a.id]); }).forEach(function (p) {
+      var size = BOX[p.kind] || [52, 34, 12];
+      out.push('<rect x="' + (p.x - size[0] / 2) + '" y="' + (p.y - size[1] / 2) + '" width="' + size[0] + '" height="' + size[1] + '" rx="4" fill="' + token(live[p.id] ? '--map-top-live' : '--map-top') + '" stroke="' + token('--map-stroke') + '"/>');
+      var box = { x: (p.x - frame.x) * scale, y: (p.y - frame.y) * scale + 16, w: p.name.length * 11 + 4 };
+      if (box.x < box.w / 2 || box.x + box.w / 2 > width || box.y < 12 || box.y > height - 4) return;
+      if (taken.some(function (q) { return Math.abs(q.x - box.x) < (q.w + box.w) / 2 + 4 && Math.abs(q.y - box.y) < 16; })) return;
+      taken.push(box);
+      out.push('<text x="' + p.x + '" y="' + (p.y + 16 / scale) + '" text-anchor="middle" font-size="' + (11 / scale) + '" fill="' + token('--map-label') + '">' + esc(p.name) + '</text>');
+    });
+    out.push('</svg>');
+    frame.html = out.join('');
+    return frame;
+  }
+
+  function drawPlane(plan, host) {
+    if (window.nhMap3d) window.nhMap3d.dispose(host);
+    var box = host.getBoundingClientRect();
+    planeFrame = planeMap(plan, box.width, box.height, planeCenter);
+    if (!planeFrame) return;
+    host.innerHTML = planeFrame.html;
+    host.dataset.mapPlane = '2d';
+    drawMeta(plan);
+    fillHere();
+    positionHere(plan);
+    var zoom = mapWrap().querySelector('.map3d-zoom');
+    if (zoom) zoom.hidden = true;
+  }
+
   function drawMap(plan) {
     if (state.route) plan = { pois: plan.pois, origin: null, trips: [{ stops: state.route.poi_ids.map(function (id, index) {
       return { place_id: id, place: state.route.order[index] };
@@ -164,6 +236,8 @@
     }
     // 有 WebGL 就把这张图交给 3D（js/map3d.js），楼是真体块、带光和影子。
     // 没有就往下走这套 SVG：同一份数据，只是画法不同，不能因为显卡不行就没有地图。
+    if (mapView === '2d') { drawPlane(plan, host); return; }
+    host.dataset.mapPlane = '3d';
     if (window.nhMap3d && window.nhMap3d.draw(host, plan)) {
       drawMeta(plan);
       // map3d 的画是丢进 rAF 的，camera 这一刻还没就位：等一帧再钉针，
@@ -220,6 +294,15 @@
     var oy = (Hh - spanV * S) / 2 - minV * S;
     function SX(x, y) { return ox + flat(x, y)[0] * S; }
     function SY(x, y) { return oy + flat(x, y)[1] * S; }
+    sketchFrame = {
+      at: function (x, y) { return { x: SX(x, y), y: SY(x, y) }; },
+      pick: function (px, py) {
+        var u = (px - ox) / S / .866, v = (py - oy) / S * 2;
+        var rx = (u + v) / 2, ry = (v - u) / 2;
+        return { x: rx * cosA + ry * sinA, y: -rx * sinA + ry * cosA };
+      },
+      scale: S
+    };
 
     var out = [];
     out.push('<svg viewBox="0 0 ' + W.toFixed(0) + ' ' + Hh.toFixed(0) + '" preserveAspectRatio="xMidYMid meet" aria-hidden="true">');
@@ -349,10 +432,9 @@
       var lead = '';
       if (plan.origin) {
         lead = '起点 ' + plan.origin.name + (plan.here ? '（你标的）' : '') + ' · ';
-      } else {
-        lead = '还没标你在哪：点「我在…」选一栋楼，路线按那儿算 · ';
       }
-      meta.textContent = lead + '横向拖动转视角，双击回正';
+      meta.textContent = lead ? lead.replace(/ · $/, '') : '';
+      meta.hidden = !lead;
     }
     // 对话框里也要提一句：起点默认按课表最后一节课算，人未必还在那儿。
     var chat = $('agent-input');
@@ -637,7 +719,7 @@
       ? items.map(function (item) {
         // data-routine-title 是拖动时要挪的那一站：服务端排出来的 stop 里没有 id，只有标题。
         return '<span class="trip-chip" data-routine-id="' + esc(item.id) + '" data-routine-title="' + esc(item.title) + '">' +
-          esc(item.title) + '<button type="button" data-routine-remove="' + esc(item.id) + '" aria-label="删掉 ' + esc(item.title) + '">×</button></span>';
+          '<button type="button" data-routine-select="' + esc(item.id) + '">' + esc(item.title) + '</button><button type="button" data-routine-remove="' + esc(item.id) + '" aria-label="删掉 ' + esc(item.title) + '">×</button></span>';
       }).join('')
       : '<span class="trip-chip-empty">还没有常做的事。加一条，以后排行程时它按普通一站算。</span>';
   }
@@ -977,9 +1059,15 @@
     { id: 'baidu', label: '百度', credit: '© 百度地图' }
   ];
   var mode = { id: 'sketch', conf: null, geo: null, adapter: null, busy: false };
+  var mapView = '3d';
+  var planeFrame = null;
+  var sketchFrame = null;
+  var planeZoom = 1;
+  var planeCenter = null;
   try {
     var savedMode = localStorage.getItem('nh_map_mode');
     if (savedMode) mode.id = savedMode;
+    if (mode.id !== 'sketch') mapView = '2d';
   } catch (e) {}
 
   function mapWrap() {
@@ -1002,13 +1090,44 @@
     bar = document.createElement('div');
     bar.className = 'map-modes';
     bar.setAttribute('role', 'group');
-    bar.setAttribute('aria-label', '底图与路线');
+    bar.setAttribute('aria-label', '地图视图');
+    var views = document.createElement('div');
+    views.className = 'map-views';
+    views.innerHTML = '<button type="button" data-map-view="3d" aria-label="3D 视图">3D</button>' +
+      '<button type="button" data-map-view="2d" aria-expanded="false" aria-controls="map-channels" aria-label="2D 视图与底图">2D</button>';
+    bar.appendChild(views);
+    var channels = document.createElement('div');
+    channels.id = 'map-channels';
+    channels.className = 'map-channels';
+    channels.hidden = true;
+    bar.appendChild(channels);
+    views.addEventListener('click', function (event) {
+      var button = event.target.closest('[data-map-view]');
+      if (!button) return;
+      var next = button.getAttribute('data-map-view');
+      channels.hidden = next === '3d' || !channels.hidden;
+      mapView = next;
+      if (next === '3d') {
+        closeKeyPanel();
+        teardownOnline();
+        mode.id = 'sketch';
+        saveMode();
+        if (state.plan) drawMap(state.plan);
+      } else if (mode.id === 'sketch' && state.plan) drawMap(state.plan);
+      refreshModes();
+    });
+    bar.addEventListener('keydown', function (event) {
+      if (event.key !== 'Escape') return;
+      channels.hidden = true;
+      views.querySelector('[data-map-view="2d"]').focus();
+      refreshModes();
+    });
     MODES.forEach(function (m) {
       var button = document.createElement('button');
       button.type = 'button';
       button.setAttribute('data-map-mode', m.id);
       button.textContent = m.label;
-      bar.appendChild(button);
+      channels.appendChild(button);
     });
     // 第三方 register 进来的底图也排进这排按钮，否则注册了界面上点不到。
     // 只补不在内置 MODES 里的 id，内置那四个不重复画。名字缺了就用 id 兜底。
@@ -1020,22 +1139,32 @@
       button.type = 'button';
       button.setAttribute('data-map-mode', spec.id);
       button.textContent = spec.label || spec.id;
-      bar.appendChild(button);
+      bar.querySelector('.map-channels').appendChild(button);
     });
     // 路线怎么走，跟底图是两件事，分成单独一组并加一道竖线：
     // 沿路 = 绕楼、贴路的折线，直线 = 楼与楼直连（拿不准的时候能一键切回来看清楚）。
-    bar.appendChild(Object.assign(document.createElement('i'), { className: 'map-modes-gap' }));
+    var tools = document.createElement('div');
+    tools.className = 'map-tools';
+    tools.setAttribute('role', 'group');
+    tools.setAttribute('aria-label', '路线与位置');
+    box.appendChild(tools);
+    var lines = document.createElement('div');
+    lines.className = 'map-line-tools';
+    bar.appendChild(lines);
     [['road', '绕楼'], ['straight', '直线']].forEach(function (item) {
       var button = document.createElement('button');
       button.type = 'button';
       button.setAttribute('data-map-line', item[0]);
-      button.textContent = item[1];
+      button.setAttribute('aria-label', item[1]);
+      button.innerHTML = '<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="5" cy="19" r="2"/><path d="' +
+        (item[0] === 'road' ? 'M5 17V8a4 4 0 0 1 8 0v7a3 3 0 0 0 6 0V4m-4 4 4-4 3 4' : 'M7 17 19 5m-6 0h6v6') +
+        '"/></svg><span class="map-line-label">' + item[1] + '</span>';
       // 别写「沿路」：校园快照里只有外圈和几条干道，楼与楼之间一条人行道都没有，
       // 后端能做的只是绕开楼体（实测绕行 1.2–2.1 倍），写成沿路等于骗人。
       button.title = item[0] === 'road' ? '绕开楼体走（校园路网只有主干道，楼间没有人行道）' : '楼与楼直接连一条线';
-      bar.appendChild(button);
+      lines.appendChild(button);
     });
-    bar.addEventListener('click', function (event) {
+    box.addEventListener('click', function (event) {
       var lineButton = event.target.closest('[data-map-line]');
       if (lineButton) {
         var want = lineButton.getAttribute('data-map-line');
@@ -1050,11 +1179,19 @@
         // 这里只是兜底：四档按钮永远是 enabled（见 refreshModes），点了就有反应。
         return;
       }
+      mapView = '2d';
       choose(button.getAttribute('data-map-mode'));
     });
     // 「我在哪」：选一处地点就按它算起点，路线、时刻、米数一起重排。
     // 用原生 select 而不是自绘下拉——手机上系统选择器触控面积够，也不用另写键盘操作。
-    bar.appendChild(Object.assign(document.createElement('i'), { className: 'map-modes-gap' }));
+    var cursor = document.createElement('button');
+    cursor.type = 'button';
+    cursor.className = 'map-cursor-tool';
+    cursor.title = '移动游标，确定出发位置';
+    cursor.setAttribute('aria-label', '移动起点游标');
+    cursor.innerHTML = '<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="6"/><path d="M12 1v7m0 8v7M1 12h7m8 0h7"/></svg>';
+    cursor.addEventListener('click', function () { flyHere(cursor); });
+    tools.appendChild(cursor);
     var pick = document.createElement('select');
     pick.id = 'map-here-select';
     pick.className = 'map-here-select';
@@ -1065,13 +1202,33 @@
       if (!value) return;
       setHere(value);
     });
-    bar.appendChild(pick);
+    var placeTool = document.createElement('label');
+    placeTool.className = 'map-place-tool';
+    placeTool.title = pick.title;
+    placeTool.innerHTML = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M19 10c0 5-7 11-7 11S5 15 5 10a7 7 0 1 1 14 0Z"/><circle cx="12" cy="10" r="2.5"/></svg>';
+    placeTool.appendChild(pick);
+    tools.appendChild(placeTool);
+    var zoom = document.createElement('div');
+    zoom.className = 'map-plane-zoom';
+    zoom.hidden = true;
+    zoom.innerHTML = '<button type="button" data-plane-zoom="in" aria-label="放大平面图">+</button>' +
+      '<button type="button" data-plane-zoom="out" aria-label="缩小平面图">−</button>' +
+      '<button type="button" data-plane-zoom="reset" aria-label="复位平面图">⟲</button>';
+    zoom.addEventListener('click', function (event) {
+      var button = event.target.closest('[data-plane-zoom]');
+      if (!button) return;
+      var what = button.getAttribute('data-plane-zoom');
+      planeZoom = what === 'reset' ? 1 : Math.max(.55, Math.min(5, planeZoom * (what === 'in' ? 1.35 : 1 / 1.35)));
+      if (what === 'reset') planeCenter = null;
+      if (state.plan) drawMap(state.plan);
+    });
+    tools.appendChild(zoom);
     fillHere();
     box.appendChild(bar);
     // 早先建好的缩放键和「＋地点」也收进来：它们原来浮在画布右上角，挡住半张图。
-    ['.map3d-zoom', '.map-add'].forEach(function (sel) {
+    ['.map3d-zoom'].forEach(function (sel) {
       var node = box.querySelector(sel);
-      if (node) bar.appendChild(node);
+      if (node) tools.appendChild(node);
     });
     return bar;
   }
@@ -1122,6 +1279,8 @@
     var box = mapWrap();
     if (!bar || !box) return;
     var conf = mode.conf || {};
+    var planeControls = box.querySelector('.map-plane-zoom');
+    if (planeControls) planeControls.hidden = mapView !== '2d' || mode.id !== 'sketch';
     // 晚于建栏才 register 进来的第三方：modeBar 只在建栏时遍历一次注册表，这里补一次，
     // 把注册表里还没有按钮的档追加进去（内置四档 + 已画过的跳过）。否则注册了界面上点不到。
     listProviders().forEach(function (spec) {
@@ -1132,7 +1291,7 @@
       button.type = 'button';
       button.setAttribute('data-map-mode', spec.id);
       button.textContent = spec.label || spec.id;
-      bar.appendChild(button);
+      bar.querySelector('.map-channels').appendChild(button);
     });
     bar.querySelectorAll('[data-map-mode]').forEach(function (button) {
       var id = button.getAttribute('data-map-mode');
@@ -1148,7 +1307,12 @@
         : '还没配 key，点一下填 Key（也可先用自绘或 OSM）';
     });
     var currentLine = lineMode();
-    bar.querySelectorAll('[data-map-line]').forEach(function (button) {
+    bar.querySelectorAll('[data-map-view]').forEach(function (button) {
+      var viewId = button.getAttribute('data-map-view');
+      button.setAttribute('aria-pressed', viewId === mapView ? 'true' : 'false');
+      if (viewId === '2d') button.setAttribute('aria-expanded', bar.querySelector('.map-channels').hidden ? 'false' : 'true');
+    });
+    box.querySelectorAll('[data-map-line]').forEach(function (button) {
       button.setAttribute('aria-pressed', button.getAttribute('data-map-line') === currentLine ? 'true' : 'false');
     });
     var credit = box.querySelector('.map-credit');
@@ -1936,6 +2100,15 @@
       if (staleCredit) staleCredit.remove();
       note('正在连' + (modeSpec(id).label || id) + '…');
       return openOnline(id).then(function () {
+        if (mapView === '3d') {
+          teardownOnline();
+          mode.id = 'sketch';
+          saveMode();
+          refreshModes();
+          if (state.plan) drawMap(state.plan);
+          note('');
+          return;
+        }
         mode.id = id;
         saveMode();
         refreshModes();
@@ -1974,26 +2147,92 @@
   // 面板被压成扁带（对话态）时 drawMap 走的是行程条，画布上没有平面可指，
   // 这时候把针收起来，别留一个量不到位置的空壳。
   function boxTallEnough() {
-    var host = $('trip-map');
+    var host = mapWrap();
     if (!host) return false;
     return host.getBoundingClientRect().height >= 200;
   }
 
   function markerVisible(plan) {
-    return !!(plan && plan.here && Number.isFinite(plan.here.x) && Number.isFinite(plan.here.y)
-      && !state.route && boxTallEnough());
+    return !!(plan && (hereDraft || plan.here || centerHere()) && !state.route && boxTallEnough());
   }
 
   // 平面坐标 → 外层容器里的像素位置（针的锚点是底尖，所以上移 44、左移 22 居中）。
   function hereScreen(plan) {
-    var here = plan.here;
+    var here = hereDraft || plan.here || centerHere();
+    if (!here) return null;
+    if (mode.id === 'sketch' && mapView === '2d' && planeFrame) {
+      var hostBox = $('trip-map').getBoundingClientRect();
+      var wrapBox = mapWrap().getBoundingClientRect();
+      return { x: hostBox.left - wrapBox.left + (here.x - planeFrame.x) * planeFrame.scale,
+        y: hostBox.top - wrapBox.top + (here.y - planeFrame.y) * planeFrame.scale };
+    }
     if (mode.id !== 'sketch') {
       if (!mode.adapter) return null;
       return mode.adapter.toScreen(here.x, here.y);
     }
     var host = $('trip-map');
-    if (!window.nhMap3d || !window.nhMap3d.at || !host) return null;
-    return window.nhMap3d.at(host, here.x, here.y);
+    if (!host) return null;
+    var projected = window.nhMap3d && window.nhMap3d.at && window.nhMap3d.at(host, here.x, here.y);
+    return projected || (sketchFrame && sketchFrame.at(here.x, here.y));
+  }
+
+  function centerHere() {
+    var host = $('trip-map');
+    if (!host) return null;
+    var box = host.getBoundingClientRect();
+    return pickAt({ clientX: box.left + box.width / 2, clientY: box.top + box.height / 2 });
+  }
+
+  var hereFlight = null;
+  function flyHere(button) {
+    var marker = ensureHereMarker();
+    var at = centerHere();
+    if (!marker || !at) { note('地图还在准备，稍后再点游标'); return; }
+    if (hereFlight) hereFlight.cancel();
+    hereDraft = at;
+    positionHere(state.plan);
+    var box = markerHost().getBoundingClientRect();
+    var from = button.getBoundingClientRect();
+    var target = hereScreen({ here: at });
+    var x = from.left - box.left + from.width / 2;
+    var y = from.top - box.top + from.height / 2;
+    var reduce = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    if (!reduce && marker.animate) hereFlight = marker.animate([
+      { transform: 'translate(' + (x - 22) + 'px,' + (y - 22) + 'px)', opacity: 1 },
+      { transform: 'translate(' + ((x + target.x) / 2 - 44) + 'px,' + ((y + target.y) / 2 - 56) + 'px)', opacity: 1, offset: .5 },
+      { transform: marker.style.transform, opacity: 1 }
+    ], { duration: 440, easing: 'cubic-bezier(.23,1,.32,1)' });
+    var prompt = markerHost().querySelector('.map-cursor-prompt');
+    if (!prompt) {
+      prompt = document.createElement('p');
+      prompt.className = 'map-cursor-prompt';
+      prompt.setAttribute('role', 'status');
+      prompt.textContent = '移动游标以确定出发位置';
+      markerHost().appendChild(prompt);
+    }
+    prompt.getAnimations().forEach(function (animation) { animation.cancel(); });
+    prompt.animate([{ opacity: 0 }, { opacity: 1, offset: .12 }, { opacity: 1, offset: .8 }, { opacity: 0 }], { duration: reduce ? 1 : 3000 });
+    marker.focus({ preventScroll: true });
+  }
+
+  function showHereLens(at) {
+    var box = markerHost();
+    var lens = box.querySelector('.map-cursor-lens');
+    if (!lens) {
+      lens = document.createElement('div');
+      lens.className = 'map-cursor-lens';
+      lens.setAttribute('aria-hidden', 'true');
+      box.appendChild(lens);
+    }
+    var frame = planeMap(state.plan, 144, 144, at, pixelsPerPlanUnit() * 2);
+    if (!frame) return;
+    lens.innerHTML = frame.html + '<span class="map-lens-cross"></span><span class="map-lens-scale">2D · 2×</span>';
+    lens.classList.add('is-visible');
+  }
+
+  function hideHereLens() {
+    var lens = markerHost().querySelector('.map-cursor-lens');
+    if (lens) lens.classList.remove('is-visible');
   }
 
   function ensureHereMarker() {
@@ -2032,21 +2271,31 @@
     marker.hidden = false;
     placeHereMarker(marker, at.x, at.y);
     var hint = marker.querySelector('.map-here-hint');
-    if (hint) hint.textContent = hereHintText(plan.here.x, plan.here.y);
+    var here = hereDraft || plan.here || centerHere();
+    if (hint && here) hint.textContent = hereHintText(here.x, here.y);
   }
 
   function placeHereMarker(marker, px, py) {
-    marker.style.transform = 'translate(' + (px - 22).toFixed(1) + 'px,' + (py - 44).toFixed(1) + 'px)';
+    marker.style.transform = 'translate(' + (px - 22).toFixed(1) + 'px,' + (py - 22).toFixed(1) + 'px)';
   }
 
   // 当前档位下「一平面单位 = 多少屏幕像素」：拿两个挨着的点投影到屏幕量一下。
   // 键盘挪动要靠它把屏幕位移换回平面坐标。
   function pixelsPerPlanUnit() {
-    if (mode.id !== 'sketch') return 1; // 在线档 toPlan 吃的是容器像素，平面单位按 1 走
+    if (mode.id === 'sketch' && mapView === '2d' && planeFrame) return planeFrame.scale;
+    if (mode.id !== 'sketch') {
+      var origin = hereDraft || (state.plan && state.plan.here) || centerHere();
+      if (!mode.adapter || !origin) return 1;
+      var left = mode.adapter.toScreen(origin.x, origin.y);
+      var right = mode.adapter.toScreen(origin.x + 10, origin.y);
+      return left && right ? Math.max(.01, Math.hypot(right.x - left.x, right.y - left.y) / 10) : 1;
+    }
     var host = $('trip-map');
-    if (!window.nhMap3d || !window.nhMap3d.at || !host) return 1;
+    if (!host) return 1;
+    if (!host.dataset.map3d && sketchFrame) return sketchFrame.scale;
+    if (!window.nhMap3d || !window.nhMap3d.at) return 1;
     var plan = state.plan;
-    var base = plan && plan.here ? plan.here : (plan && plan.pois && plan.pois[0]);
+    var base = hereDraft || (plan && plan.here) || centerHere() || (plan && plan.pois && plan.pois[0]);
     if (!base) return 1;
     var a = window.nhMap3d.at(host, base.x, base.y);
     var b = window.nhMap3d.at(host, base.x + 10, base.y + 10);
@@ -2070,39 +2319,57 @@
 
   function bindHereDrag(marker, hint) {
     var dragging = false;
+    var pointer = null;
     var draft = null;
+    var before = null;
     marker.addEventListener('pointerdown', function (event) {
-      if (event.button !== undefined && event.button !== 0) return;
+      if (dragging || (event.button !== undefined && event.button !== 0)) return;
+      if (hereFlight) hereFlight.cancel();
+      window.clearTimeout(hereSaveTimer);
       dragging = true;
+      pointer = event.pointerId;
+      before = hereDraft;
+      draft = null;
+      var start = hereDraft || (state.plan && state.plan.here) || centerHere();
+      if (start) showHereLens(start);
       try { marker.setPointerCapture(event.pointerId); } catch (e) {}
       marker.focus();
       event.preventDefault();
       event.stopPropagation();
     });
     marker.addEventListener('pointermove', function (event) {
-      if (!dragging) return;
-      var at = pickAt(event);
+      if (!dragging || event.pointerId !== pointer) return;
+      var rect = $('trip-map').getBoundingClientRect();
+      var at = pickAt({ clientX: Math.max(rect.left, Math.min(rect.right, event.clientX)),
+        clientY: Math.max(rect.top, Math.min(rect.bottom, event.clientY)) });
       if (!at || !Number.isFinite(at.x) || !Number.isFinite(at.y)) return;
       draft = { x: at.x, y: at.y };
       hereDraft = draft;
       var box = markerHost().getBoundingClientRect();
-      placeHereMarker(marker, event.clientX - box.left, event.clientY - box.top);
+      var projected = hereScreen({ here: at });
+      if (projected) placeHereMarker(marker, projected.x, projected.y);
+      showHereLens(at);
       hint.textContent = hereHintText(at.x, at.y);
       event.stopPropagation();
     });
     function finish(event) {
-      if (!dragging) return;
+      if (!dragging || (event && event.pointerId !== pointer)) return;
       dragging = false;
+      pointer = null;
+      hideHereLens();
       var at = draft;
       draft = null;
-      hereDraft = null;
-      if (at) dropHere(at.x, at.y);
+      var cancelled = event && (event.type === 'pointercancel' || event.type === 'lostpointercapture');
+      hereDraft = cancelled ? before : (at || before);
+      if (at && !cancelled) dropHere(at.x, at.y);
+      else if (state.plan) positionHere(state.plan);
       if (event && event.pointerId !== undefined) {
         try { marker.releasePointerCapture(event.pointerId); } catch (e) {}
       }
     }
     marker.addEventListener('pointerup', finish);
     marker.addEventListener('pointercancel', finish);
+    marker.addEventListener('lostpointercapture', finish);
     // 键盘也能挪：方向键 5px、Shift 25px，停 400ms 再存，连按不会一顿一顿打接口。
     marker.addEventListener('keydown', function (event) {
       var step = event.shiftKey ? 25 : 5;
@@ -2119,7 +2386,7 @@
   }
 
   function nudgeHere(dx, dy, hint) {
-    var base = hereDraft || (state.plan && state.plan.here);
+    var base = hereDraft || (state.plan && state.plan.here) || centerHere();
     if (!base || !hereMarker) return;
     var box = markerHost().getBoundingClientRect();
     var from = hereScreen({ here: base });
@@ -2144,9 +2411,11 @@
       body: JSON.stringify({ action: 'here', x: Math.round(x * 10) / 10, y: Math.round(y * 10) / 10 }),
       timeoutMs: 15000
     }).then(function (body) {
+      hereDraft = null;
       if (body && body.plan) render(body.plan);
       else if (state.plan) positionHere(state.plan);
     }, function (error) {
+      hereDraft = null;
       orderNote('起点没挪过去（' + (error && error.message ? error.message : '连不上服务') + '）：先留在原地。');
       if (state.plan) positionHere(state.plan);
     });
@@ -2156,10 +2425,16 @@
   function pickAt(event) {
     if (mode.id === 'sketch') {
       var host = $('trip-map');
-      if (window.nhMap3d && window.nhMap3d.pick && host) {
-        return window.nhMap3d.pick(host, event.clientX, event.clientY);
+      if (mapView === '2d' && planeFrame && host) {
+        var rect = host.getBoundingClientRect();
+        return { x: planeFrame.x + (event.clientX - rect.left) / planeFrame.scale,
+          y: planeFrame.y + (event.clientY - rect.top) / planeFrame.scale };
       }
-      return null;
+      if (!host) return null;
+      var point = window.nhMap3d && window.nhMap3d.pick && window.nhMap3d.pick(host, event.clientX, event.clientY);
+      if (point) return point;
+      var box = host.getBoundingClientRect();
+      return sketchFrame ? sketchFrame.pick(event.clientX - box.left, event.clientY - box.top) : null;
     }
     if (!mode.adapter) return null;
     var box = mapWrap().getBoundingClientRect();
@@ -2229,27 +2504,6 @@
     note('在地图上点一下要加的位置');
   }
 
-  function addButton() {
-    var box = mapWrap();
-    if (!box) return null;
-    var button = box.querySelector('.map-add');
-    if (button) return button;
-    button = document.createElement('button');
-    button.type = 'button';
-    button.className = 'map-add';
-    button.textContent = '＋ 地点';
-    button.title = '在地图上点一下，给这个地方起个名字';
-    button.setAttribute('aria-pressed', 'false');
-    button.addEventListener('click', function () {
-      if (picking) { stopPicking(); note(''); return; }
-      beginPick(addPlace);
-    });
-    // 跟缩放键一样搬进工具栏那一排，别压在画布上。
-    var bar = box.querySelector('.map-modes');
-    (bar || box).appendChild(button);
-    return button;
-  }
-
   function bindPicking() {
     var box = mapWrap();
     if (!box || box.dataset.pickBound === '1') return;
@@ -2278,7 +2532,6 @@
     if (!document.getElementById('trip-stage')) return;
     modeBar();
     refreshModes();
-    addButton();
     bindPicking();
     // 3D 档转视角/缩放时 map3d 每次重画完会叫一声 onPaint：跟着把针挪回去，
     // 不然相机一动针就和地面脱开了（针的位置是按当时相机投出来的）。
@@ -2324,7 +2577,16 @@
     }
     var chips = $('trip-routine-chips');
     if (chips) {
+      loadRoutines();
       chips.addEventListener('click', function (event) {
+        var select = event.target.closest('[data-routine-select]');
+        if (select && event.detail === 0) {
+          var chip = select.closest('[data-routine-id]');
+          if (typeof window.agentSelectRoutine === 'function' && $('agent-dock') && $('agent-dock').dataset.state === 'awake')
+            window.agentSelectRoutine({ id: chip.getAttribute('data-routine-id'), title: chip.getAttribute('data-routine-title') });
+          else dropRoutine(chip.getAttribute('data-routine-title'), null, false);
+          return;
+        }
         var button = event.target.closest('[data-routine-remove]');
         if (!button) return;
         postRoutine({ action: 'remove', id: button.getAttribute('data-routine-remove') });
@@ -2376,6 +2638,7 @@
           if (chipPressKind(event.clientX - press.x, event.clientY - press.y) !== 'drag') return;
           press.dragging = true;
           chips.classList.add('is-dragging');
+          if ($('trip-stage')) $('trip-stage').classList.add('is-routine-drag');
         }
         event.preventDefault();
         moveGhost(event.clientX, event.clientY, press.title);
@@ -2389,7 +2652,15 @@
         var done = press;
         press = null;
         chips.classList.remove('is-dragging');
+        if ($('trip-stage')) $('trip-stage').classList.remove('is-routine-drag');
         clearChipDrag();
+        if (event.type === 'pointercancel') return;
+        if (!done.dragging && typeof window.agentSelectRoutine === 'function' &&
+            $('agent-dock') && $('agent-dock').dataset.state === 'awake') {
+          window.agentSelectRoutine({ id: done.routineId, title: done.title });
+          return;
+        }
+        if (done.dragging && !done.slot) { orderNote('拖到行程里的某一站旁边再松手。'); return; }
         dropRoutine(done.title, done.dragging ? done.slot : null, done.dragging && done.blocked);
       }
       chips.addEventListener('pointerdown', function (event) {
@@ -2399,6 +2670,7 @@
         if (!chip) return;
         press = {
           id: event.pointerId,
+          routineId: chip.getAttribute('data-routine-id'),
           x: event.clientX,
           y: event.clientY,
           title: chip.getAttribute('data-routine-title') || chip.textContent,
@@ -2501,7 +2773,7 @@
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', boot);
   else boot();
 
-  window.nhTrip = { reload: load, render: render, renderRoute: renderRoute };
+  window.nhTrip = { reload: load, render: render, renderRoute: renderRoute, loadRoutines: loadRoutines };
 
   // 给行程区（和别的板块）复用的地图入口：取点、重画、把某处地点摆到画面中间。
   // 「＋地点」和外部调用方走同一条 beginPick 路径，不再各写一套取点。
@@ -2525,7 +2797,10 @@
         return;
       }
       var host = $('trip-map');
-      if (window.nhMap3d && window.nhMap3d.focusAt && host) window.nhMap3d.focusAt(host, poi.x, poi.y);
+      if (mapView === '2d') {
+        planeCenter = { x: poi.x, y: poi.y };
+        drawMap(plan);
+      } else if (window.nhMap3d && window.nhMap3d.focusAt && host) window.nhMap3d.focusAt(host, poi.x, poi.y);
     }
   };
 })();

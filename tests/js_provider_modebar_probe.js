@@ -234,9 +234,9 @@ if (button.textContent !== '探针底图') fail('按钮文字是 ' + JSON.string
 if (button.getAttribute('aria-pressed') !== 'false') {
   fail('选中前 aria-pressed 应为 false，实际 ' + button.getAttribute('aria-pressed'));
 }
-// bar 的 click 是挂在 bar 上冒泡处理的，event.target 是按钮、closest('[data-map-mode]') 命中它自己。
-var barClick = (bar.listeners && bar.listeners.click) || [];
-if (!barClick.length) fail('.map-modes 上没挂 click 处理器，按钮点不动');
+// 视图和路线分置两侧，点击统一冒泡到地图外框，仍须走真的 choose → init。
+var barClick = (wrap.listeners && wrap.listeners.click) || [];
+if (!barClick.length) fail('地图外框没挂 click 处理器，底图按钮点不动');
 sandbox.console.log('[probe] barClick handlers=' + barClick.length + ' busy-guard?');
 var evt = { target: button };
 barClick.forEach(function (fn) { fn(evt); });
