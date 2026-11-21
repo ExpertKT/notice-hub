@@ -513,23 +513,24 @@ class PageStructureTest(unittest.TestCase):
 
         # 1) 连接页 NapCat 安装块：引擎状态 #napcat-engine 与安装说明同容器，所以只放这一处。
         install_box = PAGE_HTML.split('id="install-box"', 1)[1].split('class="connect-actions"', 1)[0]
-        check(install_box, "建议让 agent 来装", "连接页 NapCat 块")
+        check(install_box, "让 agent 来装", "连接页 NapCat 块")
         self.assertLess(install_box.index('id="napcat-engine"'), install_box.index(block))
         # 2) 首次配置向导第 1 步讲的是「一键接入装引擎」，属于 NapCat 接入。
         onboarding = PAGE_HTML.split('id="onboarding-title"', 1)[1].split('id="onboarding-error"', 1)[0]
-        check(onboarding, "建议让 agent 来装", "向导第 1 步")
+        check(onboarding, "让 agent 来装", "向导第 1 步")
         self.assertLess(onboarding.index("点「一键接入」装好引擎"), onboarding.index(block))
         # 3) 设置 → 版本更新卡片。
         update_card = PAGE_SCRIPT.split("updateCard.innerHTML = ", 1)[1][:4000]
-        check(update_card, "建议让 agent 来更新", "版本更新卡片")
+        check(update_card, "让 agent 来更新", "版本更新卡片")
         self.assertLess(update_card.index('id="update-checked"'), update_card.index(block))
         # 平台配置总览面板不放。
         wizard = PAGE_HTML.split('id="platform-setup-wizard"', 1)[1].split('id="announce-modal"', 1)[0]
         self.assertNotIn('class="agent-hint"', wizard, "通用平台配置面板不放 agent 提示")
-        # 全页合计三块，主句文案统一为「建议让 agent 来装/更新」。
-        self.assertEqual(PAGE_SOURCE.count(block), 3)
-        self.assertEqual(PAGE_SOURCE.count('class="agent-hint-open"'), 3)
-        self.assertEqual(PAGE_SOURCE.count("建议让 agent 来"), 3)
+        # 文案从「建议让 agent 来…」收敛为「让 agent 来…」：page.html 两块主句改「让 agent 来装」，
+        # settings.js 版本更新卡片主句改「让 agent 来更新」（不在本页源，另测），本页源命中 2 处。
+        self.assertEqual(PAGE_SOURCE.count(block), 2)
+        self.assertEqual(PAGE_SOURCE.count('class="agent-hint-open"'), 2)
+        self.assertEqual(PAGE_SOURCE.count("让 agent 来装"), 2)
 
         # 层级是这次的重点：主句字号必须大于说明行，且主句更实、说明更淡。
         lead_css = PAGE_HTML.split('agent-hint-lead{', 1)[1].split('}', 1)[0]
@@ -845,7 +846,7 @@ class DashboardThemeTest(unittest.TestCase):
         self.assertIn("display:flex;align-items:center;justify-content:center", overlay)
         self.assertIn(".journey-overlay[hidden]{display:none}", css)
         # 弹窗里仍然没有「跳过全部」这种假出口，只有「别再提醒」；也不许再有页面内的常驻容器。
-        self.assertIn('<button id="journey-dismiss" class="btn" type="button">别再提醒</button>', PAGE_SOURCE)
+        self.assertIn('<button id="journey-dismiss" class="btn" type="button">不再提醒</button>', PAGE_SOURCE)
         self.assertNotIn("暂时收起", PAGE_SOURCE)
         self.assertNotIn('<section id="journey" class="journey"', PAGE_SOURCE)
 
@@ -1250,7 +1251,7 @@ class DashboardThemeTest(unittest.TestCase):
         self.assertIn("item.body", feed)
         self.assertNotIn("item.summary", feed)
         self.assertNotIn("!data.ok", feed)
-        self.assertIn("暂无推送记录。", feed)
+        self.assertIn("还没有推送记录", feed)
 
     def test_inbox_attachment_renderer_keeps_text_and_hides_missing_image(self) -> None:
         start = PAGE_SOURCE.index("function renderInboxItem(")
@@ -1276,7 +1277,7 @@ class DashboardThemeTest(unittest.TestCase):
         inbox = PAGE_SOURCE[start:end]
         self.assertIn("countsBar.hidden = filterCounts.all === 0", inbox)
         self.assertIn("button.hidden = count === 0", inbox)
-        self.assertIn("当前筛选条件下暂无通知。", inbox)
+        self.assertIn("这个筛选下没有通知", inbox)
         self.assertIn("暂无判定结果。", inbox)
         self.assertNotIn("allCount", inbox)
         self.assertNotIn("先回溯聊天记录", inbox)
@@ -1324,7 +1325,7 @@ class DashboardThemeTest(unittest.TestCase):
         self.assertIn("replace(/^读了\\s*/, '')", block, "行首已有「读」标签，正文不能再以「读了」开头")
         # 对话态最开始那一屏以前是一整块空白，不知从哪下手
         self.assertIn('class="agent-empty"', PAGE_SOURCE, "空对话要给一句能照着说的示例")
-        self.assertIn("问它「今天还有哪些事」", PAGE_SOURCE)
+        self.assertIn("今天还有什么事", PAGE_SOURCE)
         self.assertIn(".agent-log:has(.agent-line) .agent-empty{display:none}", css,
                       "有第一句以后示例必须让位，不能一直挂在对话里")
 
@@ -1373,14 +1374,13 @@ class DashboardThemeTest(unittest.TestCase):
         self.assertIn("main:has(#agent-dock[data-state=awake]) .trip-map-wrap{height:104px}", css,
                       "窄带高度由地图那条给，抬头不吃它的高度")
         self.assertIn("main:has(#agent-dock[data-state=awake]) .trip-side", css, "对话时行程卡整块收起")
-        # 抬头节点还在地图前面，但不再占位：地图顶边和左边概览齐平。
-        # #trip-meta 留在这个节点里，手机概览那行「几趟」还靠它读。
+        # 地图顶栏移除，标题与几趟元数据仍保留给无障碍和概览读取。
         self.assertIn(".trip-head{display:none}", css)
         self.assertNotIn("main:has(#agent-dock[data-state=awake]) .trip-head{display:none", css)
         stage_html = PAGE_SOURCE.split('<section id="trip-stage"', 1)[1].split("</section>", 1)[0]
-        self.assertLess(stage_html.index('class="trip-head"'), stage_html.index('class="trip-side"'),
-                        "抬头在行程卡之前，才能横跨两栏留在最上面")
-        self.assertNotIn('class="trip-head"', stage_html.split('class="trip-side"', 1)[1])
+        self.assertNotIn('class="trip-head"', stage_html, "地图顶栏已移除，不留空壳")
+        self.assertIn('<h2 id="trip-title" class="sr-only">', stage_html, "保留地图区无障碍标题")
+        self.assertIn('<span id="trip-meta" class="trip-meta" hidden>', stage_html, "概览仍能读几趟的元数据")
         page = PAGE_DIR.joinpath("js", "trip.js").read_text(encoding="utf-8")
         self.assertIn("if ((host.parentNode ? host.parentNode.getBoundingClientRect().height : box.height) < 200) {", page,
                       "扁带里画等距图只会得到一堆小方块，必须切行程条")
@@ -1524,8 +1524,10 @@ class DashboardThemeTest(unittest.TestCase):
         self.assertIn("pick.id = 'map-here-select';", page)
         self.assertIn("'<option value=\"\">我在…</option>'", page)
         self.assertIn("body: JSON.stringify({ action: 'here', place: place }),", page)
-        # 没有起点时得明说怎么标，而不是默认让人以为起点是第一个地点。
-        self.assertIn("还没标你在哪：点「我在…」选一栋楼，路线按那儿算", page)
+        # 新动线由侧边游标给操作提示，底部不再挂一整句未定位提示。
+        self.assertNotIn("还没标你在哪：点「我在…」选一栋楼，路线按那儿算", page)
+        self.assertIn("移动游标以确定出发位置", page)
+        self.assertIn("cursor.addEventListener('click', function () { flyHere(cursor); });", page)
         # 用户是在对话框里说话的，提示也得落在对话框里：起点按课表算的地方，人未必还在那儿。
         self.assertIn("先说你在哪栋楼（「我在图书馆」），路线就按你那儿算", page)
         self.assertIn("var chatHint = null;", page)
@@ -1998,7 +2000,7 @@ class DashboardThemeTest(unittest.TestCase):
         self.assertGreater(PAGE_HTML.index('<main>'), tabs)
         self.assertIn("body[data-tab]:not([data-tab=tasks]) .summary{display:none}", PAGE_SOURCE)
         self.assertIn(".top-banner-row,.workspace,.bento{width:100%;max-width:var(--measure);margin-inline:auto;padding-inline:var(--gutter)}", PAGE_SOURCE)
-        self.assertIn(".top-banner-row{margin-top:var(--space-4);display:flex;flex-direction:column;gap:var(--space-2)}", PAGE_SOURCE)
+        self.assertIn(".top-banner-row{margin:0 auto var(--space-5);display:flex;flex-direction:column;gap:var(--space-5)}", PAGE_SOURCE)
         self.assertIn(".top-banner-row:not(:has(> :not([hidden]))){display:none}", PAGE_SOURCE)
         self.assertIn(".announcement-copy{min-width:0;white-space:normal}", PAGE_SOURCE)
         # 体检列表现在渲染在通知弹窗里：去掉外框与左侧竖线，交给弹窗卡片承载。
@@ -2123,7 +2125,7 @@ class DashboardThemeTest(unittest.TestCase):
         self.assertIn('id="pinned-panel"', PAGE_SOURCE)
         self.assertIn('id="pinned-list"', PAGE_SOURCE)
         self.assertIn('id="pinned-empty"', PAGE_SOURCE)
-        self.assertIn("还没有置顶日程。在待办卡片里点「置顶」，就会固定到这里。", PAGE_SOURCE)
+        self.assertIn("暂无置顶。点待办上的图钉固定到这里。", PAGE_SOURCE)
         # 置顶面板不许再挂浮球入口（beta.12 撤下时的契约）。2026-11-06 起浮球开关
         # 按负责人指令回到设置页托管卡（settings.js），所以 page.html 半边照旧锁全量；
         # PAGE_SCRIPT 半边只锁 renderPinned 函数体——设置页开关文案在 settings.js，不算。
@@ -2163,7 +2165,7 @@ class DashboardThemeTest(unittest.TestCase):
         for marker in ('id="subline"', 'id="progressLabel"', '<i id="progress">',
                        'role="progressbar"', '今日已完成'):
             self.assertNotIn(marker, overview)
-        self.assertIn("headline.textContent = data.headline || '今天没有待办'", PAGE_SOURCE)
+        self.assertIn("headline.textContent = data.headline || '今天没有安排'", PAGE_SOURCE)
         self.assertNotIn("progressLabel.textContent = progress + '%'", PAGE_SOURCE)
         self.assertNotIn("progressEl.style.transform = 'scaleX(' + boundedProgress / 100 + ')'", PAGE_SOURCE)
         self.assertNotIn("subline.textContent = data.subline", PAGE_SOURCE)
@@ -2178,7 +2180,7 @@ class DashboardThemeTest(unittest.TestCase):
         css = self._current_stylesheet()
         self.assertIn('id="timeline-axis"', PAGE_SOURCE)
         self.assertIn('id="timeline-board"', PAGE_SOURCE)
-        self.assertIn('>待办概览</span>', PAGE_SOURCE)
+        self.assertIn('>今日行程</span>', PAGE_SOURCE)
         self.assertIn('id="tab-detail-button"', PAGE_SOURCE)
         self.assertIn('id="agent-dock"', PAGE_SOURCE)
         # 时间段解析只有一处实现：起止两个时刻 + 中间的连接符；同一时刻重复出现不算窗口。
@@ -2225,7 +2227,7 @@ class DashboardThemeTest(unittest.TestCase):
         self.assertNotIn("setTimeout", wake)
         self.assertNotIn(".style.", wake)
         self.assertIn("--ease-drawer:cubic-bezier(0.32,0.72,0,1)", PAGE_SOURCE)
-        self.assertIn("transition:width 260ms var(--ease-drawer),padding 260ms var(--ease-drawer)", PAGE_SOURCE)
+        self.assertIn("transition:width 180ms var(--ease-in),height 180ms var(--ease-in)", PAGE_SOURCE)
         self.assertIn("transition:height 260ms var(--ease-drawer)", PAGE_SOURCE)
         self.assertIn(".agent-log{transform:none!important;transition:opacity 150ms linear!important}", PAGE_SOURCE)
         self.assertIn('id="agent-collapse"', PAGE_SOURCE)
@@ -2607,12 +2609,17 @@ class DashboardThemeTest(unittest.TestCase):
         self.assertIsNotNone(more, "找不到 .ov-more 那条规则")
         floors(more.group(1), ("min-width", "min-height"), ".ov-more")
 
-        # 控件确实被收进工具栏（不是各自浮着）：缩放键和「＋地点」由 JS 挂到 .map-modes 里。
+        # 新动线：缩放归右侧工具，新增地点只留在正式设置入口，触控尺寸不降低。
         page = PAGE_DIR.joinpath("js", "trip.js").read_text(encoding="utf-8")
         map3d = PAGE_DIR.joinpath("js", "map3d.js").read_text(encoding="utf-8")
-        self.assertIn("['.map3d-zoom', '.map-add'].forEach(function (sel) {", page)
-        self.assertIn("(bar || box).appendChild(button);", page)
+        settings = PAGE_DIR.joinpath("js", "settings.js").read_text(encoding="utf-8")
+        self.assertIn("['.map3d-zoom'].forEach(function (sel) {", page)
+        self.assertNotIn("button.className = 'map-add'", page)
+        self.assertIn('campus-poi-add', settings)
+        self.assertIn("wrap.querySelector('.map-tools')", map3d)
         self.assertIn("(bar || wrap).appendChild(box);", map3d)
+        for selector in ('.map-line-tools button', '.map-plane-zoom button', '.map-tools .map3d-zoom button'):
+            floors(self._rule(css, selector), ('width', 'height'), selector, 44)
 
     def test_calendar_month_turn_and_event_titles_are_explained(self) -> None:
         css = self._current_stylesheet()
