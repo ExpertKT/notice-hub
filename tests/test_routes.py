@@ -72,6 +72,7 @@ BASELINE_GET = (
     '/calendar.ics',
     '/floatball',
     '/floatball.html',
+    '/fonts/*',
     '/health',
     '/icon.svg',
     '/icon-192.png',
@@ -207,9 +208,9 @@ class RoutesTableTests(unittest.TestCase):
     def test_counts(self) -> None:
         self.assertEqual(len(routes.GET_ROUTES), 66)  # + 4 个位图图标（192/512/maskable/apple-touch）
         self.assertEqual(len(routes.POST_ROUTES), 43)  # + /api/tasks/place-hint、/api/tunnel/stop、/api/update/rollback
-        self.assertEqual(len(routes.GET_PATTERN_ROUTES), 1)   # /js/*
+        self.assertEqual(len(routes.GET_PATTERN_ROUTES), 2)  # /js/*、/fonts/*
         self.assertEqual(len(routes.POST_PATTERN_ROUTES), 1)  # /api/tasks/<id>
-        self.assertEqual(len(_labels("GET")), 67)  # 66 + /js/* 前缀
+        self.assertEqual(len(_labels("GET")), 68)  # 66 + 两个静态前缀
         self.assertEqual(len(_labels("POST")), 44)  # 43 + /api/tasks/<id>，另含基线漏登的 wechat/scan
 
     def test_every_registered_handler_exists(self) -> None:
@@ -221,7 +222,7 @@ class RoutesTableTests(unittest.TestCase):
             *((p, h, pub, lab) for p, h, pub, lab in routes.POST_PATTERN_ROUTES),
         ):
             handlers.add(handler)
-        self.assertEqual(len(handlers), 102, "100 个普通 handler + 2 个前缀 handler")
+        self.assertEqual(len(handlers), 103, "100 个普通 handler + 3 个前缀 handler")
         for name in handlers:
             _handler_node(name)
 
@@ -238,7 +239,7 @@ class RoutesTableTests(unittest.TestCase):
         self.assertEqual(public_post, PUBLIC_POST)
         self.assertEqual(
             [(prefix, public, label) for prefix, _, public, label in routes.GET_PATTERN_ROUTES],
-            [("/js/", True, "/js/*")],
+            [("/js/", True, "/js/*"), ("/fonts/", True, "/fonts/*")],
         )
 
     def test_tasks_tail_is_a_pattern_entry(self) -> None:

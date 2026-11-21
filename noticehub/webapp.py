@@ -3760,6 +3760,23 @@ class _Handler(SettingsPostMixin, BaseHTTPRequestHandler):
             return True
         return False
 
+    def _route_get_fonts(self, path: str) -> bool:
+        """只公开字体目录的直接子文件，不公开源码或字体许可证。"""
+        name = urllib.parse.unquote(path[len("/fonts/"):])
+        root = (_WEB_STATIC / "fonts").resolve()
+        try:
+            font = (root / name).resolve()
+            if (Path(name).name != name or font.parent != root
+                    or font.suffix != ".woff2" or not font.is_file()):
+                self._json(404, {"ok": False, "error": "not found"})
+                return True
+            raw = font.read_bytes()
+        except (OSError, ValueError):
+            self._json(404, {"ok": False, "error": "not found"})
+            return True
+        self._reply(200, raw, "font/woff2", "no-store")
+        return True
+
     def do_GET(self) -> None:  # noqa: N802 - 基类命名
         path = urllib.parse.urlparse(self.path).path.rstrip("/") or "/"
         if self._respond_if_throttled():

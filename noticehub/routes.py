@@ -129,6 +129,7 @@ POST_ROUTES: dict[str, tuple[str, bool]] = {
 # (前缀, 处理方法名, 是否免鉴权, 基线里登记的名字)
 GET_PATTERN_ROUTES: tuple[tuple[str, str, bool, str], ...] = (
     ("/js/", "_route_get_js", True, "/js/*"),
+    ("/fonts/", "_route_get_fonts", True, "/fonts/*"),
 )
 
 POST_PATTERN_ROUTES: tuple[tuple[str, str, bool, str], ...] = (
