@@ -198,18 +198,41 @@ function ribbon(points, width, h) {
   }));
 }
 
+// 「直线」档：两点之间架一道拱起来的立体弧（二次贝塞尔），不是平面直尺。
+// 弧高由调用方按「屏幕上多高」换回世界单位：短腿在 390 的窄图上也留得住 40px 的拱，
+// 不然 2→3 这种一百多个单位的腿会压成一块看不出是弧的疙瘩（长腿封顶 100px）。
+// 楼最高 22×2.4≈53 个单位，弧顶再怎么矮也得高过这个数，否则被楼吃掉。
+// 注意贝塞尔的顶点只有控制点高度的一半：控制点按「顶点×2」给。
+// 半径同样由调用方按画布换算成「屏幕上约 2.6px」。
+function arcRibbon(from, to, colour, cx, cz, radius, apex) {
+  var span = Math.hypot(to[0] - from[0], to[1] - from[1]);
+  if (span < 1) return null;
+  var top = Math.max(110, apex || 0);
+  var curve = new THREE.QuadraticBezierCurve3(
+    new THREE.Vector3(from[0] - cx, 0.6, from[1] - cz),
+    new THREE.Vector3((from[0] + to[0]) / 2 - cx, top * 2, (from[1] + to[1]) / 2 - cz),
+    new THREE.Vector3(to[0] - cx, 0.6, to[1] - cz)
+  );
+  return new THREE.Mesh(
+    new THREE.TubeGeometry(curve, 28, radius || 6, 10, false),
+    new THREE.MeshLambertMaterial({ color: new THREE.Color(colour) })
+  );
+}
+
 // 路线上的箭头：每段中点摆一个，方向是「从这一站到下一站」。
-function arrowHead(from, to, colour, h, size) {
+// ox/oz 是取景平移量：几何体建完就挪，省得调用方再逐个 translate。
+function arrowHead(from, to, colour, h, size, ox, oz) {
   var dx = to[0] - from[0]; var dz = to[1] - from[1];
   var len = Math.hypot(dx, dz) || 1;
   dx /= len; dz /= len;
   var mx = (from[0] + to[0]) / 2; var mz = (from[1] + to[1]) / 2;
+  var sx = ox || 0; var sz = oz || 0;
   var px = -dz; var pz = dx;
   var geo = new THREE.BufferGeometry();
   geo.setAttribute('position', new THREE.Float32BufferAttribute([
-    mx + dx * size, h, mz + dz * size,
-    mx - dx * size * 0.5 + px * size * 0.6, h, mz - dz * size * 0.5 + pz * size * 0.6,
-    mx - dx * size * 0.5 - px * size * 0.6, h, mz - dz * size * 0.5 - pz * size * 0.6
+    mx + dx * size - sx, h, mz + dz * size - sz,
+    mx - dx * size * 0.5 + px * size * 0.6 - sx, h, mz - dz * size * 0.5 + pz * size * 0.6 - sz,
+    mx - dx * size * 0.5 - px * size * 0.6 - sx, h, mz - dz * size * 0.5 - pz * size * 0.6 - sz
   ], 3));
   geo.computeVertexNormals();
   return new THREE.Mesh(geo, new THREE.MeshBasicMaterial({
@@ -474,11 +497,25 @@ function render(host, plan, opt, box, model) {
 
   // 路线：一条带子铺在路上，中间摆箭头，站号在 pin 里（1、2、3…），一眼能看出先后。
   // 带子铺在 -0.4：压住底图的路面，又还在楼体（0 起）下面，像画在路面上的一笔。
-  // 走向取后端的 `trip.line`（绕楼、贴路）；切到「直线」档就直接连楼与楼。
+  // 走向取后端的 `trip.line`（绕楼、贴路）；切到「直线」档不连平面直尺，改画拱起来的立体弧。
+  var straightLine = lineMode() === 'straight';
+  // 整校塞进画布，world→px 大致是 min(W,Hh)/(reach*2.2)；两条换算都按它来，
+  // 保证不管 1280 还是 390，弧的粗细（约 2.6px）和拱起的高度（26–90px）都是同一档。
+  var unitPx = Math.min(W, Hh) / (reach * 2.2);
+  var arcRadius = Math.max(4, Math.min(16, 2.6 / unitPx));
   (plan.trips || []).forEach(function (trip, ti) {
     var flat = lineOf(trip, byId);
     if (flat.length < 2) return;
     var colour = token(ti === 0 ? '--map-road1' : '--map-road2');
+    if (straightLine) {
+      for (var s = 0; s < flat.length - 1; s += 1) {
+        var span = Math.hypot(flat[s + 1][0] - flat[s][0], flat[s + 1][1] - flat[s][1]);
+        var apex = Math.max(40 / unitPx, Math.min(100 / unitPx, span * 0.6));
+        var arc = arcRibbon(flat[s], flat[s + 1], colour, cx, cz, arcRadius, apex);
+        if (arc) scene.add(arc);
+      }
+      return;
+    }
     // 12 个绘制单位：整校塞进两百来像素的面板时，7 个单位只有一像素宽，看不出走了哪条路。
     var band = ribbon(flat, 12, 0);
     band.material.color.set(colour);
@@ -486,8 +523,8 @@ function render(host, plan, opt, box, model) {
     band.material.depthWrite = false;
     scene.add(band);
     for (var i = 0; i < flat.length - 1; i += 1) {
-      var arrow = arrowHead(flat[i], flat[i + 1], colour, 0, 16);
-      arrow.geometry.translate(-cx, -0.35, -cz);
+      var arrow = arrowHead(flat[i], flat[i + 1], colour, 0, 16, cx, cz);
+      arrow.geometry.translate(0, -0.35, 0);
       scene.add(arrow);
     }
   });
@@ -719,8 +756,13 @@ function zoomBox(host) {
       if (what === 'reset') {
         state.angle = 0;
         lastAngle = 0;
+        // 取景中心也得回原点：只把角度归零、缩放归 1，拖过的景还在原处，
+        // 用户看到的就是「点了复位什么都没动」。
+        if (state.target) state.target.set(0, 0, 0);
         try { localStorage.setItem('nh_map_angle', '0'); } catch (e) {}
         zoomTo(state, 1);
+        // zoomTo 在缩放已经≈1 时直接 return，画面不会重画：这里补一次。
+        if (Math.abs(state.zoom - 1) < 0.001) paint(state);
         return;
       }
       zoomTo(state, state.zoom * (what === 'in' ? 1.35 : 1 / 1.35));

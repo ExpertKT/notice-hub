@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import os
 import tempfile
+import time
 import unittest
 import urllib.request
 from pathlib import Path
@@ -44,6 +45,11 @@ class MapToolsTest(unittest.TestCase):
                                         headers={"X-Token": "map-probe", "Content-Type": "application/json"})
         with urllib.request.urlopen(request, timeout=20) as response:
             return json.load(response)
+
+    def plan(self):
+        request = urllib.request.Request(self.base + "/api/agent/plan", headers={"X-Token": "map-probe"})
+        with urllib.request.urlopen(request, timeout=20) as response:
+            return json.load(response)["plan"]
 
     def shot(self, page, name):
         output = os.environ.get("NH_MAP_SHOTS")
@@ -130,6 +136,116 @@ class MapToolsTest(unittest.TestCase):
                         context.close()
             browser.close()
 
+    def marker_offset(self, page, x, y):
+        """标记中心减掉同一校园坐标的投影：钉在图上就该是 0，钉在页面上就会漂。"""
+        return page.evaluate("""([x, y]) => {
+            const host = document.querySelector('#trip-map');
+            const marker = document.querySelector('.map-here-marker');
+            const hb = host.getBoundingClientRect();
+            const p = window.nhMap3d.at(host, x, y);
+            const r = marker.getBoundingClientRect();
+            return {dx: (r.x + r.width / 2) - (hb.x + p.x), dy: (r.y + r.height / 2) - (hb.y + p.y)};
+        }""", [x, y])
+
+    def assert_on_map(self, page, x, y, label):
+        deadline = time.time() + 3
+        offset = None
+        while time.time() < deadline:
+            offset = self.marker_offset(page, x, y)
+            if abs(offset['dx']) <= 2 and abs(offset['dy']) <= 2:
+                return
+            page.wait_for_timeout(100)
+        self.fail('%s：标记没跟住校园坐标 %r' % (label, offset))
+
+    def test_plan_line_detail_matches_routed_line(self):
+        """每趟的走法明细必须随 plan 下来：前端只认这条，不许自己猜。"""
+        plan = self.plan()
+        legs = 0
+        for trip in plan['trips']:
+            if len(trip.get('line') or []) < 2:
+                continue
+            detail = trip.get('line_detail')
+            self.assertTrue(detail, '有折线就该有每段走法明细：%r' % trip.get('from_place'))
+            for leg in detail:
+                self.assertIn(leg['mode'], ('graph', 'grid', 'straight'))
+                self.assertGreater(leg['length'], 0)
+                self.assertGreater(leg['crow'], 0)
+                if leg['mode'] == 'graph':
+                    self.assertGreaterEqual(leg['detour'], 1.0, leg)
+                legs += 1
+        self.assertGreater(legs, 0, '演示数据至少得有一段路')
+
+    def test_cursor_tracks_map_coordinates_and_toggles(self):
+        with sync_playwright() as pw:
+            browser = pw.chromium.launch(channel=os.environ.get("NH_BROWSER_CHANNEL", "msedge"), headless=True)
+            try:
+                context = browser.new_context(viewport={"width": 1280, "height": 900})
+                page = context.new_page()
+                page.add_init_script("localStorage.setItem('nh_map_mode','sketch');")
+                open_authed_page(context, page, self.base, "map-probe")
+                page.wait_for_function("document.querySelector('#trip-map').dataset.map3d === '1'")
+                page.evaluate('document.fonts.ready')
+                cursor = page.locator('.map-cursor-tool')
+                self.assertEqual(0, page.locator('.map-here-marker:visible').count(), '空闲态不该挂着游标')
+                self.assertEqual('false', cursor.get_attribute('aria-pressed'))
+                cursor.click()
+                marker = page.locator('.map-here-marker')
+                marker.wait_for(state='visible')
+                self.assertEqual('true', cursor.get_attribute('aria-pressed'))
+                page.evaluate("document.querySelector('.map-here-marker').getAnimations().forEach(a=>a.finish())")
+                # 看得见的只有一颗 14px 圆点；44px 是透明命中区
+                dot = page.locator('.map-here-marker .map-here-dot')
+                self.assertEqual(1, dot.locator('circle').count(), '点必须是圆，不能被画成方块')
+                dotbox = dot.bounding_box()
+                self.assertLessEqual(max(dotbox['width'], dotbox['height']), 20, dotbox)
+                box = marker.bounding_box()
+                self.assertGreaterEqual(min(box['width'], box['height']), 44, box)
+                with page.expect_response(lambda r: '/api/agent/plan' in r.url and r.request.method == 'POST') as saved:
+                    page.mouse.move(box['x'] + box['width'] / 2, box['y'] + box['height'] / 2)
+                    page.mouse.down()
+                    page.mouse.move(box['x'] + box['width'] / 2 + 26, box['y'] + box['height'] / 2 + 16, steps=6)
+                    page.mouse.up()
+                self.assertEqual(200, saved.value.status)
+                here = self.plan()['here']
+                self.assert_on_map(page, here['x'], here['y'], '保存起点后')
+                page.locator('[data-map-zoom="in"]').click()
+                self.assert_on_map(page, here['x'], here['y'], '放大后')
+                page.mouse.move(800, 380)
+                page.mouse.down()
+                page.mouse.move(860, 380, steps=6)
+                page.mouse.up()
+                self.assert_on_map(page, here['x'], here['y'], '转视角后')
+                page.locator('[data-map-zoom="reset"]').click()
+                self.assert_on_map(page, here['x'], here['y'], '复位后')
+                # 复位还要把取景中心一起还回去：focus 挪过的中心，reset 不还原就还在别处
+                poi = self.plan()['pois'][3]
+                fixed = lambda: page.evaluate("""([x, y]) => {
+                    const host = document.querySelector('#trip-map');
+                    const hb = host.getBoundingClientRect();
+                    const p = window.nhMap3d.at(host, x, y);
+                    return {x: hb.x + p.x, y: hb.y + p.y};
+                }""", [poi['x'], poi['y']])
+                home = fixed()
+                page.evaluate("(id) => window.nhMap.focus(id)", poi['id'])
+                page.wait_for_timeout(150)
+                moved = fixed()
+                self.assertGreater(abs(moved['x'] - home['x']) + abs(moved['y'] - home['y']), 4, moved)
+                self.assert_on_map(page, here['x'], here['y'], 'focus 后')
+                page.locator('[data-map-zoom="reset"]').click()
+                page.wait_for_timeout(150)
+                back = fixed()
+                self.assertLessEqual(abs(back['x'] - home['x']), 2, back)
+                self.assertLessEqual(abs(back['y'] - home['y']), 2, back)
+                self.assert_on_map(page, here['x'], here['y'], '复位后')
+                cursor.click()
+                self.assertTrue(marker.evaluate("(m) => m.hidden"), '再点一次必须收起来')
+                self.assertEqual('false', cursor.get_attribute('aria-pressed'))
+                self.assertEqual('0', page.locator('.map-cursor-prompt').evaluate("el=>getComputedStyle(el).opacity"),
+                                 '收起游标后那句提示也该灭掉')
+                context.close()
+            finally:
+                browser.close()
+
     def test_touch_lens_uses_twofold_scale_without_webgl(self):
         with sync_playwright() as pw:
             browser = pw.chromium.launch(channel=os.environ.get('NH_BROWSER_CHANNEL', 'msedge'), headless=True)
@@ -145,6 +261,8 @@ class MapToolsTest(unittest.TestCase):
                 self.assertNotEqual('1', page.locator('#trip-map').get_attribute('data-map3d'))
                 page.locator('[data-map-view="2d"]').click()
                 page.locator('[data-map-view="2d"]').press('Escape')
+                # 针只在「游标拿出来了」时存在：先点侧栏那枚按钮把它叫出来。
+                page.locator('.map-cursor-tool').click()
                 marker = page.locator('.map-here-marker')
                 self.assertTrue(marker.is_visible())
                 box = marker.bounding_box()

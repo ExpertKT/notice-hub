@@ -40,8 +40,12 @@ SIMPLIFY_PX = 6.0
 MAX_DETOUR = 2.2
 
 
-# 路网这一档：直线长度的多少倍以内才肯用（比格子的 MAX_DETOUR 收得更紧，避免又绕成 1106 米）。
+# 路网这一档：直线长度的多少倍以内才肯用。两头改成贴到最近的路边以后，短截短了一截，
+# 沿主路走多绕一点是正常的；真正的取舍在下面 GRAPH_PREFER（跟格子路线比长短）。
 GRAPH_MAX_DETOUR = 1.9
+# 沿路网的那条最多比格子 A* 长这么多倍才用它：路网是地图上真有的路，绕一点也认，
+# 但绕成三倍就不该拿「沿路」当理由让人多走路。
+GRAPH_PREFER = 1.15
 # 两头接路时，从楼门走到最近路节点的短截最多多长（快照像素，约 117 米）。再远就不算「接得上路」。
 MAX_STUB_PX = 130.0
 # 顶点去重、以及一条路贴着另一条路顶点多近时拆段的阈值（快照像素）。
@@ -315,14 +319,64 @@ def _through_block(a: tuple[float, float], b: tuple[float, float], step: float =
     return False
 
 
-def _nearest_node(point: tuple[float, float], edges: dict[int, list[tuple[int, float]]], nodes: list[tuple[float, float]]) -> int | None:
-    """最近的图节点编号，没有节点就 None。"""
-    best, best_d = None, float("inf")
-    for nid, (x, y) in enumerate(nodes):
-        d = (x - point[0]) ** 2 + (y - point[1]) ** 2
-        if d < best_d:
-            best, best_d = nid, d
-    return best
+def _through_foreign_block(a: tuple[float, float], b: tuple[float, float], step: float = 6.0) -> bool:
+    """两头短截除了「自己脚下那栋楼」以外，会不会从别的楼里穿过去。
+
+    楼心坐标（POI 就在楼的重心）到最近路口必然穿过自己这栋楼——那不是穿墙，是没有门的数据。
+    以前拿 `_through_block` 一刀切，结果每条腿都被判成穿楼，路网一段也用不上，
+    绕楼全是格子 A* 摸出来的：用户看到的就是「只绕楼体、不接路网」。
+    """
+    length = math.hypot(b[0] - a[0], b[1] - a[1])
+    blocks = _blocks()
+    if not blocks:
+        return False
+    own = [i for i, poly in enumerate(blocks) if _inside(poly, a[0], a[1]) or _inside(poly, b[0], b[1])]
+    steps = max(1, int(length / step))
+    for i in range(steps + 1):
+        t = i / steps
+        x = a[0] + (b[0] - a[0]) * t
+        y = a[1] + (b[1] - a[1]) * t
+        for idx, poly in enumerate(blocks):
+            if idx in own:
+                continue
+            if _inside(poly, x, y):
+                return True
+    return False
+
+
+def _foreign_block_hit(points: Sequence[Sequence[float]], ends: Sequence[Sequence[float]]) -> bool:
+    """折线有没有从「别人的」楼里、水里穿过去：`ends` 两头自己所在的楼不算。
+
+    一条腿两头是两栋楼的楼心，出门那一截必然压着自家楼的轮廓；把自家楼也算进去，
+    每条线都成了「穿墙」，最后只能退回一条真的穿墙的直线。别人的楼与水面才是穿墙。
+    也接受只给一个点（当零长度线段看）。
+    """
+    blocks = _blocks()
+    if not blocks:
+        return False
+    own = {
+        index
+        for index, poly in enumerate(blocks)
+        for end in ends
+        if _inside(poly, float(end[0]), float(end[1]))
+    }
+    count = max(1, len(points) - 1)
+    for i in range(count):
+        a = points[i]
+        b = points[min(i + 1, len(points) - 1)]
+        ax, ay = float(a[0]), float(a[1])
+        span = math.hypot(float(b[0]) - ax, float(b[1]) - ay)
+        steps = max(1, int(span / 6.0))
+        for s in range(steps + 1):
+            t = s / steps
+            x = ax + (float(b[0]) - ax) * t
+            y = ay + (float(b[1]) - ay) * t
+            for index, poly in enumerate(blocks):
+                if index in own:
+                    continue
+                if _inside(poly, x, y):
+                    return True
+    return False
 
 
 def _dijkstra(start: int, goal: int, edges: dict[int, list[tuple[int, float]]]) -> list[int] | None:
@@ -349,34 +403,89 @@ def _dijkstra(start: int, goal: int, edges: dict[int, list[tuple[int, float]]]) 
     return None
 
 
+def _snap_on_road(
+    point: tuple[float, float],
+    nodes: list[tuple[float, float]],
+    edges: dict[int, list[tuple[int, float]]],
+) -> dict[str, Any] | None:
+    """把一点贴到路网上最近、而且出门不穿别的楼的那条边。
+
+    只接最近节点是不够的：楼门口往往正对着一条路的中段，而节点都在路口，先走到路口
+    再折回来，光短截就有一百多像素，绕行很容易超出上限，最后整段退回格子 A* 摸出来。
+    最近的那条边也不一定走得出去——它可能在隔壁楼背后，直线过去要穿楼；所以按距离从近到远
+    逐个试，第一个「短截不穿别的楼」的才算数。
+    """
+    found: list[tuple[float, tuple[float, float], int, int, float, float]] = []
+    for u, neighbours in edges.items():
+        ax, ay = nodes[u]
+        for v, cost in neighbours:
+            if v < u:
+                continue  # 无向边两头都记了一次，只算一遍
+            bx, by = nodes[v]
+            dx, dy = bx - ax, by - ay
+            span = dx * dx + dy * dy
+            if span < 1e-9:
+                continue
+            t = ((point[0] - ax) * dx + (point[1] - ay) * dy) / span
+            t = 0.0 if t < 0.0 else (1.0 if t > 1.0 else t)
+            px, py = ax + dx * t, ay + dy * t
+            d = math.hypot(point[0] - px, point[1] - py)
+            if d > MAX_STUB_PX:
+                continue
+            found.append((d, (px, py), u, v, cost / math.sqrt(span)))
+    if not found:
+        return None
+    found.sort(key=lambda item: item[0])
+    for d, spot, u, v, factor in found:
+        if _through_foreign_block(point, spot):
+            continue
+        return {
+            "point": spot,
+            "links": ((u, math.hypot(spot[0] - nodes[u][0], spot[1] - nodes[u][1]) * factor),
+                      (v, math.hypot(spot[0] - nodes[v][0], spot[1] - nodes[v][1]) * factor)),
+            "dist": d,
+        }
+    return None
+
+
 def _graph_leg(here: tuple[float, float], there: tuple[float, float], crow: float) -> list[tuple[float, float]] | None:
-    """沿路网走这一段：两端接最近路节点，短截短且不穿楼、总长不超过 crow×GRAPH_MAX_DETOUR 才用。"""
+    """沿路网走这一段：两端贴到最近的路上，短截短且不穿别的楼、总长不超过 crow×GRAPH_MAX_DETOUR 才用。"""
     graph = _road_graph()
     nodes = graph["nodes"]
     edges = graph["edges"]
     if not nodes:
         return None
-    start = _nearest_node(here, edges, nodes)
-    goal = _nearest_node(there, edges, nodes)
+    start = _snap_on_road(here, nodes, edges)
+    goal = _snap_on_road(there, nodes, edges)
     if start is None or goal is None:
         return None
-    stub_a = math.hypot(nodes[start][0] - here[0], nodes[start][1] - here[1])
-    stub_b = math.hypot(nodes[goal][0] - there[0], nodes[goal][1] - there[1])
-    if stub_a > MAX_STUB_PX or stub_b > MAX_STUB_PX:
+    if start["dist"] > MAX_STUB_PX or goal["dist"] > MAX_STUB_PX:
         return None
-    if _through_block(here, nodes[start]) or _through_block(nodes[goal], there):
+    if _through_foreign_block(here, start["point"]) or _through_foreign_block(goal["point"], there):
         return None
-    path = _dijkstra(start, goal, edges)
+    # 贴上去的两个点是虚拟节点，只活在这一段里：不写回缓存，也不改缓存里的边表。
+    spots = list(nodes) + [start["point"], goal["point"]]
+    virtual_start = len(nodes)
+    virtual_goal = len(nodes) + 1
+    local = dict(edges)
+    for vid, snap in ((virtual_start, start), (virtual_goal, goal)):
+        links = list(snap["links"])
+        local[vid] = links
+        for u, weight in links:
+            arm = list(local.get(u) or ())
+            arm.append((vid, weight))
+            local[u] = arm
+    path = _dijkstra(virtual_start, virtual_goal, local)
     if not path:
         return None
-    total = stub_a + stub_b + sum(
-        math.hypot(nodes[path[i + 1]][0] - nodes[path[i]][0], nodes[path[i + 1]][1] - nodes[path[i]][1])
+    total = start["dist"] + goal["dist"] + sum(
+        math.hypot(spots[path[i + 1]][0] - spots[path[i]][0], spots[path[i + 1]][1] - spots[path[i]][1])
         for i in range(len(path) - 1)
     )
     if crow > 1.0 and total > crow * GRAPH_MAX_DETOUR:
         return None
-    out = [here, nodes[start]]
-    out.extend(nodes[n] for n in path[1:])
+    out = [here]
+    out.extend(spots[n] for n in path)
     out.append(there)
     return out
 
@@ -666,7 +775,11 @@ def _stub_skips(leg: Sequence[Sequence[float]]) -> tuple[float, float]:
     return head, tail
 
 
-def road_line(points: Sequence[Sequence[float]], simplify_px: float = SIMPLIFY_PX) -> list[list[float]]:
+def road_line(
+    points: Sequence[Sequence[float]],
+    simplify_px: float = SIMPLIFY_PX,
+    detail: list[dict[str, Any]] | None = None,
+) -> list[list[float]]:
     """快照像素的一串点 -> 绕楼、贴路的折线（仍是快照像素）。
 
     入参与 `_blocks()`、`campus-geo.json` 的 `px`、前端 `toScreen` 是同一个空间。
@@ -674,8 +787,11 @@ def road_line(points: Sequence[Sequence[float]], simplify_px: float = SIMPLIFY_P
     `trips`、测试）一律传快照像素：等于转了两遍，A* 找的是一对错位的点之间的路，
     折线端点对、中段从楼里穿过去。换算已删。
 
-    每段先试路网图（沿真路走，只在绕行不超过直线 1.9 倍时用），不行再退格子 A*，
-    再不行就那一段原样给直线：画图的那边不用为「有没有数据」分两套代码。
+    每一段两条路都算一遍：沿路网的那条（贴到最近的路边再走 Dijkstra）和格子 A* 那条，
+    路网不比格子慢太多就用路网——用户要看的是「照着地图上的路走」，不是最省一步的斜穿。
+    两条都不行就那一段原样给直线。传 `detail` 时，每段落一条
+    `{"from", "to", "mode": "graph"|"grid"|"straight", "crow", "length", ...}`，
+    界面据此说清「这段接了路网 / 这段只能绕楼体」，不假装。
     """
     pts = [[float(p[0]), float(p[1])] for p in points if p is not None]
     if len(pts) < 2:
@@ -693,12 +809,9 @@ def road_line(points: Sequence[Sequence[float]], simplify_px: float = SIMPLIFY_P
             merged.append(there)
             continue
         leg: list[tuple[float, float]] | None = None
-        graph = _graph_leg(here, there, crow)
-        if graph is not None:
-            head, tail = _stub_skips(graph)
-            if not _leg_hits_building(graph, blocks, skip_head=head, skip_tail=tail):
-                leg = graph
-        if leg is None and grid:
+        mode = "straight"
+        walk: list[tuple[float, float]] | None = None
+        if grid:
             start = _free_near(grid, int((here[0] - grid["x0"]) / CELL), int((here[1] - grid["y0"]) / CELL))
             goal = _free_near(grid, int((there[0] - grid["x0"]) / CELL), int((there[1] - grid["y0"]) / CELL))
             if start is not None and goal is not None:
@@ -709,10 +822,32 @@ def road_line(points: Sequence[Sequence[float]], simplify_px: float = SIMPLIFY_P
                     # 但绕出来的线自己也得是干净的——「直线不好」不是「随便收下」的理由。
                     straight_bad = _leg_hits_building([here, there], blocks)
                     head, tail = _stub_skips(walk)
-                    if (
+                    if not (
                         straight_bad or crow <= 1.0 or _polyline_length(walk) <= crow * MAX_DETOUR
-                    ) and not _leg_hits_building(walk, blocks, skip_head=head, skip_tail=tail):
-                        leg = walk
+                    ) or _leg_hits_building(walk, blocks, skip_head=head, skip_tail=tail):
+                        walk = None
+        # 路网是地图上真有的路，但快照里有些路段本身就压在楼轮廓上：整段拿「不穿楼」去卡，
+        # 能用的路网也会被退成格子 A* 摸出来的绕楼线。所以只挡「从别人的楼里穿过去」——
+        # 两头自己那栋楼不算（楼心就是 POI，出门必然穿自家楼）。
+        graph = _graph_leg(here, there, crow)
+        if graph is not None and _foreign_block_hit(graph, (here, there)):
+            graph = None
+        if graph is not None:
+            graph_len = _polyline_length(graph)
+            if walk is None or graph_len <= _polyline_length(walk) * GRAPH_PREFER:
+                leg, mode = graph, "graph"
+        if leg is None and walk is not None:
+            leg, mode = walk, "grid"
+        if detail is not None:
+            length = _polyline_length(leg) if leg else crow
+            detail.append({
+                "from": [round(here[0], 1), round(here[1], 1)],
+                "to": [round(there[0], 1), round(there[1], 1)],
+                "mode": mode,
+                "crow": round(crow, 1),
+                "length": round(length, 1),
+                "detour": round(length / crow, 2) if crow else None,
+            })
         merged.append(here)
         if leg is None:
             merged.append(there)
@@ -722,10 +857,12 @@ def road_line(points: Sequence[Sequence[float]], simplify_px: float = SIMPLIFY_P
     # 平滑一下再简化：Chaikin 把路网的直角切成圆角，端点不动。
     smoothed = _chaikin([list(p) for p in merged])
     simplified = _simplify(smoothed, simplify_px)
-    # 平滑可能把某个点挤进楼里，那种点直接删掉（端点保留）。
+    # 平滑可能把某个点挤进楼里，那种点直接删掉（端点保留）。只删「别人的楼」里的点：
+    # 两头自己那栋楼必然压着几个点，全删掉会把折线抹成一条穿墙的直线。
+    ends = (pts[0], pts[-1])
     out = [[round(simplified[0][0], 1), round(simplified[0][1], 1)]]
     for point in simplified[1:-1]:
-        if _inside_any_building((point[0], point[1]), blocks):
+        if _foreign_block_hit([[point[0], point[1]]], ends):
             continue
         out.append([point[0], point[1]])
     out.append([simplified[-1][0], simplified[-1][1]])
@@ -736,22 +873,18 @@ def road_line(points: Sequence[Sequence[float]], simplify_px: float = SIMPLIFY_P
         cleaned.append([round(point[0], 1), round(point[1], 1)])
     cleaned[-1] = [round(out[-1][0], 1), round(out[-1][1], 1)]
     # 圆角和简化会把拐角切进楼里/水面里（实测立德楼→立行楼切进 block 13 五个采样点）。
-    # 走格子那条线本身是干净的，那就退回只简化、不切角的原折线：难看一点，但不穿墙。
-    head, tail = _stub_skips(cleaned)
-    if _leg_hits_building(cleaned, blocks, skip_head=head, skip_tail=tail):
+    # 穿到别人的楼就退回只简化、不切角的原折线：难看一点，但不穿墙。
+    if _foreign_block_hit(cleaned, ends):
         plain = _simplify([list(p) for p in merged], simplify_px)
-        head, tail = _stub_skips(plain)
-        if not _leg_hits_building([p for p in plain], blocks, skip_head=head, skip_tail=tail):
+        if not _foreign_block_hit(plain, ends):
             cleaned = [[round(p[0], 1), round(p[1], 1)] for p in plain]
-        else:
-            head, tail = _stub_skips(merged)
-            if not _leg_hits_building(merged, blocks, skip_head=head, skip_tail=tail):
-                cleaned = []
-                for point in merged:
-                    got = [round(point[0], 1), round(point[1], 1)]
-                    if not cleaned or math.hypot(got[0] - cleaned[-1][0], got[1] - cleaned[-1][1]) >= 2.0:
-                        cleaned.append(got)
-                cleaned[-1] = [round(pts[-1][0], 1), round(pts[-1][1], 1)]
+        elif not _foreign_block_hit(merged, ends):
+            cleaned = []
+            for point in merged:
+                got = [round(point[0], 1), round(point[1], 1)]
+                if not cleaned or math.hypot(got[0] - cleaned[-1][0], got[1] - cleaned[-1][1]) >= 2.0:
+                    cleaned.append(got)
+            cleaned[-1] = [round(pts[-1][0], 1), round(pts[-1][1], 1)]
     return cleaned
 
 

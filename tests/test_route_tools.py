@@ -127,6 +127,8 @@ class RouteToolsTest(unittest.TestCase):
 
         # 原来这里拿「立德楼→立行楼」当走不通的例子，那是坐标换算错位算出来的：
         # 修好之后这一段能绕过去（2.05 倍直线，合法且不穿楼）。换成真的凑不出折线的一对。
-        blocked = route_tools.plan_route(['图书馆', '第二餐厅'])
+        # 后来又换过一次：「图书馆→第二餐厅」在「吸附到最近一段路边」之后也能沿路网走了
+        # （1.39 倍直线、不穿别人的楼），那就不是失败路径了。8号楼→第一餐厅仍旧凑不出折线。
+        blocked = route_tools.plan_route(['8号楼', '第一餐厅'])
         self.assertTrue(blocked['legs'][0]['degraded'])
         self.assertEqual(blocked['legs'][0]['reason'], 'straight')

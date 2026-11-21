@@ -165,6 +165,9 @@ def _attach_road_lines(plan: dict[str, Any], pois: list[dict[str, Any]]) -> None
     A* 走出来的线一定绕开楼；实在绕不通（或绕得离谱）就那一段退回直线。
 
     页面上还有「沿路 / 直线」两档：直线档不用这份数据，两条路都不丢。
+    每段的走法也一起给出去（line_detail）：沿校园路网的是 `graph`，绕楼体的是 `grid`，
+    两点之间路网不连通才 `straight`。前端只认这条明细来告诉用户「哪几段是真沿路」，
+    不自己猜——绕楼体硬画成的弯不能冒充路网。
     """
     by_id = {item["id"]: item for item in pois}
     for trip in plan.get("trips") or []:
@@ -176,7 +179,9 @@ def _attach_road_lines(plan: dict[str, Any], pois: list[dict[str, Any]]) -> None
             place = by_id.get(str(stop.get("place_id") or ""))
             if place is not None:
                 points.append((float(place["x"]), float(place["y"])))
-        trip["line"] = campus_roads.road_line(points) if len(points) >= 2 else []
+        detail: list[dict[str, Any]] = []
+        trip["line"] = campus_roads.road_line(points, detail=detail) if len(points) >= 2 else []
+        trip["line_detail"] = detail
 
 
 def parse_schedule_text(text: str, pois: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[str]]:

@@ -190,10 +190,46 @@
     if (zoom) zoom.hidden = true;
   }
 
+  // 「绕楼」这一档到底是真沿路网走，还是只是在楼块之间绕了个弯：后端算完每段走法，
+  // 这里如实说出来（tooltip + 切换时的一句提示），不自己猜——绕楼体硬画出来的弯
+  // 不能冒充路网，那是用户最能一眼看穿的地方。
+  function lineSummary(plan) {
+    var counts = { graph: 0, grid: 0, straight: 0 };
+    var total = 0;
+    (plan && plan.trips ? plan.trips : []).forEach(function (trip) {
+      (trip.line_detail || []).forEach(function (leg) {
+        if (counts[leg.mode] === undefined) return;
+        counts[leg.mode] += 1;
+        total += 1;
+      });
+    });
+    return { counts: counts, total: total };
+  }
+
+  function lineNoteText(plan) {
+    var sum = lineSummary(plan);
+    if (!sum.total) return '绕开楼体走：这一段还没有路网数据，先按楼块绕';
+    var parts = [];
+    if (sum.counts.graph) parts.push(sum.counts.graph + ' 段沿校园路网');
+    if (sum.counts.grid) parts.push(sum.counts.grid + ' 段楼间没路、只能绕楼体');
+    if (sum.counts.straight) parts.push(sum.counts.straight + ' 段直连');
+    return '绕开楼体走：' + parts.join('，');
+  }
+
+  function applyLineNote(plan) {
+    var wrap = mapWrap();
+    var button = wrap && wrap.querySelector('[data-map-line="road"]');
+    if (!button) return;
+    var text = lineNoteText(plan);
+    button.title = text;
+    button.setAttribute('data-line-note', text);
+  }
+
   function drawMap(plan) {
     if (state.route) plan = { pois: plan.pois, origin: null, trips: [{ stops: state.route.poi_ids.map(function (id, index) {
       return { place_id: id, place: state.route.order[index] };
     }) }] };
+    applyLineNote(plan);
     var host = $('trip-map');
     if (!host) return;
     // 在线底图档自己画（js/map3d.js 这时候不该再往隐藏的画布里画），只重画我们这层。
@@ -1064,6 +1100,9 @@
   var sketchFrame = null;
   var planeZoom = 1;
   var planeCenter = null;
+  // 游标是不是「拿出来」了：只有拿出来的时候才在地图上摆那根针。
+  // 以前没有这个状态，针一直亮着——地图上一块常驻的高亮，用户嫌挡路，也没法收回去。
+  var cursorMode = false;
   try {
     var savedMode = localStorage.getItem('nh_map_mode');
     if (savedMode) mode.id = savedMode;
@@ -1170,7 +1209,10 @@
         var want = lineButton.getAttribute('data-map-line');
         try { localStorage.setItem('nh_map_line', want); } catch (e) {}
         refreshModes();
-        if (state.plan) drawMap(state.plan);
+        if (state.plan) {
+          drawMap(state.plan);
+          if (want === 'road') note(lineNoteText(state.plan));
+        }
         return;
       }
       var button = event.target.closest('[data-map-mode]');
@@ -1315,6 +1357,9 @@
     box.querySelectorAll('[data-map-line]').forEach(function (button) {
       button.setAttribute('aria-pressed', button.getAttribute('data-map-line') === currentLine ? 'true' : 'false');
     });
+    // 游标按钮要有状态：读屏和自动化都得看得出针现在是拿出来的还是收回去了。
+    var cursorButton = box.querySelector('.map-cursor-tool');
+    if (cursorButton) cursorButton.setAttribute('aria-pressed', cursorMode ? 'true' : 'false');
     var credit = box.querySelector('.map-credit');
     var current = modeSpec(mode.id);
     if (current && current.credit) {
@@ -2153,7 +2198,8 @@
   }
 
   function markerVisible(plan) {
-    return !!(plan && (hereDraft || plan.here || centerHere()) && !state.route && boxTallEnough());
+    // 针只属于「游标拿出来了」这个状态：收起来的地图上不该留一颗常亮的点。
+    return !!(cursorMode && plan && (hereDraft || plan.here || centerHere()) && !state.route && boxTallEnough());
   }
 
   // 平面坐标 → 外层容器里的像素位置（针的锚点是底尖，所以上移 44、左移 22 居中）。
@@ -2162,9 +2208,12 @@
     if (!here) return null;
     if (mode.id === 'sketch' && mapView === '2d' && planeFrame) {
       var hostBox = $('trip-map').getBoundingClientRect();
-      var wrapBox = mapWrap().getBoundingClientRect();
-      return { x: hostBox.left - wrapBox.left + (here.x - planeFrame.x) * planeFrame.scale,
-        y: hostBox.top - wrapBox.top + (here.y - planeFrame.y) * planeFrame.scale };
+      var wrap = mapWrap();
+      var wrapBox = wrap.getBoundingClientRect();
+      // 针的包含块是外框的 padding 盒：外框有 1px 边框时，left 差要扣掉边框宽度，
+      // 否则 2D 下整根针稳定偏右下 1px（1280 与 390 都量到了）。
+      return { x: hostBox.left - wrapBox.left - wrap.clientLeft + (here.x - planeFrame.x) * planeFrame.scale,
+        y: hostBox.top - wrapBox.top - wrap.clientTop + (here.y - planeFrame.y) * planeFrame.scale };
     }
     if (mode.id !== 'sketch') {
       if (!mode.adapter) return null;
@@ -2184,12 +2233,45 @@
   }
 
   var hereFlight = null;
+  // 收起来只是关掉这个界面状态：起点早存进服务端了，不会因为收起游标就丢。
+  function closeCursor() {
+    cursorMode = false;
+    hereDraft = null;
+    if (hereFlight) { hereFlight.cancel(); hereFlight = null; }
+    window.clearTimeout(hereSaveTimer);
+    hideHereLens();
+    var box = markerHost();
+    var prompt = box && box.querySelector('.map-cursor-prompt');
+    if (prompt) {
+      prompt.getAnimations().forEach(function (animation) { animation.cancel(); });
+      prompt.style.opacity = '0';
+    }
+    if (hereMarker) {
+      hereMarker.hidden = true;
+      hereMarker.classList.remove('is-active');
+    }
+    refreshModes();
+  }
+
+  // 游标按钮：点一下拿出来，再点一下收回去。用户原话「点侧栏按钮叫出游标，再点退不出去」。
   function flyHere(button) {
+    if (cursorMode) { closeCursor(); return; }
+    cursorMode = true;
     var marker = ensureHereMarker();
-    var at = centerHere();
-    if (!marker || !at) { note('地图还在准备，稍后再点游标'); return; }
+    // 起点已经存过就落在那个点上，没有才从地图正中起手。
+    // 以前无条件从正中开一个草稿，于是「叫出游标」= 悄悄把起点挪到画面中心，
+    // 地图一挪动针就跑到页面中间去，看着就像针不在地图上。
+    var saved = state.plan && state.plan.here;
+    var at = saved && Number.isFinite(saved.x) && Number.isFinite(saved.y) ? saved : centerHere();
+    if (!marker || !at) {
+      // 拿不出针就当没进这个模式，否则按钮亮着、图上什么都没有。
+      cursorMode = false;
+      refreshModes();
+      note('地图还在准备，稍后再点游标');
+      return;
+    }
     if (hereFlight) hereFlight.cancel();
-    hereDraft = at;
+    hereDraft = saved ? null : at;
     positionHere(state.plan);
     var box = markerHost().getBoundingClientRect();
     var from = button.getBoundingClientRect();
@@ -2213,6 +2295,7 @@
     prompt.getAnimations().forEach(function (animation) { animation.cancel(); });
     prompt.animate([{ opacity: 0 }, { opacity: 1, offset: .12 }, { opacity: 1, offset: .8 }, { opacity: 0 }], { duration: reduce ? 1 : 3000 });
     marker.focus({ preventScroll: true });
+    refreshModes();
   }
 
   function showHereLens(at) {
@@ -2235,23 +2318,76 @@
     if (lens) lens.classList.remove('is-visible');
   }
 
+  // 针的样子：高德那种小圆点——一点点大、带一个朝上的小楔形，不描大圈、不常亮、不常动。
+  // 以前是 44px 纸底 + 2px 黑边 + 双层阴影 + 24px 棋盘格，压在图上就是一块补丁。
+  // 样式写在这里而不是 page.html：那边现在归力工在改，先注一份等腾出来再挪进样式表。
+  // ponytail: 样式暂住 JS，page.html 一空就搬过去（selector+declarations 已报给赛事）。
+  var markerStyled = false;
+  function markerStyles() {
+    if (markerStyled || document.getElementById('map-here-shape')) return;
+    markerStyled = true;
+    var style = document.createElement('style');
+    style.id = 'map-here-shape';
+    style.textContent = [
+      // 44 的盒子留着：触屏上手指要抓得住。看得见的只是中间那颗 14px 的点——
+      // 盒子本身透明、无边框、无底色，所以不挡图。
+      '.trip-map-wrap .map-here-marker{width:44px;height:44px;padding:0;border:0;border-radius:50%;',
+      'background:none;box-shadow:none;z-index:8;opacity:.78;',
+      'transition:opacity .12s ease}',
+      '.trip-map-wrap .map-here-marker:focus-visible{outline:2px solid var(--accent);outline-offset:4px;opacity:1}',
+      '.trip-map-wrap .map-here-marker.is-active{opacity:1}',
+      // 白圈靠 SVG 圆的 stroke，投影靠 filter：box-shadow 的 spread 在这颗点上会被画成
+      // 圆角方框（page.html 里那条 0 0 0 1px 就是它），所以这里显式清掉。
+      '.trip-map-wrap .map-here-dot{position:absolute;left:50%;top:50%;width:18px;height:18px;',
+      'margin:-9px 0 0 -9px;display:block;border:0;background:none;box-shadow:none;overflow:visible;',
+      'filter:drop-shadow(0 1px 2px rgba(0,0,0,.3))}',
+      '.trip-map-wrap .map-here-dot circle{fill:var(--accent);stroke:rgba(255,255,255,.95);stroke-width:1.8}',
+      '.trip-map-wrap .map-here-dot::after{display:none}',
+      '.trip-map-wrap .map-here-tip{position:absolute;left:50%;top:8px;width:0;height:0;',
+      'margin-left:-4px;border:4px solid transparent;border-top:0;border-bottom:6px solid var(--accent)}',
+      // 提示文字给读屏留着，视觉上不再压在地图上。
+      '.trip-map-wrap .map-here-hint{display:block;position:absolute;width:1px;height:1px;',
+      'overflow:hidden;clip-path:inset(50%);white-space:nowrap}',
+      // 那句「移动游标以确定出发位置」原来是一条横贯画布的白带，正好压在楼名上。
+      // 收成左上角一颗小胶囊，跟 3D/2D 那列一行放得下，交代完就淡出。
+      '.trip-map-wrap .map-cursor-prompt{left:64px;right:auto;top:8px;max-width:calc(100% - 148px);',
+      'padding:4px 8px;border-radius:10px;font-size:11px;line-height:1.4}',
+      // 路线档按钮的按下态原来只有 16% 的淡底，扫一眼分不出现在走的是哪一档。
+      '.map-line-tools button[aria-pressed=true]{background:var(--accent);color:var(--on-accent)}',
+      '.map-line-tools button[aria-pressed=true]:hover{background:var(--accent);color:var(--on-accent)}'
+    ].join('');
+    document.head.appendChild(style);
+  }
+
   function ensureHereMarker() {
     if (hereMarker) return hereMarker;
     var box = markerHost();
     if (!box) return null;
+    markerStyles();
     var marker = document.createElement('button');
     marker.type = 'button';
     marker.className = 'map-here-marker';
     marker.title = '按住拖动改起点；方向键微调（Shift 大步）';
     marker.setAttribute('aria-label', '我的位置，拖动可改起点');
-    var dot = document.createElement('span');
-    dot.className = 'map-here-dot';
+    // 点用 SVG 圆画：span 上的 border-radius / clip-path 在这颗小点上被打成了方圆角的小块
+    // （DSF 1/2/4/8 都量过），SVG 圆在任何缩放上都是正圆。
+    var ns = 'http://www.w3.org/2000/svg';
+    var dot = document.createElementNS(ns, 'svg');
+    dot.setAttribute('class', 'map-here-dot');
+    dot.setAttribute('viewBox', '0 0 18 18');
+    dot.setAttribute('aria-hidden', 'true');
+    dot.setAttribute('focusable', 'false');
+    var ring = document.createElementNS(ns, 'circle');
+    ring.setAttribute('cx', '9');
+    ring.setAttribute('cy', '9');
+    ring.setAttribute('r', '7.2');
     var tip = document.createElement('span');
     tip.className = 'map-here-tip';
     var hint = document.createElement('span');
     hint.className = 'map-here-hint';
     hint.setAttribute('role', 'status');
     hint.setAttribute('aria-live', 'polite');
+    dot.appendChild(ring);
     marker.appendChild(dot);
     marker.appendChild(tip);
     marker.appendChild(hint);
@@ -2276,6 +2412,7 @@
   }
 
   function placeHereMarker(marker, px, py) {
+    // 44px 的盒子、锚点是中心：往左上各推 22 才是视觉上的那个点。
     marker.style.transform = 'translate(' + (px - 22).toFixed(1) + 'px,' + (py - 22).toFixed(1) + 'px)';
   }
 
@@ -2333,6 +2470,7 @@
       var start = hereDraft || (state.plan && state.plan.here) || centerHere();
       if (start) showHereLens(start);
       try { marker.setPointerCapture(event.pointerId); } catch (e) {}
+      marker.classList.add('is-active');
       marker.focus();
       event.preventDefault();
       event.stopPropagation();
@@ -2356,6 +2494,7 @@
       if (!dragging || (event && event.pointerId !== pointer)) return;
       dragging = false;
       pointer = null;
+      marker.classList.remove('is-active');
       hideHereLens();
       var at = draft;
       draft = null;
@@ -2528,18 +2667,32 @@
     }, true);
   }
 
+  // 3D 档转视角/缩放时 map3d 每次重画完会叫一声 onPaint：跟着把针挪回去，
+  // 不然相机一动针就和地面脱开了（针的位置是按当时相机投出来的）。
+  // trip.js 是普通脚本、map3d.js 是 load 之后才 import 的 module：boot 跑的时候
+  // window.nhMap3d 还不存在，所以这里返回 false，等 nh-map3d-ready 再挂一次。
+  // 以前只在 boot 里挂一次，等于永远没挂上——点一次放大，针就留在原地不动。
+  function bindPaint() {
+    if (!window.nhMap3d) return false;
+    window.nhMap3d.onPaint = function () {
+      if (state.plan && mode.id === 'sketch') positionHere(state.plan);
+    };
+    return true;
+  }
+
   function boot() {
     if (!document.getElementById('trip-stage')) return;
     modeBar();
     refreshModes();
     bindPicking();
-    // 3D 档转视角/缩放时 map3d 每次重画完会叫一声 onPaint：跟着把针挪回去，
-    // 不然相机一动针就和地面脱开了（针的位置是按当时相机投出来的）。
-    if (window.nhMap3d) {
-      window.nhMap3d.onPaint = function () {
-        if (state.plan && mode.id === 'sketch') positionHere(state.plan);
-      };
-    }
+    bindPaint();
+    // Esc 也把游标收回去：拖到一半不想挪了，不用非得再跑一趟侧栏那颗按钮。
+    document.addEventListener('keydown', function (event) {
+      if (event.key !== 'Escape' || !cursorMode) return;
+      closeCursor();
+      var button = mapWrap() && mapWrap().querySelector('.map-cursor-tool');
+      if (button) button.focus();
+    });
     loadModeConf().then(function () {
       refreshModes();
       if (mode.id !== 'sketch') choose(mode.id);
@@ -2766,8 +2919,12 @@
         button.setAttribute('aria-expanded', open ? 'true' : 'false');
       });
     }
-    // type=module 是等解析完才执行的，可能比这页的普通脚本晚一步：3D 一到就补画一次。
-    window.addEventListener('nh-map3d-ready', function () { if (state.plan) drawMap(state.plan); });
+    // type=module 是等解析完才执行的，可能比这页的普通脚本晚一步：3D 一到就补挂
+    // onPaint（针跟着相机走）并补画一次。
+    window.addEventListener('nh-map3d-ready', function () {
+      bindPaint();
+      if (state.plan) drawMap(state.plan);
+    });
   }
 
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', boot);
