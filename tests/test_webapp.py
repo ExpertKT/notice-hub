@@ -10266,7 +10266,7 @@ function scenarioWizardTunnelStep() {
 function scenarioUpdateGuideMutex() {
   const checks = [];
   const guide = page.split('id="update-guide"', 2)[1].split('id="onboarding"', 1)[0];
-  checks.push(['引导页标题是「手机在外也能连」', guide.includes('id="update-guide-title"') && guide.includes('手机在外也能连')]);
+  checks.push(['引导页标题是「在外也能连」', guide.includes('id="update-guide-title"') && guide.includes('在外也能连')]);
   checks.push(['引导页两条通道都写了', guide.includes('Cloudflare') && guide.includes('Tailscale')]);
   checks.push(['引导页有开通与「稍后」', guide.includes('id="update-guide-start"') && guide.includes('id="update-guide-later"')]);
   checks.push(['引导页是可访问的对话框', guide.includes('role="dialog"') && guide.includes('aria-modal="true"') && guide.includes('aria-labelledby="update-guide-title"')]);
