@@ -500,24 +500,35 @@
   function degradedBadge(stop) {
     var road = stop.road;
     if (!road || road.degraded !== true) return '';
-    // 两个类一起挂：trip-degraded 给版式（nowrap/边框/字号），trip-route-degraded 只改颜色。
-    // 少了前一个，这句长中文会在窄栏里折行、把这一站撑高。
+    // 两个类一起挂：trip-degraded 给版式（铺满/边框/字号），trip-route-degraded 只改颜色。
     return '<span class="trip-degraded trip-route-degraded">这一段没接上路网，按直线估的距离</span>';
   }
 
+  function isDegraded(stop) {
+    return !!(stop && stop.road && stop.road.degraded === true);
+  }
+
+  // 单站 → 一条 .trip-row。renderTrips 现在按站单独取（横排还要在站与站之间插连接线），
+  // rowsOf(trip) 只是「把整趟的站全部连起来」的旧入口，仍给别处用。
+  function stopRow(stop) {
+    var where = [stop.place, stop.room].filter(Boolean).join(' · ') || stop.title;
+    var sub = stop.place ? stop.title : '';
+    var detail = [stop.arrive, stop.title, stop.room, stop.minutes ? '留 ' + stop.minutes + ' 分钟' : '', stop.why]
+      .filter(Boolean).join(' · ');
+    // 标了「没接上路网」的这一站整行铺满、解释落到地点名下面一行：
+    // 平铺后各站横排，那句长中文跟着挤在时间地点后面会把整排撑出栏外（1280/390 都量到过截断）。
+    var degraded = isDegraded(stop);
+    return '<li class="trip-row' + (degraded ? ' is-degraded' : '') + '" title="' + esc(detail) + '">' +
+      '<span class="trip-what"><span class="trip-line">' +
+      (stop.arrive ? '<span class="trip-when">' + esc(stop.arrive) + '</span>' : '') +
+      '<b>' + esc(where) + '</b></span>' +
+      (sub ? '<span class="trip-sub">' + esc(sub) + '</span>' : '') +
+      degradedBadge(stop) +
+      '</span></li>';
+  }
+
   function rowsOf(trip) {
-    return (trip.stops || []).map(function (stop) {
-      var where = [stop.place, stop.room].filter(Boolean).join(' · ') || stop.title;
-      var sub = stop.place ? stop.title : '';
-      var detail = [stop.arrive, stop.title, stop.room, stop.minutes ? '留 ' + stop.minutes + ' 分钟' : '', stop.why]
-        .filter(Boolean).join(' · ');
-      return '<li class="trip-row" title="' + esc(detail) + '">' +
-        '<span class="trip-what"><span class="trip-line">' +
-        (stop.arrive ? '<span class="trip-when">' + esc(stop.arrive) + '</span>' : '') +
-        '<b>' + esc(where) + '</b>' + degradedBadge(stop) + '</span>' +
-        (sub ? '<span class="trip-sub">' + esc(sub) + '</span>' : '') +
-        '</span></li>';
-    }).join('');
+    return (trip.stops || []).map(stopRow).join('');
   }
 
   // 「没说地点」那一段以前把四十多条全铺开，一条一行还带一句原因，手机上是一大坨
@@ -563,17 +574,32 @@
     return blocks.join('');
   }
 
+  // 平铺趟次：抬头一行「第 N 趟」药丸 + 同行的「教学区 · 3 件 · 走 14 分钟」；
+  // 各站横着一排（时间在上、地点在下），站与站之间用连接线续上，超过一屏自动换行继续连。
+  // 每趟仍是 .trip-card、每站仍是 .trip-row：拖站换位、落点判定（routineSlotAt）靠这两个类找元素。
+  // 连接线是「上一站 → 下一站」的一段横线，只在排得下一行的时候画。窄屏三站排不下会换行，
+  // 换行处那段线就挂在行尾、指着哪儿也不通；而「该不该藏」要靠量布局，量完一藏布局又变，
+  // 会来回抖。所以窄屏干脆不画线（见 page.html 的 .trip-link 规则），这里不做动态判断。
   function renderTrips(plan) {
     var list = $('trip-list');
     if (!list) return;
     var trips = plan.trips || [];
     list.innerHTML = trips.map(function (trip, ti) {
-      // 抬头只留「第 N 趟 · 哪个区」，时间/件数/走路几分钟收进 title。
-      var head = [trip.start_at + '–' + trip.end_at, (trip.stops || []).length + ' 件',
-        trip.walk_minutes ? '走路 ' + trip.walk_minutes + ' 分钟' : ''].filter(Boolean).join(' · ');
+      var stops = trip.stops || [];
+      // 抬头副文案只留「哪个区 · 几件 · 走路几分钟」，起止时间收进 title。
+      var zoneLine = [(trip.zone || '').trim(), stops.length + ' 件',
+        trip.walk_minutes ? '走 ' + trip.walk_minutes + ' 分钟' : ''].filter(Boolean).join(' · ');
+      var headTip = [trip.start_at + '–' + trip.end_at, zoneLine].filter(Boolean).join(' · ');
+      var rows = stops.map(function (stop, si) {
+        var row = stopRow(stop);
+        // 标了「没接上路网」的那一站自己铺满一行：它前面再画一段连接线，
+        // 就成了一条挂在上一行末尾、哪儿也不通的长线。
+        return si && !isDegraded(stop) ? '<span class="trip-link" aria-hidden="true"></span>' + row : row;
+      }).join('');
       return '<article class="trip-card"><div class="trip-card-head">' +
-        '<h3 title="' + esc(head) + '">第' + (ti + 1) + '趟 · ' + esc(trip.zone || '') + '</h3></div>' +
-        '<ul class="trip-rows">' + rowsOf(trip) + '</ul></article>';
+        '<span class="trip-leg" title="' + esc(headTip) + '">第 ' + (ti + 1) + ' 趟</span>' +
+        '<span class="trip-leg-meta">' + esc(zoneLine) + '</span></div>' +
+        '<ul class="trip-rows">' + rows + '</ul></article>';
     }).join('') || '<p class="trip-empty">今天没有要出门的事。新的事进来会说一声要不要重排。</p>';
 
     if ($('trip-title')) $('trip-title').textContent = state.route ? '这次路线' : '今天几趟';

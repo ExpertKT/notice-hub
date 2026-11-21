@@ -1442,7 +1442,12 @@ class DashboardThemeTest(unittest.TestCase):
     def test_trip_side_column_keeps_one_readable_line_per_stop(self) -> None:
         """右侧「第几趟」那列只留一趟标签 + 地点名：小字全收进 title，字号不低于 12px。"""
         page = PAGE_DIR.joinpath("js", "trip.js").read_text(encoding="utf-8")
-        rows = page.split("function rowsOf(trip) {", 1)[1].split("function renderTrips", 1)[0]
+        # 单站的 HTML 已经抽成 stopRow：一行一站，平铺时还要在站与站之间插连接线，
+        # rowsOf 只剩「把整趟的站连起来」这一句。所以这里要连 stopRow 一起看，
+        # 只盯 rowsOf 就看不到那行 title 了（它跟着 HTML 一起搬走了）。
+        rows = page.split("function stopRow(stop) {", 1)[1].split("function renderTrips", 1)[0]
+        self.assertIn("return (trip.stops || []).map(stopRow).join('');", rows,
+                      "整趟的站必须还从 stopRow 取，别另外再写一份行 HTML")
         self.assertNotIn('class="trip-time"', page, "时间不再单独占一列：11px 数字看不清，1280 下被裁成「08:」")
         self.assertNotIn('class="trip-card-meta"', page, "抬头那串「– 件 · 走路 N 分钟」不进栏")
         self.assertNotIn("<i>", rows, "「为什么排这一站」这类细注只进 title，不铺在栏里")
@@ -1451,15 +1456,37 @@ class DashboardThemeTest(unittest.TestCase):
         css = PAGE_SOURCE.split("<style", 1)[1].split("</style>", 1)[0]
         self.assertNotIn(".trip-time{", css)
         self.assertNotIn(".trip-card-meta{", css)
-        self.assertIn(".trip-card-head h3{margin:0;font-size:var(--fs-4)", css, "一趟的标签不小于 12px")
-        self.assertIn(".trip-row{display:grid;grid-template-columns:minmax(0,1fr)", css, "单列，别再挤时间列")
+        self.assertIn(".trip-leg{", css, "一趟的「第 N 趟」要是药丸标（.trip-leg）")
+        self.assertIn(".trip-rows{", css, "各站横排靠 .trip-rows 的 flex 容器")
         # 右侧这一列自己的规则不许再出现 9px；地图上的角标（.trip-map-*、.trip-legend、.trip-strip-*）
         # 是画布上的覆盖层，不在这条之内。
+        # 比的是选择器本身，不能拿前缀凑：`.trip-leg` 是 `.trip-legend` 的前缀，
+        # 前缀比对会把地图图例那颗 9px 当成行程列的小字打红。
         column_rules = (".trip-card", ".trip-row", ".trip-what", ".trip-rows", ".trip-list", ".trip-side",
-                        ".trip-meta", ".trip-rest")
+                        ".trip-meta", ".trip-rest", ".trip-leg", ".trip-leg-meta", ".trip-link")
         for rule in css.splitlines():
-            if rule.startswith(column_rules) and "font-size:var(--fs-1)" in rule:
+            if rule.split("{", 1)[0] in column_rules and "font-size:var(--fs-1)" in rule:
                 self.fail("行程列不许再用 9px 小字：" + rule)
+
+    def test_trip_header_is_flat_pill_not_h3(self) -> None:
+        """平铺趟次抬头：「第 N 趟」是药丸 span、副文案同一行，绝不能再退回 <h3>第N趟。"""
+        page = PAGE_DIR.joinpath("js", "trip.js").read_text(encoding="utf-8")
+        block = page.split("function renderTrips(plan) {", 1)[1].split("function rowsOf", 1)[0]
+        self.assertNotIn("<h3", block, "趟次抬头不许再用 <h3>（平铺后是一行药丸 + 副文案）")
+        self.assertIn('class="trip-leg"', block, "缺「第 N 趟」药丸标")
+        self.assertIn('class="trip-leg-meta"', block, "缺抬头同一行的副文案")
+        self.assertIn('class="trip-link"', block, "缺站与站之间的连接线")
+
+    def test_narrow_trip_row_hides_connector_instead_of_dangling(self) -> None:
+        """窄屏三站排不进一行：换行处那段连接线会挂在行尾指着空白，窄屏干脆不画，
+        并把每站收成三分之一宽让三站回到同一行。不靠量布局（量完一藏布局又变会来回抖）。"""
+        css = PAGE_SOURCE.split("<style", 1)[1].split("</style>", 1)[0]
+        narrow = css.split("@media (max-width:520px){", 1)[1].split("\n}", 1)[0]
+        self.assertIn(".trip-link{display:none}", narrow, "窄屏不许画站与站之间的连接线")
+        self.assertIn(".trip-row{max-width:calc((100% - 2 * var(--space-2)) / 3)}", narrow,
+                      "窄屏每站收成三分之一宽，三站才排得进一行")
+        page = PAGE_DIR.joinpath("js", "trip.js").read_text(encoding="utf-8")
+        self.assertNotIn("pruneLinks", page, "连接线该不该藏不许靠量布局定（量完一藏布局又变，会来回抖）")
 
     def test_trip_map_3d_asset_and_dispose_contract(self) -> None:
         """3D 地图：three 打进静态目录、等 load 之后再拉模块，重画前必须能释放上一块画布。"""
@@ -1473,8 +1500,11 @@ class DashboardThemeTest(unittest.TestCase):
                       "说明符要带 ./：裸写 js/map3d.js 浏览器当包名，直接 Failed to resolve")
         self.assertLess(PAGE_SOURCE.index("js/guide.js"), PAGE_SOURCE.index("import('./js/map3d.js')"),
                        "3D 模块在普通脚本之后加载，trip.js boot 时 window.nhMap3d 才在")
-        self.assertIn("window.addEventListener('nh-map3d-ready', function () { if (state.plan) drawMap(state.plan); });",
-                      page, "模块迟到时要按已有的排法重画成 3D，否则页面停在 SVG 上")
+        # 3D 模块迟到时不仅要把地图按已有排法重画成 3D，还要补挂 onPaint：
+        # 针的位置是按当时相机投出来的，相机一动就得跟着挪，不然针留在原地。
+        ready = page.split("window.addEventListener('nh-map3d-ready'", 1)[1].split("});", 1)[0]
+        self.assertIn("bindPaint();", ready, "模块到了要补挂 onPaint，否则针不跟相机")
+        self.assertIn("if (state.plan) drawMap(state.plan);", ready, "模块到了要重画一次，否则页面停在 SVG 上")
         self.assertIn("console.warn('三维地图没拉起来，改用平面地图', error)", PAGE_SOURCE,
                       "拉不起来可以退平面图，但不许一声不吭：控制台要留一行，否则「没画出来」查不了")
         three = PAGE_DIR.joinpath("js", "three.module.min.js").read_text(encoding="utf-8")
@@ -2226,7 +2256,8 @@ class DashboardThemeTest(unittest.TestCase):
         # 日期分隔线是线不是进度条：8px 药丸撑满整行时会跟概览那条真进度条撞脸。
         self.assertIn(".timeline-seg{height:2px;margin-top:18px;border-radius:0;background:var(--teal)", PAGE_SOURCE)
         self.assertIn('data-state="idle"', PAGE_SOURCE)
-        self.assertIn("countNode.textContent = '待办' + shown + '件'", PAGE_SOURCE)
+        self.assertIn("countNode.textContent = '待办 ' + shown + ' 件'", PAGE_SOURCE,
+                      "计数取真实待办列表；字与数字之间留空，窄屏 13px 挤在一起读成「待办5件」")
         self.assertNotIn("count.textContent = '待办' + brief.count + '件'", PAGE_SOURCE)
         self.assertIn('id="agent-count"', PAGE_SOURCE)
         self.assertNotIn("agentLine('bot', '待办' + brief.count + '件')", PAGE_SOURCE)
@@ -2393,6 +2424,27 @@ class DashboardThemeTest(unittest.TestCase):
             self.assertIn(needle, css)
         self.assertNotIn(".calendar-event{", css)
         self.assertNotIn(".calendar-more{", css)
+
+    def test_task_detail_shows_facts_instead_of_only_the_ask_button(self) -> None:
+        """展开详情必须摆出这条事的事实，而不是只剩一颗「拿这件事问智能体」。"""
+        css = self._current_stylesheet()
+        self.assertIn("var facts = el('dl', 'task-facts');", PAGE_SOURCE)
+        for label in ("截止", "地点", "要做", "谁说的", "记下于", "提醒过", "完成于"):
+            self.assertIn("addFact('" + label + "'", PAGE_SOURCE, "详情里少了「%s」这一行" % label)
+        # 没写截止时间也要说清楚，别让空行看起来像数据丢了
+        self.assertIn("'没写截止时间'", PAGE_SOURCE)
+        # 时间用人话（复用 railAgo），别把 2026-11-22 15:44:00 原样贴出来
+        self.assertIn("var madeAt = railParseDate(task.created_at);", PAGE_SOURCE)
+        self.assertIn("addFact('记下于', madeAt ? railAgo(madeAt) : '');", PAGE_SOURCE)
+        # 事实清单在按钮前面：展开先看见是什么事，再决定要不要问
+        self.assertLess(
+            PAGE_SOURCE.index("detailBody.appendChild(facts);"),
+            PAGE_SOURCE.index("detailBody.appendChild(ask);"),
+            "事实清单必须排在「拿这件事问智能体」前面",
+        )
+        # 缺的字段整行不出现，不留空标签
+        self.assertIn("function addFact(label, value) {\n    if (!value) return;", PAGE_SOURCE)
+        self.assertIn(".task-fact{display:grid;grid-template-columns:3.5em minmax(0,1fr)", css)
 
     def test_pinned_panel_can_be_resized_and_remembers_the_height(self) -> None:
         css = self._current_stylesheet()

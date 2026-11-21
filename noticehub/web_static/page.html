@@ -404,6 +404,13 @@ body:not([data-tab]) .workspace,body[data-tab=tasks] .workspace{display:none}
    记录区一直不可见也不可点，圆点探针与快速点击都会落空。 */
 .agent-log{opacity:1;transform:translateY(0);transition:opacity 180ms var(--ease-out),transform 180ms var(--ease-out);flex:1;min-height:0;overflow:auto;padding:var(--space-4) var(--space-5);display:flex;flex-direction:column;gap:var(--space-3);scroll-padding-bottom:var(--space-4)}
 .agent-log>*{flex-shrink:0}
+/* 待机↔对话的收起/展开：只动 transform+opacity，不碰 height/flex（避免布局抖动）。
+   过渡时长按「目标态」取：收成待机（→idle）用 140ms，展成对话（→awake）用 200ms。
+   prefers-reduced-motion 与 html[data-motion=paused] 由文件末尾的全局规则统一关掉。 */
+.agent-dock[data-state=idle] .agent-log{transition:opacity 140ms var(--ease-out),transform 140ms var(--ease-out)}
+.agent-dock[data-state=awake] .agent-log{transition:opacity 200ms var(--ease-out),transform 200ms var(--ease-out)}
+.agent-dock[data-state=idle] .agent-head,.agent-dock[data-state=idle] #agent-send{transition:opacity 140ms var(--ease-out),transform 140ms var(--ease-out)}
+.agent-dock[data-state=awake] .agent-head,.agent-dock[data-state=awake] #agent-send{transition:opacity 200ms var(--ease-out),transform 200ms var(--ease-out)}
 .agent-empty{margin:auto 0;align-self:center;max-width:34ch;text-align:center;color:var(--ink-2);font-size:var(--fs-2);line-height:var(--lh-2)}
 .agent-log:has(.agent-line) .agent-empty{display:none}
 .agent-line{position:relative;margin:0;min-width:0;max-width:min(68ch,calc(100% - var(--space-8)));font-size:var(--fs-4);line-height:1.65;overflow-wrap:anywhere}
@@ -645,22 +652,37 @@ body[data-tab]:not([data-tab=tasks]) .trip-stage{display:none}
 .trip-list{flex:none;padding-right:2px}
 .trip-card{padding:var(--space-3) 0;border-top:1px solid var(--line)}
 .trip-card:first-child{border-top:0;padding-top:0}
-.trip-card-head{display:flex;flex-wrap:wrap;align-items:baseline;gap:2px var(--space-2)}
-.trip-card-head h3{margin:0;font-size:var(--fs-4);font-weight:600}
-/* 右侧这一栏只写地点：时间、件数、为什么排这一站都在 title 里。
-   以前这里有 fs-1 的 9px 小字，336px 宽的栏里挤成一团，1280 下还被裁成半个时间。 */
-.trip-rows{list-style:none;margin:var(--space-2) 0 0;padding:0}
-.trip-row{display:grid;grid-template-columns:minmax(0,1fr);gap:0;padding:var(--space-1) 0;align-items:baseline}
-.trip-what{min-width:0;display:flex;flex-direction:column}
-.trip-line{display:flex;align-items:baseline;gap:var(--space-2);min-width:0}
-.trip-when{flex:none;font-size:var(--fs-2);color:var(--muted);font-variant-numeric:tabular-nums}
-.trip-what b{font-size:var(--fs-3);font-weight:500;line-height:1.45;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+/* 平铺趟次抬头：一行「第 N 趟」药丸 + 同行的「哪个区 · 几件 · 走几分钟」。
+   药丸用 accent 强调色配浅底、全圆角；副文案 dim 色、超宽省略不折行。 */
+.trip-card-head{display:flex;flex-wrap:wrap;align-items:baseline;gap:2px var(--space-2);margin-bottom:var(--space-1)}
+.trip-leg{flex:none;font-size:var(--fs-2);font-weight:600;color:var(--accent-strong);background:var(--accent-wash);
+  border-radius:var(--r-full,999px);padding:1px var(--space-2);white-space:nowrap}
+.trip-leg-meta{min-width:0;font-size:var(--fs-3);color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+/* 各站横着一排：时间在上、地点在下，站与站之间用连接线续上；超过一屏换行时连接线接着连。 */
+.trip-rows{list-style:none;margin:var(--space-1) 0 0;padding:0;display:flex;flex-wrap:wrap;align-items:flex-start;gap:0}
+.trip-row{display:flex;flex-direction:column;gap:1px;min-width:0;flex:0 0 auto;max-width:108px;padding:0}
+.trip-what{min-width:0;display:flex;flex-direction:column;gap:1px}
+.trip-line{display:flex;align-items:baseline;gap:var(--space-1);min-width:0}
+.trip-when{flex:none;font-size:var(--fs-2);color:var(--muted);font-variant-numeric:tabular-nums;line-height:1.3}
+.trip-what b{font-size:var(--fs-3);font-weight:600;line-height:1.45;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:108px}
+/* 站与站之间的连接线：细一条、两端留边距，跟在两站之间。 */
+.trip-link{flex:1 1 12px;height:2px;background:var(--accent);opacity:.35;min-width:10px;margin:18px var(--space-1) 0;border-radius:2px}
 .trip-sub{display:block;min-width:0;overflow:hidden;white-space:nowrap;text-overflow:ellipsis;font-size:var(--fs-2);line-height:1.35;color:var(--muted)}
 /* 「直线示意」小标：这段路网走不通、只能连直线穿楼时才出现（degraded=true）。
-   跟在地点后面同一行，flex:none+nowrap 保证不折行、不撑高这一站，窄栏里也只占一个词的宽。 */
-.trip-degraded{flex:none;white-space:nowrap;font-size:var(--fs-2);line-height:1.35;color:var(--amber);
+   平铺后各站是一排，标跟着这一站铺满整行、解释落到地点名下面一行；
+   还按原来「nowrap 挤在同一行」的话，这一排会被那句长中文撑出栏外（1280 与 390 都量到截断）。 */
+.trip-row.is-degraded{flex:1 1 100%;max-width:100%}
+.trip-degraded{align-self:flex-start;white-space:normal;font-size:var(--fs-2);line-height:1.35;color:var(--amber);
   border:1px solid var(--amber);border-radius:var(--r-1);padding:0 var(--space-1)}
 .trip-route-degraded{color:var(--red)}
+/* 窄屏三站排不进一行：既然要换行，那段「上一站 → 下一站」的横线就会挂在行尾、指着空白
+   （390 实测立德楼后面那截）。窄屏直接不画线，并把每站收成三分之一宽，三站挤回同一行。 */
+@media (max-width:520px){
+  .trip-link{display:none}
+  .trip-rows{gap:0 var(--space-2)}
+  .trip-row{max-width:calc((100% - 2 * var(--space-2)) / 3)}
+  .trip-what b{max-width:100%}
+}
 .trip-empty{margin:var(--space-2) 0;font-size:var(--fs-3);color:var(--muted)}
 .trip-rest{flex:none;margin-top:var(--space-2);font-size:var(--fs-3);color:var(--muted)}
 .trip-rest[hidden]{display:none}
@@ -781,11 +803,14 @@ main:has(#agent-dock[data-state=awake]) .task-board-block{animation:surface-fade
   .trip-strip-line{font-size:var(--fs-1)}
   .trip-strip-stop b{display:none}
   /* 390 宽下「待办 N 件」以前绝对定位压在输入框左边框上：改成自成一行。 */
-  /* 待机输入栏钉在底部，滑到底时用 scroll-padding 给最后一条留出高度，别被压住。 */
-  main:has(#agent-dock[data-state=idle]){scroll-padding-bottom:168px;padding-bottom:168px}
+  /* 待机输入栏钉在底部，滑到底时用 scroll-padding 给最后一条留出高度，别被压住。
+     不再用 padding-bottom 抬滚动区：那 168px 会把 dock 从视口底顶上去（390 实测底 716，
+     离视口 844 还差 128），dock 就悬在半空。改用 dock 的 margin-top:auto 把它推到
+     main 内容盒底（= 视口底），滚动留白交给 scroll-padding。 */
+  main:has(#agent-dock[data-state=idle]){scroll-padding-bottom:168px;display:flex;flex-direction:column;min-height:100dvh}
   /* 待机输入栏钉在底部：给实底 + 顶边线，跟上面的行程内容分开，
      不然透明底让行程卡看起来被一刀切断（390#2）。 */
-  .agent-dock[data-state=idle]{position:sticky;bottom:0;z-index:5;flex:none;flex-direction:column;justify-content:center;align-items:stretch;padding:var(--space-2) 0;background:var(--paper);border:0;border-top:1px solid var(--line);border-radius:0}
+  .agent-dock[data-state=idle]{position:sticky;bottom:0;z-index:5;flex:none;flex-direction:column;justify-content:center;align-items:stretch;margin-top:auto;padding:var(--space-2) 0;background:var(--paper);border:0;border-top:1px solid var(--line);border-radius:0}
   .agent-dock[data-state=idle] .agent-count{position:static;padding:0 var(--space-4)}
   .agent-dock[data-state=idle] .agent-form{width:100%;padding:0 var(--space-4) var(--space-1)}
 }
@@ -982,6 +1007,11 @@ details.section:not([open])>ul{display:none}
 .timeline-board[data-more="1"]{-webkit-mask-image:linear-gradient(to right,#000 calc(100% - 36px),transparent);mask-image:linear-gradient(to right,#000 calc(100% - 36px),transparent)}
 .task .urgent-reset,.task .correct-select,.task .correct-date{min-height:40px;min-width:40px}
 .task-detail>.task-detail-body>.task-ask{white-space:normal;text-align:left}
+/* 详情里的事实清单：一行一条「标签 值」。标签定宽不折行，值吃掉剩下的宽度、长句自己折。 */
+.task-facts{margin:0 0 var(--space-2);display:flex;flex-direction:column;gap:2px}
+.task-fact{display:grid;grid-template-columns:3.5em minmax(0,1fr);gap:var(--space-2);align-items:baseline}
+.task-fact dt{margin:0;font-size:var(--fs-2);color:var(--muted);white-space:nowrap}
+.task-fact dd{margin:0;min-width:0;font-size:var(--fs-2);color:var(--ink);overflow-wrap:anywhere}
 
 .task details>summary{
   display:inline-flex;align-items:center;gap:var(--space-1);
@@ -2179,14 +2209,24 @@ html[data-theme=dark] .journey-step[data-state=current]{background:var(--paper-s
     -webkit-mask-image:linear-gradient(to bottom,#000 calc(100% - 28px),transparent);
     mask-image:linear-gradient(to bottom,#000 calc(100% - 28px),transparent);
   }
-  /* 待机输入条是 sticky 钉在滚动区底部的，390 下正好压住地图下缘和那行署名。
-     地图 204px 高（低于 200 就降级成扁带，不能收）、概览高度也不该为它让路，
-     所以动输入条这边：窄屏待机时去掉「待办 N 件」那行、贴到滚动区底边，
-     高度 82 → 58、底边 804 → 828，地图和署名整体落在它上面。 */
+  /* 待机输入条是钉在滚动区底部的，390 下底边原本藏到 -16px：输入框落在 808–852，
+     而底部 tab 栏从 826 起、层叠更高，下半截被盖住，首屏看不见输入框，只剩半行
+     「待办 N 件」从栏缝里露出来。改成固定贴在 tab 栏上方（72px + 安全区），
+     栏本身保持一行：计数在左、输入框吃剩下的宽。 */
   body:has(#agent-dock[data-state=idle]) .agent-dock[data-state=idle]{
-    bottom:calc(var(--space-4) * -1);padding:calc(var(--space-2) / 2) 0;
+    position:fixed;left:0;right:0;z-index:6;margin:0;width:auto;max-width:none;
+    bottom:calc(72px + env(safe-area-inset-bottom,0px));
+    padding:calc(var(--space-2) / 2) 0;
   }
-  body:has(#agent-dock[data-state=idle]) .agent-dock[data-state=idle] .agent-count{display:none}
+  /* 输入条固定之后要多让一段出来，否则滑到底时最后一行被它压住。 */
+  body:has(#agent-dock[data-state=idle]) main{
+    padding-bottom:calc(72px + 58px + env(safe-area-inset-bottom,0px));
+  }
+  /* 「待办 N 件」回到输入框左侧同一行：计数自适应宽、表单吃剩余宽，基线对齐。
+     之前在窄屏直接 display:none 是为了把输入条压成一行，现在靠 flex 行布局保住单行。 */
+  body:has(#agent-dock[data-state=idle]) .agent-dock[data-state=idle]{flex-direction:row;align-items:center;gap:var(--space-2)}
+  body:has(#agent-dock[data-state=idle]) .agent-dock[data-state=idle] .agent-count{display:block;flex:none;width:auto;align-self:center;padding:0 0 0 var(--space-4);white-space:nowrap;font-family:var(--font-accent);font-size:var(--fs-3);letter-spacing:.02em;color:var(--muted)}
+  body:has(#agent-dock[data-state=idle]) .agent-dock[data-state=idle] .agent-form{flex:1;min-width:0}
   /* 光收输入条还不够：署名行原本就落到滚动区底边之外。地图 204px + 署名 37px 要整块在
      输入条之上，概览那份高度就得让 74px 出来（40vh → 32vh）。内容还有时下沿有渐隐。 */
   body:has(#agent-dock[data-state=idle]) .summary{max-height:min(32vh,286px)}
@@ -4184,6 +4224,33 @@ function taskNode(task) {
       requestAnimationFrame(back);
     }
   });
+  // 详情里原来只有一颗「拿这件事问智能体」——展开等于没展开。有什么就摆什么：
+  // 截止、地点、原话里要做的事、谁发在哪、什么时候记下的、提醒过几次、什么时候完成的。
+  // 缺的那几行不占位（addFact 自己跳过），所以「只说了一句话的事」就只显示截止与来源。
+  var facts = el('dl', 'task-facts');
+  function addFact(label, value) {
+    if (!value) return;
+    var row = el('div', 'task-fact');
+    row.appendChild(el('dt', '', label));
+    row.appendChild(el('dd', '', String(value)));
+    facts.appendChild(row);
+  }
+  // 截止那一行用的是卡片上那句「今天 20:00 截止」，标签已经写了「截止」，把尾巴的「截止」去掉，
+  // 不然读成「截止　今天 20:00 截止」。
+  var deadlineLine = String(task.deadline_text || '').replace(/\s*截止$/, '').trim();
+  addFact('截止', deadlineLine || (task.deadline ? String(task.deadline).slice(0, 16).replace('T', ' ') : '没写截止时间'));
+  addFact('地点', task.place_hint);
+  addFact('要做', task.action);
+  var fromWhom = [];
+  if (task.sender) fromWhom.push(String(task.sender));
+  if (task.groups && task.groups.length) fromWhom.push('群：' + task.groups.join('、'));
+  addFact('谁说的', fromWhom.join(' · '));
+  var madeAt = railParseDate(task.created_at);
+  addFact('记下于', madeAt ? railAgo(madeAt) : '');
+  addFact('提醒过', task.remind_count ? task.remind_count + ' 次' : '');
+  var closedAt = railParseDate(task.done_at);
+  addFact('完成于', task.done ? (closedAt ? railAgo(closedAt) : '已标记完成') : '');
+  detailBody.appendChild(facts);
   var ask = el('button', 'btn sm task-ask', '拿这件事问智能体');
   ask.type = 'button';
   ask.onclick = function () {
@@ -4438,10 +4505,22 @@ function renderTimeline(data) {
     columns.push({label: (day.when.getMonth() + 1) + '月' + day.when.getDate() + '日', tasks: day.tasks});
   });
   if (undated.length) columns.push({label: '以后', tasks: undated});
+  // 置顶件在自己那一条 lane 里排到最前：点「置顶」后卡片要真的跳到队首（稳定排序，
+  // 同为置顶/同为未置顶时保持原有的截止时间次序），下面的 FLIP 会把它滑到新位置。
+  columns.forEach(function (column) {
+    column.tasks = column.tasks
+      .map(function (task, index) { return {task: task, index: index}; })
+      .sort(function (a, b) {
+        var pa = !!(a.task && a.task.pinned), pb = !!(b.task && b.task.pinned);
+        if (pa !== pb) return pa ? -1 : 1;
+        return a.index - b.index;
+      })
+      .map(function (item) { return item.task; });
+  });
   var shown = 0;
   columns.forEach(function (column) { shown += column.tasks.length; });
   var countNode = document.getElementById('agent-count');
-  if (countNode) countNode.textContent = '待办' + shown + '件';
+  if (countNode) countNode.textContent = '待办 ' + shown + ' 件';
   var nextIds = {};
   columns.forEach(function (column) {
     column.tasks.forEach(function (task) { if (task && task.id !== undefined) nextIds[task.id] = true; });
@@ -4463,7 +4542,8 @@ function renderTimeline(data) {
     var before = snapshotTimeline(board);
     paintTimeline(axis, board, columns);
     board.scrollLeft = before.scroll;
-    if (before.had) slideTimeline(board, before, token);
+    // 减弱动态/暂停动效时不做 FLIP 滑动，直接落定到新次序（置顶换序也走这条）。
+    if (before.had && !motionIsPaused()) slideTimeline(board, before, token);
     window.requestAnimationFrame(syncTimelineOverflow);
   }
   if (!leaving.length) { commit(); return; }
@@ -4580,7 +4660,8 @@ function snapshotTimeline(board) {
     had = true;
   });
   Array.prototype.forEach.call(board.querySelectorAll('.timeline-cards .task'), function (card) {
-    cards[card.id] = {left: card.getBoundingClientRect().left};
+    var rect = card.getBoundingClientRect();
+    cards[card.id] = {left: rect.left, top: rect.top};
     had = true;
   });
   return {cards: cards, lanes: lanes, had: had, scroll: board.scrollLeft};
@@ -4643,20 +4724,24 @@ function slideTimeline(board, before, token) {
     Array.prototype.forEach.call(lane.querySelectorAll('.timeline-cards .task'), function (card) {
       var old = before.cards[card.id];
       if (!old) {
-        locals.push({node: card, dx: 0, fadeIn: true});
+        locals.push({node: card, dx: 0, dy: 0, fadeIn: true});
         return;
       }
-      var cardDx = old.left - card.getBoundingClientRect().left - laneDx;
-      if (Math.abs(cardDx) < 1) return;
-      locals.push({node: card, dx: cardDx});
+      var rect = card.getBoundingClientRect();
+      var cardDx = old.left - rect.left - laneDx;
+      // 纵向位移是「置顶/换序」把卡片挪到队首/队尾：同一 lane 内上下滑，lane 本身没动，
+      // 所以不能用 laneDx 抵消，直接取 top 差。
+      var cardDy = old.top - rect.top;
+      if (Math.abs(cardDx) < 1 && Math.abs(cardDy) < 1) return;
+      locals.push({node: card, dx: cardDx, dy: cardDy});
     });
     if (Math.abs(laneDx) >= 1) {
       lane.style.transform = 'translateX(' + laneDx + 'px)';
-      shifts.push({node: lane, dx: laneDx});
+      shifts.push({node: lane, dx: laneDx, dy: 0});
     }
     locals.forEach(function (item) {
       if (item.fadeIn) item.node.style.opacity = '0';
-      else item.node.style.transform = 'translateX(' + item.dx + 'px)';
+      else item.node.style.transform = 'translate(' + item.dx + 'px, ' + item.dy + 'px)';
       shifts.push(item);
     });
   });
@@ -4671,7 +4756,7 @@ function slideTimeline(board, before, token) {
     });
     shifts.forEach(function (item) {
       if (item.fadeIn) item.node.style.opacity = String(t);
-      else item.node.style.transform = 'translateX(' + (item.dx * (1 - t)) + 'px)';
+      else item.node.style.transform = 'translate(' + (item.dx * (1 - t)) + 'px, ' + ((item.dy || 0) * (1 - t)) + 'px)';
     });
   }, function () {
     resetTimelineStyles(lanes, shifts);
