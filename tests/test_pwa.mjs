@@ -17,8 +17,8 @@ test('shell is network first; API, mutations and unknown assets never enter cach
   vm.runInNewContext(source('js/sw.js'), context);
   for (const name of ['install', 'activate']) { let done; events[name]({ waitUntil: promise => { done = promise; } }); await done; }
   // 「开着哪个缓存」和「留下哪个缓存」都得真断言：只写在失败文案里的版本号，把生产代码停在 v4 也照样绿。
-  assert.deepEqual(opened, ['noticehub-pwa-shell-v7'], 'install 开的不是当前版本的缓存');
-  assert.deepEqual(deleted.sort(), ['foreign-cache', 'noticehub-pwa-shell-v6'],
+  assert.deepEqual(opened, ['noticehub-pwa-shell-v8'], 'install 开的不是当前版本的缓存');
+  assert.deepEqual(deleted.sort(), ['foreign-cache', 'noticehub-pwa-shell-v6', 'noticehub-pwa-shell-v7'],
     'activate 只清旧版本，当前版本的缓存要留着');
   async function request(path, method = 'GET') {
     let result;
@@ -114,10 +114,11 @@ test('map placement keeps a stop name and its pin together when crowded or out o
   const code = source('js/map3d.js');
   const body = code.slice(code.indexOf('function place(state, items)'), code.indexOf('\nfunction bind(host)'));
   class Vector3 { copy(at) { Object.assign(this, at); return this; } project() { return this; } }
-  // place() 会去读「我在…」那枚控件、把它当已占位；平时图上没有这枚控件。
-  let picker = null;
-  const context = { THREE: { Vector3 }, document: { getElementById: () => picker } };
+  // place() 会把画布外层里浮着的控件当已占位；平时图上没有这枚控件。
+  let tools = [];
+  const context = { THREE: { Vector3 }, document: {} };
   vm.runInNewContext(body, context);
+  const host = () => ({ getBoundingClientRect: () => ({ left: 0, top: 0, right: 200, bottom: 150 }), parentNode: { querySelectorAll: () => tools } });
   const item = (group, dy, width) => ({ group, dy, weight: 3, at: { x: 0, y: 0, z: 0 }, el: { offsetWidth: width, offsetHeight: 12, style: {} } });
   const name = item('stop', -23, 60), pin = item('stop', 0, 19);
   const blocker = item(null, -23, 180); blocker.weight = 4;
@@ -130,16 +131,16 @@ test('map placement keeps a stop name and its pin together when crowded or out o
   assert.equal(pin.el.style.display, 'none');
   // 手机上「我在…」浮在地图上：楼名落在它底下只露出半个字，所以要被顶到它上沿之上。
   // 同一个位置没有控件时是 52.0px（见上面那条 notEqual）。
-  picker = { offsetParent: {}, getBoundingClientRect: () => ({ left: 70, top: 40, right: 130, bottom: 52 }) };
+  tools = [{ offsetParent: {}, getBoundingClientRect: () => ({ left: 70, top: 40, right: 130, bottom: 52, width: 60, height: 12 }) }];
   const solo = item('stop', -23, 60);
-  context.place({ W: 200, Hh: 150, host: { getBoundingClientRect: () => ({ left: 0, top: 0, right: 200, bottom: 150 }) } }, [solo]);
+  context.place({ W: 200, Hh: 150, host: host() }, [solo]);
   assert.equal(solo.el.style.transform, 'translate(100.0px,34.0px) translate(-50%,-100%)');
 });
 
 test('assistant replies preserve lines and bold text safely; user text and saved source stay unchanged', () => {
   const page = source('page.html');
   class Node {
-    constructor(tag) { this.tag = tag; this.children = []; this.value = ''; }
+    constructor(tag) { this.tag = tag; this.children = []; this.value = ''; this.dataset = {}; }
     set textContent(value) { this.children = []; this.value = value; }
     get textContent() { return this.value + this.children.map(child => child.textContent).join(''); }
     appendChild(child) { this.children.push(child); }
@@ -184,8 +185,8 @@ test('chat waits five minutes; elapsed wording advances and stops when the reply
     window: { setTimeout: fn => { next = fn; return 1; }, clearTimeout: () => { cleared++; } }, agentReplyText() {}, rememberAgentLog() {} };
   vm.runInNewContext(page.slice(page.indexOf('function keepAgentLogPinned('), page.indexOf('var agentPending =')), context);
   const waiting = context.agentWait(), label = waiting.children[0];
-  assert.equal(label.textContent, '正在处理 · 0 秒');
-  now = 12000; next(); assert.equal(label.textContent, '正在处理 · 12 秒');
+  assert.equal(label.textContent, '思考中 · 0 秒');
+  now = 12000; next(); assert.equal(label.textContent, '正在调用工具 · 12 秒');
   now = 45000; next(); assert.match(label.textContent, /45 秒 · 还在跑/);
   now = 151000; next(); assert.match(label.textContent, /151 秒/);
   context.agentWaitDone(waiting); assert.equal(cleared, 1); assert(waiting.removed);

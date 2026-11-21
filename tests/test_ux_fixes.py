@@ -396,8 +396,8 @@ class UxFixWiringTest(unittest.TestCase):
         self.assertIn("if (window.nhInstallInProgress) return;", self.guide)
 
     def test_copy_fixes(self) -> None:
-        self.assertIn('>跳到二维码</button>', self.page)
-        self.assertIn("暂无推送记录。等第一次推送成功后，这里会留下记录。", self.page)
+        self.assertIn('<button id="rail-show-qr" class="btn" type="button" aria-label="跳到二维码">扫码</button>', self.page)
+        self.assertIn("'还没有推送记录'", self.page)
         self.assertIn("暂无判定结果。先去「设置」里看看消息来源和推送通道接上没有。", self.page)
 
 

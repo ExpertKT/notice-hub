@@ -689,10 +689,10 @@ function place(state, items) {
   var v = new THREE.Vector3();
   var taken = [], groups = [], byGroup = {};
   var pad = state.pad || { l: 0, r: 0, t: 0, b: 0 };
-  // 两侧工具和署名都是已占区域，楼名不能钻到半透明控件下面。
+  // 两侧工具、署名、「我在」那枚点都是已占区域，楼名不能钻到半透明控件下面。
   if (state.host && state.host.parentNode) {
     var hostBox = state.host.getBoundingClientRect();
-    state.host.parentNode.querySelectorAll('.map-modes,.map-tools,.trip-map-note').forEach(function (tool) {
+    state.host.parentNode.querySelectorAll('.map-modes,.map-tools,.trip-map-note,.map-here-marker').forEach(function (tool) {
       var rect = tool.getBoundingClientRect();
       if (rect.width && rect.height) taken.push([rect.left - hostBox.left, rect.top - hostBox.top,
         rect.right - hostBox.left, rect.bottom - hostBox.top]);
