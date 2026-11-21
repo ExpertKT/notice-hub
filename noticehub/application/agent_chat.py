@@ -77,6 +77,7 @@ _SYSTEM = (
     "用户只是问今天怎么走、哪一趟去哪，自己没说换地方时直接调 day_plan，不要调 here。"
     "算钱、查知识、闲聊这类不是待办的事，say 里说做不了就够了，不要 create 一件假装记下的待办。"
     "create 的 summary 只能用用户这句话里有的字，凭空编的会被拒。"
+    "用户说的是「这个表」「那份材料」这种代词、你又不知道是哪份时，先问一句是哪份，别自己起名字。"
     "没写进表就不要说已经记下、已经记、已经改好——工具没返回成功就一个字都不能说成功。"
 )
 _RETRY = (
@@ -460,7 +461,7 @@ def _run_call(
                 return {
                     "ok": False,
                     "changed": False,
-                    "detail": "没记：这句话里没有要办的事，想记哪件说一遍。",
+                    "detail": "没记：这句话里没有要办的那件事的名字，说的是哪一件？说清我再记。",
                 }
             result = create_task(store, summary, _coerce_deadline(call.get("deadline")))
             return {"ok": True, "changed": True, "id": result.get("task_id"), "detail": "已新建「%s」" % result.get("summary")}
