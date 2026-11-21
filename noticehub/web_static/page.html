@@ -784,7 +784,7 @@ main:has(#agent-dock[data-state=awake]) .task-board-block{animation:surface-fade
   .trip-strip-stop b{display:none}
   /* 390 宽下「待办 N 件」以前绝对定位压在输入框左边框上：改成自成一行。 */
   /* 待机输入栏钉在底部，滑到底时用 scroll-padding 给最后一条留出高度，别被压住。 */
-  main:has(#agent-dock[data-state=idle]){scroll-padding-bottom:120px}
+  main:has(#agent-dock[data-state=idle]){scroll-padding-bottom:168px;padding-bottom:168px}
   /* 待机输入栏钉在底部：给实底 + 顶边线，跟上面的行程内容分开，
      不然透明底让行程卡看起来被一刀切断（390#2）。 */
   .agent-dock[data-state=idle]{position:sticky;bottom:0;z-index:5;flex:none;flex-direction:column;justify-content:center;align-items:stretch;padding:var(--space-2) 0;background:var(--paper);border:0;border-top:1px solid var(--line);border-radius:0}
@@ -2240,7 +2240,7 @@ html[data-theme=dark] .journey-step[data-state=current]{background:var(--paper-s
   main>#overview{grid-area:1 / 1;width:100%;max-width:none;margin:0}
   /* 板子自己滚的时候，那条竖滚动条会占掉 15px，卡片右沿就比上面的概览卡窄一截
      （实测概览 647、卡片 638）。滚动条收起来，两块用同一个宽度，底边那只渐隐就是「下面还有」。 */
-  main>.task-board-block{grid-area:2 / 1;margin:0;min-height:0;overflow:auto;scrollbar-width:none}
+  main>.task-board-block{grid-area:2 / 1;margin:0;min-height:0;height:100%;overflow:auto;scrollbar-width:none}
   main>.task-board-block::-webkit-scrollbar{display:none}
   /* 三列等宽、每列的卡片竖排：以前车道按内容抢宽度（实测 369.5 / 115.8 / 272.7），
      同一排里卡片也就 115.8 和 85.6 两种宽，标题折成五六行。现在一列一个宽度，
@@ -2643,7 +2643,7 @@ html[data-device="1"] #device-mode{display:none}
     </div>
     <p id="agent-count" class="agent-count"></p>
     <div id="agent-log" class="agent-log" role="log" aria-live="polite"><p class="agent-empty">今天还有什么事？或者：把取快递改到明天</p></div>
-    <section id="agent-routines" class="agent-routines" aria-label="常做的事"><h3>常做的事</h3><div id="agent-routines-slot"><div id="trip-routine-chips" class="trip-routine-chips"></div></div></section>
+    <section id="agent-routines" class="agent-routines" aria-label="常做的事" hidden><h3>常做的事</h3><div id="agent-routines-slot"><div id="trip-routine-chips" class="trip-routine-chips"></div></div></section>
     <form id="agent-form" class="agent-form">
       <div id="agent-selected" class="agent-selected" aria-label="已选常做事项" hidden></div>
       <label class="sr-only" for="agent-input">跟它说</label>
@@ -6532,8 +6532,8 @@ function renderAgentChoices() {
 function applyAgentRoutines(awake) {
   var band = document.getElementById('agent-routines');
   if (!band) return;
-  band.hidden = false;
-  if (window.nhTrip && window.nhTrip.loadRoutines) window.nhTrip.loadRoutines();
+  band.hidden = !awake;
+  if (awake && window.nhTrip && window.nhTrip.loadRoutines) window.nhTrip.loadRoutines();
 }
 function animateAgentDock(dock, before, formBefore) {
   if (!dock.animate || motionIsPaused() || dock.dataset.input === 'keyboard') return;

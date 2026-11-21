@@ -2519,7 +2519,8 @@ class DashboardThemeTest(unittest.TestCase):
         # 高度跟内容走：写死 540 的时候，只有一句回复的对话里 400 多像素是白的（1280 实测）。
         self.assertNotIn("main>#agent-dock[data-state=awake] .agent-log{min-height:96px}", PAGE_SOURCE)
         # 板子自己滚，那条滚动条会吃掉 15px，卡片右沿比概览卡窄一截；收起来两块同宽。
-        self.assertIn("main>.task-board-block{grid-area:2 / 1;margin:0;min-height:0;overflow:auto;scrollbar-width:none}", PAGE_SOURCE)
+        # height:100% 让它吃满网格那一行（1fr），否则左栏只铺到第 3.5 张卡、底下留一大片空白。
+        self.assertIn("main>.task-board-block{grid-area:2 / 1;margin:0;min-height:0;height:100%;overflow:auto;scrollbar-width:none}", PAGE_SOURCE)
         self.assertIn("main>.task-board-block::-webkit-scrollbar{display:none}", PAGE_SOURCE)
         # 对话区只占左栏底行，右沿跟待办摘要对齐，不横跨到地图底下。
         # 待机时收成 120px 贴住栏底，展开时高度跟内容走（align-self:end + height:100%），
