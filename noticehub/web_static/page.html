@@ -6509,6 +6509,7 @@ function wakeAgentDock() {
   var formBefore = document.getElementById('agent-form').getBoundingClientRect();
   dock.dataset.state = 'awake';
   applyAgentRoutines(true);
+  document.getElementById('agent-form').scrollIntoView({block: 'nearest', behavior: 'instant'});
   animateAgentDock(dock, before, formBefore);
   var log = document.getElementById('agent-log');
   if (log) log.setAttribute('aria-live', 'polite');
