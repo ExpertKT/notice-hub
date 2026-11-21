@@ -222,6 +222,32 @@ class AgentChatTurnTest(unittest.TestCase):
         self.assertEqual(result['say'], call['detail'])
         self.assertFalse(result['changed'])
 
+    def test_here_without_a_place_uses_the_building_named_in_the_sentence(self) -> None:
+        # 实测踩过：用户说了「我在博雅居」，模型还是把 place 发成空的，
+        # 工具报错、回复回头问用户在哪儿——用户上一句刚说完。
+        self.settings.data_dir = self.tmp.name
+        self.store.upsert_task(task_key='manual:here2', summary='还书 图书馆', source='manual', status='open')
+
+        def poster(messages):
+            return _reply('', [{'name': 'here'}]) if not messages[-1]['content'].startswith('工具结果：') else _reply('')
+
+        result = chat_turn(self.store, self.settings, 'session1234', '我在博雅居，今天怎么走最省时间', poster=poster)
+        call = [row for row in result['trace'] if row['kind'] == 'call'][0]
+        self.assertTrue(call['ok'])
+        self.assertEqual(call['result']['here']['name'], '博雅居')
+
+    def test_here_without_a_place_or_a_building_in_the_sentence_still_asks(self) -> None:
+        self.settings.data_dir = self.tmp.name
+
+        def poster(messages):
+            return _reply('', [{'name': 'here'}]) if not messages[-1]['content'].startswith('工具结果：') else _reply('')
+
+        result = chat_turn(self.store, self.settings, 'session1234', '今天第一趟去哪几个地方', poster=poster)
+        call = [row for row in result['trace'] if row['kind'] == 'call'][0]
+        self.assertFalse(call['ok'])
+        self.assertFalse(result['changed'])
+        self.assertIn('在哪', result['say'])
+
     def test_post_tool_reply_survives_later_tool_summary_and_empty_reply(self) -> None:
         from unittest.mock import patch
 

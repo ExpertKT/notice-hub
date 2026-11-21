@@ -14,7 +14,7 @@ from typing import Any, Callable
 
 from noticehub.application.agent_brief import agent_brief, agent_shell_enabled
 from noticehub.application.agent_plan import save_here, today_plan
-from noticehub.application.campus import load_pois
+from noticehub.application.campus import load_pois, match_place
 from noticehub.application.route_tools import plan_route, poi_near
 from noticehub.application.tasks import (
     apply_task_action,
@@ -74,6 +74,7 @@ _SYSTEM = (
     "delete 和 clear_finished 第一次不要带 confirm。等用户同意后，下一句再对同一个操作带 confirm true。"
     "对不上唯一一条时不要调用，在 say 里问是哪一条。"
     "rename 的新标题必须是用户说过的字；自己编的标题会被拒，用户没说改名就不要 rename。"
+    "用户只是问今天怎么走、哪一趟去哪，自己没说换地方时直接调 day_plan，不要调 here。"
     "没写进表就不要说已经记下、已经记、已经改好——工具没返回成功就一个字都不能说成功。"
 )
 _RETRY = (
@@ -378,7 +379,13 @@ def _run_call(
                 detail += "；今天没有可排的行程，请查看未排事项和检查说明"
             return {"ok": True, "changed": False, "detail": detail, "result": result}
         if name == "here":
-            result = save_here(settings, {"place": call.get("place") or call.get("summary") or ""})
+            place = str(call.get("place") or call.get("summary") or "").strip()
+            if not place:
+                # 实测踩过：用户明明说了「我在博雅居」，模型还是把 place 发成空的，
+                # 工具认不出就报错，然后回头问用户在哪——用户刚说完。这句话里认得出就直接用。
+                guess = match_place(user_text, load_pois(getattr(settings, "data_dir", None)))
+                place = str((guess or {}).get("name") or "")
+            result = save_here(settings, {"place": place})
             here = result["here"]
             plan = today_plan(store, settings)
             counts = plan["counts"]
