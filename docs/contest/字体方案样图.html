@@ -1,0 +1,322 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>群务台 字体方案样图 · 1280</title>
+<!-- 字体通过 @font-face 指向本地 fonts/ 目录下的子集 woff2；每个 font-family 绑死单一字体，不依赖系统 fallback。
+     子集仅含样图用到的 305 个字符，体积 65–105 KB/字重，便于内嵌与加载。 -->
+<style>
+  @font-face{font-family:"SH Sans";src:url("fonts/SourceHanSansSC-Regular.sub.woff2") format("woff2");font-weight:400;font-display:block;}
+  @font-face{font-family:"SH Sans";src:url("fonts/SourceHanSansSC-Bold.sub.woff2") format("woff2");font-weight:700;font-display:block;}
+  @font-face{font-family:"SH Serif";src:url("fonts/SourceHanSerifSC-SemiBold.sub.woff2") format("woff2");font-weight:600;font-display:block;}
+  @font-face{font-family:"SH Serif";src:url("fonts/SourceHanSerifSC-Bold.sub.woff2") format("woff2");font-weight:700;font-display:block;}
+  @font-face{font-family:"LXGW WenKai";src:url("fonts/LXGWWenKai-Regular.sub.woff2") format("woff2");font-weight:400;font-display:block;}
+  @font-face{font-family:"MiSans";src:url("fonts/MiSans-Regular.sub.woff2") format("woff2");font-weight:400;font-display:block;}
+  @font-face{font-family:"MiSans";src:url("fonts/MiSans-Regular.sub.woff2") format("woff2");font-weight:600;font-display:block;}
+  :root{
+    --ink:#1a1c20; --ink-2:#4a4f57; --ink-3:#8a9099; --line:#e3e6ea;
+    --paper:#fafbfc; --card:#ffffff; --accent:#3b6ff2;
+    --fs-1:9px; --fs-2:11px; --fs-3:13px; --fs-4:15px; --fs-5:17px;
+    --fs-6:20px; --fs-7:24px; --fs-8:28px; --fs-9:34px;
+  }
+  *{box-sizing:border-box}
+  body{
+    margin:0; padding:32px 28px 64px; background:var(--paper); color:var(--ink);
+    font-family:"SH Sans","Microsoft YaHei",sans-serif;
+    font-size:var(--fs-4); line-height:1.65;
+    -webkit-font-smoothing:antialiased;
+  }
+  header{max-width:1280px; margin:0 auto 24px}
+  h1{font-size:var(--fs-8); font-weight:700; margin:0 0 6px; letter-spacing:.02em}
+  .sub{color:var(--ink-3); font-size:var(--fs-3)}
+  .grid{
+    max-width:1280px; margin:0 auto;
+    display:grid; grid-template-columns:repeat(4,1fr); gap:16px;
+  }
+  .col{
+    background:var(--card); border:1px solid var(--line); border-radius:10px;
+    padding:16px 16px 22px; display:flex; flex-direction:column; gap:14px;
+    min-width:0;
+  }
+  .col h2{
+    margin:0; font-size:var(--fs-5); font-weight:600;
+    font-family:inherit;
+  }
+  .col.current h2{color:var(--ink-2)}
+  .col.a h2{color:#c0392b}
+  .col.b h2{color:#2c7a4b}
+  .col.c h2{color:#6b46c1}
+
+  /* 现状：微软雅黑 + 宋体（Windows 默认） */
+  .current{--sans:"Microsoft YaHei","PingFang SC",sans-serif;
+           --serif:"SimSun","Songti SC",serif;}
+  /* 方案 A：思源黑体 + 思源宋体 */
+  .a{--sans:"SH Sans","Microsoft YaHei",sans-serif;
+     --serif:"SH Serif","SimSun",serif;}
+  /* 方案 B：正文思源黑 + 标题/空态霞鹜文楷 */
+  .b{--sans:"SH Sans","Microsoft YaHei",sans-serif;
+     --serif:"LXGW WenKai","SH Serif",serif;}
+  /* 方案 C：MiSans + 思源宋 */
+  .c{--sans:"MiSans","SH Sans",sans-serif;
+     --serif:"SH Serif","SimSun",serif;}
+
+  .col{font-family:var(--sans)}
+  .spec{font-family:var(--sans); color:var(--ink-3); font-size:var(--fs-2); line-height:1.5}
+
+  .block{border-top:1px dashed var(--line); padding-top:10px}
+  .block:first-of-type{border-top:none; padding-top:0}
+  .label{
+    font-size:var(--fs-2); color:var(--ink-3); letter-spacing:.22em; text-transform:uppercase;
+    margin-bottom:4px; font-family:var(--sans);
+  }
+  .hero{
+    font-family:var(--serif); font-weight:700; font-size:var(--fs-9); line-height:1.25;
+    letter-spacing:.02em;
+  }
+  .panel-title{
+    font-family:var(--serif); font-weight:600; font-size:var(--fs-3);
+    letter-spacing:.12em;
+  }
+  .section-title{
+    font-family:var(--serif); font-weight:600; font-size:var(--fs-6);
+    letter-spacing:.08em;
+  }
+  .body{font-size:var(--fs-4); line-height:1.65}
+  .todo{
+    display:flex; align-items:baseline; gap:8px;
+    font-size:var(--fs-4);
+  }
+  .todo .time{
+    font-variant-numeric:tabular-nums; color:var(--ink-3);
+    font-size:var(--fs-3);
+  }
+  .todo .dot{width:8px; height:8px; border-radius:50%; background:var(--accent); flex:0 0 auto; transform:translateY(-2px)}
+  .trip{
+    font-size:var(--fs-3); color:var(--ink-2);
+    font-variant-numeric:tabular-nums;
+  }
+  .trip strong{color:var(--ink); font-weight:600}
+  .empty{
+    font-size:var(--fs-3); color:var(--ink-3);
+    border:1px dashed var(--line); border-radius:8px; padding:12px; text-align:center;
+  }
+  .empty.designed{
+    font-family:var(--serif); font-weight:600; font-size:var(--fs-5);
+    color:var(--ink-2); letter-spacing:.04em;
+    border:1px dashed var(--line); border-radius:8px; padding:14px; text-align:center;
+  }
+  .btn{
+    display:inline-block; font-size:var(--fs-3); font-weight:500;
+    padding:6px 12px; border-radius:6px; background:var(--ink); color:#fff;
+  }
+  .btn.ghost{
+    background:transparent; color:var(--ink-2); border:1px solid var(--line);
+  }
+  .brand{
+    font-family:var(--serif); font-weight:700; letter-spacing:.12em; font-size:var(--fs-5);
+  }
+  .num{
+    font-variant-numeric:tabular-nums; font-size:var(--fs-7); font-weight:600;
+  }
+  .num small{font-size:var(--fs-3); color:var(--ink-3); font-weight:400; margin-left:4px}
+  footer{
+    max-width:1280px; margin:24px auto 0; color:var(--ink-3); font-size:var(--fs-2);
+    line-height:1.6;
+  }
+  footer b{color:var(--ink-2); font-weight:600}
+</style>
+</head>
+<body>
+<header>
+  <h1>群务台 字体方案样图</h1>
+  <p class="sub">1280 宽 · 四栏并排：现状（微软雅黑/宋体）／方案 A 思源黑+思源宋（备选）／方案 B 霞鹜文楷点缀／方案 C MiSans（正文已定稿）· 区块标题已定稿霞鹜文楷。四栏字形均由本地 fonts/ 子集 woff2 提供，@font-face 绑定单一 family，不靠系统 fallback。</p>
+</header>
+
+<div class="grid">
+
+  <section class="col current">
+    <h2>现状</h2>
+    <p class="spec">--font-sans: Microsoft YaHei / PingFang SC<br>--font-serif: SimSun / Songti SC</p>
+
+    <div class="block"><div class="label">SCHEDULE</div><div class="hero">今日行程</div></div>
+
+    <div class="block"><div class="panel-title">待办 · 5 件</div></div>
+
+    <div class="block"><div class="section-title">上午 · 教学区</div>
+      <div class="body">今天共 5 件，按片区分成两趟。上午先走教学区，下午再去生活区取快递。</div>
+    </div>
+
+    <div class="block">
+      <div class="todo"><span class="dot"></span><span>交实验报告</span><span class="time">明天 17:00</span></div>
+      <div class="todo"><span class="dot"></span><span>取快递 · 菜鸟驿站</span><span class="time">今天 18:00</span></div>
+      <div class="todo"><span class="dot"></span><span>去 302 开会</span><span class="time">今天 15:00</span></div>
+    </div>
+
+    <div class="block">
+      <div class="trip">全程 <strong>1.04 公里</strong> · 约 <strong>16 分钟</strong> · 2 趟</div>
+      <div class="trip">趟一 <strong>586 米</strong> / 9 分 · 趟二 <strong>458 米</strong> / 7 分</div>
+    </div>
+
+    <div class="block">
+      <div class="num">1,639<small>下载</small></div>
+      <div class="num">21.9 万<small>播放</small></div>
+    </div>
+
+    <div class="block">
+      <div class="empty">今天没有待办</div>
+    </div>
+
+    <div class="block">
+      <div class="empty designed">所有待办被清空了</div>
+    </div>
+
+    <div class="block">
+      <span class="btn">完成</span>
+      <span class="btn ghost">改期</span>
+    </div>
+
+    <div class="block"><div class="brand">群务台</div></div>
+  </section>
+
+  <section class="col a">
+    <h2>方案 A · 思源黑 + 思源宋</h2>
+    <p class="spec">--font-sans: Source Han Sans SC<br>--font-serif: Source Han Serif SC<br>SIL OFL 1.1 · 免费商用</p>
+
+    <div class="block"><div class="label">SCHEDULE</div><div class="hero">今日行程</div></div>
+
+    <div class="block"><div class="panel-title">待办 · 5 件</div></div>
+
+    <div class="block"><div class="section-title">上午 · 教学区</div>
+      <div class="body">今天共 5 件，按片区分成两趟。上午先走教学区，下午再去生活区取快递。</div>
+    </div>
+
+    <div class="block">
+      <div class="todo"><span class="dot"></span><span>交实验报告</span><span class="time">明天 17:00</span></div>
+      <div class="todo"><span class="dot"></span><span>取快递 · 菜鸟驿站</span><span class="time">今天 18:00</span></div>
+      <div class="todo"><span class="dot"></span><span>去 302 开会</span><span class="time">今天 15:00</span></div>
+    </div>
+
+    <div class="block">
+      <div class="trip">全程 <strong>1.04 公里</strong> · 约 <strong>16 分钟</strong> · 2 趟</div>
+      <div class="trip">趟一 <strong>586 米</strong> / 9 分 · 趟二 <strong>458 米</strong> / 7 分</div>
+    </div>
+
+    <div class="block">
+      <div class="num">1,639<small>下载</small></div>
+      <div class="num">21.9 万<small>播放</small></div>
+    </div>
+
+    <div class="block">
+      <div class="empty">今天没有待办</div>
+    </div>
+
+    <div class="block">
+      <div class="empty designed">所有待办被清空了</div>
+    </div>
+
+    <div class="block">
+      <span class="btn">完成</span>
+      <span class="btn ghost">改期</span>
+    </div>
+
+    <div class="block"><div class="brand">群务台</div></div>
+  </section>
+
+  <section class="col b">
+    <h2>方案 B · 霞鹜文楷点缀</h2>
+    <p class="spec">--font-sans: 思源黑（同 A）<br>--font-serif: LXGW WenKai<br>SIL OFL 1.1 · 品牌字与空态用楷体</p>
+
+    <div class="block"><div class="label">SCHEDULE</div><div class="hero">今日行程</div></div>
+
+    <div class="block"><div class="panel-title">待办 · 5 件</div></div>
+
+    <div class="block"><div class="section-title">上午 · 教学区</div>
+      <div class="body">今天共 5 件，按片区分成两趟。上午先走教学区，下午再去生活区取快递。</div>
+    </div>
+
+    <div class="block">
+      <div class="todo"><span class="dot"></span><span>交实验报告</span><span class="time">明天 17:00</span></div>
+      <div class="todo"><span class="dot"></span><span>取快递 · 菜鸟驿站</span><span class="time">今天 18:00</span></div>
+      <div class="todo"><span class="dot"></span><span>去 302 开会</span><span class="time">今天 15:00</span></div>
+    </div>
+
+    <div class="block">
+      <div class="trip">全程 <strong>1.04 公里</strong> · 约 <strong>16 分钟</strong> · 2 趟</div>
+      <div class="trip">趟一 <strong>586 米</strong> / 9 分 · 趟二 <strong>458 米</strong> / 7 分</div>
+    </div>
+
+    <div class="block">
+      <div class="num">1,639<small>下载</small></div>
+      <div class="num">21.9 万<small>播放</small></div>
+    </div>
+
+    <div class="block">
+      <div class="empty">今天没有待办</div>
+    </div>
+
+    <div class="block">
+      <div class="empty designed">所有待办被清空了</div>
+    </div>
+
+    <div class="block">
+      <span class="btn">完成</span>
+      <span class="btn ghost">改期</span>
+    </div>
+
+    <div class="block"><div class="brand">群务台</div></div>
+  </section>
+
+  <section class="col c">
+    <h2>方案 C · MiSans + 思源宋</h2>
+    <p class="spec">--font-sans: MiSans<br>--font-serif: 思源宋<br>小米免版税 · 可商用</p>
+
+    <div class="block"><div class="label">SCHEDULE</div><div class="hero">今日行程</div></div>
+
+    <div class="block"><div class="panel-title">待办 · 5 件</div></div>
+
+    <div class="block"><div class="section-title">上午 · 教学区</div>
+      <div class="body">今天共 5 件，按片区分成两趟。上午先走教学区，下午再去生活区取快递。</div>
+    </div>
+
+    <div class="block">
+      <div class="todo"><span class="dot"></span><span>交实验报告</span><span class="time">明天 17:00</span></div>
+      <div class="todo"><span class="dot"></span><span>取快递 · 菜鸟驿站</span><span class="time">今天 18:00</span></div>
+      <div class="todo"><span class="dot"></span><span>去 302 开会</span><span class="time">今天 15:00</span></div>
+    </div>
+
+    <div class="block">
+      <div class="trip">全程 <strong>1.04 公里</strong> · 约 <strong>16 分钟</strong> · 2 趟</div>
+      <div class="trip">趟一 <strong>586 米</strong> / 9 分 · 趟二 <strong>458 米</strong> / 7 分</div>
+    </div>
+
+    <div class="block">
+      <div class="num">1,639<small>下载</small></div>
+      <div class="num">21.9 万<small>播放</small></div>
+    </div>
+
+    <div class="block">
+      <div class="empty">今天没有待办</div>
+    </div>
+
+    <div class="block">
+      <div class="empty designed">所有待办被清空了</div>
+    </div>
+
+    <div class="block">
+      <span class="btn">完成</span>
+      <span class="btn ghost">改期</span>
+    </div>
+
+    <div class="block"><div class="brand">群务台</div></div>
+  </section>
+
+</div>
+
+<footer>
+  <b>对比要点</b>：① 主标题「今日行程」在衬线骨架下的字面感差异；② 楷体（方案 B）在空态/品牌字上的温度；③ MiSans（方案 C）在正文与数字列的宽度是否更易扫读；④ tabular-nums 数字列在四栏是否对齐一致。<br>
+  <b>字体来源</b>：思源黑体/思源宋体 SIL OFL 1.1（Adobe/Google）；霞鹜文楷 SIL OFL 1.1（lxgw）；MiSans 小米官方免版税授权。<br>
+  <b>加载策略</b>：见《字体方案.md》第 5 节；子集化 + font-display:swap + unicode-range，离线安装包不打包 web 字体。
+</footer>
+
+</body>
+</html>
