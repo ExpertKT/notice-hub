@@ -15,6 +15,8 @@
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <title>群务台</title>
 <style>
+@font-face{font-family:"MiSans";src:url("fonts/MiSans-ui.woff2") format("woff2");font-weight:400;font-style:normal;font-display:swap}
+@font-face{font-family:"LXGW WenKai";src:url("fonts/LXGWWenKai-ui.woff2") format("woff2");font-weight:400;font-style:normal;font-display:swap}
 /* ═══════════════════════════════════════════════════════════════════
    群务台 WebUI · 纸感编辑风（按 b-integrated 原型重写）
    令牌 → 基础 → 浮岛 → 概览 → bento → 待办 → 按钮 → 表单
@@ -43,7 +45,8 @@
   /* 兼容旧变量名（JS / settings.js 仍引用） */
   --page:#EDE7D6;--surface:#FBF8F0;--surface-2:#F6F2E7;--paper-alt:#F6F2E7;
   /* 字体 */
-  --font-sans:-apple-system,BlinkMacSystemFont,"SF Pro Text","PingFang SC","Microsoft YaHei",system-ui,sans-serif;
+  --font-sans:"MiSans","PingFang SC","Microsoft YaHei",system-ui,sans-serif;
+  --font-accent:"LXGW WenKai",var(--font-sans);
   --font-serif:"Songti SC","Noto Serif SC","Source Han Serif SC","STSong","SimSun",serif;
   /* 字号阶梯：对齐原型 --t-* 表（34 / 28 / 22 / 20 / 16 / 15 / 13 / 12 / 11 / 9）。
      相邻两级不再强行拉开 15%——原型用的是 HIG 命名阶梯，靠语义分档，不靠比值。
@@ -86,6 +89,8 @@
      但每个宽度都能落在间距刻度上，横向留白不会再出现 46.08px 这种小数。
      --island-pad 是固定浮岛让出的顶部空间（原型 body padding-top = 48 + 40 = 88）。 */
   --measure:1440px;--gutter:var(--space-4);--island-pad:calc(88px * var(--font-scale));
+  --sticky-top:calc(var(--space-4) + env(safe-area-inset-top,0px));
+  --sticky-content:calc(var(--island-pad) + env(safe-area-inset-top,0px));
   /* 最近推送的阅读列宽：四档由 html[data-feed-width] 覆盖（见 .notice-feed 一节）。 */
   --feed-measure:70ch;
   /* 画布外留白：宽屏整页收进一块 4:3 的舞台，舞台与窗口四边之间这一圈就是聚焦用的空气。 */
@@ -177,7 +182,7 @@ summary::-webkit-details-marker{display:none}
 .top-shell{display:contents}
 @media(min-width:761px){
   body{padding-top:var(--space-4)}
-  .top-shell .masthead-row{position:relative;top:auto;left:auto;transform:none;width:max-content;margin-inline:auto}
+  .top-shell .masthead-row{position:sticky;top:var(--sticky-top);left:auto;transform:none;width:max-content;margin-inline:auto}
   /* 宽屏这条吸顶是普通流里的元素，原来直接贴着下面的概览卡（实测底边 66 = 概览顶边 66）。
      下沿间距与页内主分隔同一档（24）：一排导航挤在概览卡上不叫紧凑，叫没留空。 */
   .top-shell .masthead-row{margin-bottom:var(--space-5)}
@@ -273,7 +278,7 @@ html[data-theme=dark] .tabs button:hover{background:var(--paper-sink);color:var(
 /* 版心容器：这三块是「里面装卡片」的容器，吃 gutter 内边距。
    .summary 不在这里——它自己就是卡片，吃 gutter 会把卡框顶到屏幕边缘。 */
 .top-banner-row,.workspace,.bento{width:100%;max-width:var(--measure);margin-inline:auto;padding-inline:var(--gutter)}
-.top-banner-row{margin-top:var(--space-4);display:flex;flex-direction:column;gap:var(--space-2)}
+.top-banner-row{margin:0 auto var(--space-5);display:flex;flex-direction:column;gap:var(--space-5)}
 .agent-brief{
   /* 跟下面那张月历卡对齐：以前是 fit-content，卡片缩到 231px 贴在左上角，跟整栏内容错开。 */
   width:calc(100% - 2 * var(--gutter));max-width:calc(var(--measure) - 2 * var(--gutter));
@@ -377,12 +382,16 @@ body:not([data-tab]) .workspace,body[data-tab=tasks] .workspace{display:none}
 .timeline-cards .task.is-focus{animation:task-focus 400ms var(--ease-out)}
 @keyframes task-focus{0%{box-shadow:0 0 0 2px var(--teal)}100%{box-shadow:0 0 0 0 transparent}}
 .agent-dock{position:relative;flex:1;min-height:0;display:flex;flex-direction:column;width:calc(100% - 2 * var(--gutter));max-width:calc(var(--measure) - 2 * var(--gutter));margin:0 auto;border:1px solid var(--line);border-radius:var(--r-5);background:var(--paper-raise)}
+.agent-dock{isolation:isolate;background:transparent;border-color:transparent}
+.agent-dock::before{content:"";position:absolute;inset:-1px;z-index:-1;border:1px solid var(--line);border-radius:inherit;background:var(--paper-raise);transform-origin:top left;pointer-events:none}
 .agent-dock[data-state=idle]{justify-content:center;align-items:center}
 /* 对话态顶上留一条抬头，右边一颗「收起」把对话折回待机态——没有它就只能刷新页面才回得去地图。 */
-.agent-head{flex:none;display:flex;align-items:center;justify-content:space-between;gap:var(--space-2);padding:var(--space-1) var(--space-2) var(--space-1) var(--space-5);border-bottom:1px solid var(--line)}
-.agent-head-title{font-size:var(--fs-2);color:var(--dim);letter-spacing:.08em}
-.agent-collapse{flex:none;min-height:40px;min-width:40px;padding:0 var(--space-3);border:1px solid var(--line-strong);border-radius:var(--r-full);background:transparent;color:var(--ink-2);font-size:var(--fs-2);font-family:inherit;cursor:pointer;transition:color 160ms ease,border-color 160ms ease}
-.agent-collapse:hover{color:var(--ink);border-color:var(--teal)}
+.agent-head{flex:none;display:grid;grid-template-columns:1fr auto 1fr;align-items:center;gap:var(--space-2);padding:var(--space-1) var(--space-4);border-bottom:1px solid var(--line)}
+.agent-head-title{font-size:var(--fs-3);color:var(--dim)}
+.agent-collapse{grid-column:2;display:grid;place-items:center;min-height:44px;min-width:44px;padding:0;border:0;border-radius:var(--r-full);background:transparent;color:var(--ink);cursor:pointer;transition:transform 120ms var(--ease-out),background 120ms var(--ease-out)}
+.agent-collapse svg{width:20px;height:20px;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
+.agent-collapse:hover{background:var(--paper-sink)}
+.agent-collapse:active{transform:scale(.97)}
 .agent-dock[data-state=idle] .agent-head{display:none}
 .agent-count{flex:none;margin:0;padding:var(--space-4) var(--space-5) 0 calc(var(--space-5) + var(--space-3));border-left:2px solid transparent;color:var(--text);font-size:var(--fs-3);line-height:1.55}
 .agent-count:empty{display:none}
@@ -397,23 +406,32 @@ body:not([data-tab]) .workspace,body[data-tab=tasks] .workspace{display:none}
 .agent-log>*{flex-shrink:0}
 .agent-empty{margin:auto 0;align-self:center;max-width:34ch;text-align:center;color:var(--ink-2);font-size:var(--fs-2);line-height:var(--lh-2)}
 .agent-log:has(.agent-line) .agent-empty{display:none}
-.agent-line{margin:0;max-width:68ch;font-size:var(--fs-3);line-height:1.55;overflow-wrap:anywhere}
+.agent-line{position:relative;margin:0;min-width:0;max-width:min(68ch,calc(100% - var(--space-8)));font-size:var(--fs-4);line-height:1.65;overflow-wrap:anywhere}
 .agent-subject{margin:0;font-size:var(--fs-2);color:var(--dim);overflow-wrap:anywhere}
-.agent-line-user{align-self:flex-end;padding:var(--space-2) var(--space-3);border-radius:var(--r-3);background:var(--paper-sink);color:var(--ink)}
-.agent-line-bot{align-self:flex-start;padding-left:var(--space-3);border-left:2px solid var(--teal);color:var(--text)}
+.agent-line-user{align-self:flex-end;padding:var(--space-3) var(--space-4);border-radius:var(--r-5) var(--r-5) var(--r-2) var(--r-5);background:var(--teal-soft);color:var(--ink)}
+.agent-line-bot{align-self:flex-start;margin-left:var(--space-8);padding:var(--space-3) var(--space-4);border:1px solid var(--line);border-radius:var(--r-2) var(--r-5) var(--r-5) var(--r-5);background:var(--paper);color:var(--text)}
+.agent-line-bot::before{content:"";position:absolute;left:calc(-1 * var(--space-8));top:var(--space-3);width:var(--space-6);height:var(--space-6);background:currentColor;mask:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 512 512'%3E%3Cmask id='a'%3E%3Crect width='512' height='512' fill='white'/%3E%3Ccircle cx='399.36' cy='107.52' r='107.52' fill='black'/%3E%3Cpath d='M112.64 307.2 184.32 378.88 276.48 235.52' fill='none' stroke='black' stroke-width='66.56' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/mask%3E%3Ccircle cx='230.4' cy='281.6' r='204.8' mask='url(%23a)'/%3E%3Ccircle cx='399.36' cy='107.52' r='76.8'/%3E%3C/svg%3E") center/contain no-repeat}
+.agent-line[data-time]::after{content:attr(data-time);display:block;margin-top:var(--space-1);font-size:var(--fs-2);line-height:1.4;color:var(--dim);text-align:right;font-variant-numeric:tabular-nums}
 .agent-line-bot:not(.agent-wait){white-space:pre-wrap}
 .agent-wait{display:flex;align-items:center;gap:var(--space-2)}
 .agent-wait-label{color:var(--dim)}
 .agent-wait-dots{display:inline-flex;gap:4px}
 .agent-wait-dots i{width:6px;height:6px;border-radius:var(--r-full);background:var(--teal);opacity:.28}
-.agent-form{flex:none;width:100%;transition:width 260ms var(--ease-drawer),padding 260ms var(--ease-drawer);display:flex;align-items:center;gap:var(--space-2);padding:var(--space-3) var(--space-4);background:transparent}
+.agent-form{flex:none;width:100%;display:flex;flex-wrap:wrap;align-items:center;gap:var(--space-2);padding:var(--space-3) var(--space-4);background:transparent;transform-origin:bottom left}
 .agent-dock[data-state=idle] .agent-form{width:min(480px,70%);padding:0}
 .agent-dock[data-state=idle] #agent-send{max-width:0;min-width:0;margin-left:calc(var(--space-2) * -1);padding:0;border-left-width:0;border-right-width:0;opacity:0;overflow:hidden;pointer-events:none}
 .agent-form input{flex:1;min-width:0;min-height:40px;padding:0 var(--space-4);border:1px solid var(--line-strong);border-radius:var(--r-full);background:transparent;color:var(--ink)}
 .agent-form input:focus{border-color:var(--teal);box-shadow:0 0 0 3px var(--teal-soft)}
 .agent-form .btn,#agent-send{flex:none;white-space:nowrap}
-#agent-send{height:40px;min-height:40px;padding:0 var(--space-4);max-width:120px;overflow:hidden;transition:max-width 260ms var(--ease-drawer),padding 260ms var(--ease-drawer),opacity 180ms var(--ease-out),margin-left 260ms var(--ease-drawer)}
+#agent-send{height:40px;min-height:40px;padding:0 var(--space-4);max-width:120px;overflow:hidden;transition:opacity 180ms var(--ease-out),transform 240ms var(--ease-drawer)}
 .agent-voice{flex:none;display:grid;place-items:center;width:44px;height:44px;min-width:44px;min-height:44px;padding:0;border:1px solid var(--line-strong);border-radius:var(--r-full);background:transparent;color:var(--ink)}
+.agent-routines{flex:none;padding:var(--space-2) var(--space-4) 0;max-height:104px;overflow:auto}
+.agent-routines h3{margin:0 0 var(--space-2);font-size:var(--fs-3);font-weight:500;color:var(--dim)}
+#agent-routines-slot:empty{display:none}
+.agent-selected{flex:1 0 100%;display:flex;flex-wrap:wrap;gap:var(--space-2);min-width:0}
+.agent-chip{display:inline-flex;align-items:center;gap:var(--space-1);max-width:100%;padding:0 var(--space-2) 0 var(--space-3);border:1px solid var(--line-strong);border-radius:var(--r-full);background:var(--teal-soft);color:var(--ink);font-size:var(--fs-3);overflow-wrap:anywhere}
+.agent-chip button{flex:none;display:grid;place-items:center;min-width:44px;min-height:44px;padding:0;border:0;background:transparent;color:inherit}
+.agent-chip svg{width:14px;height:14px;stroke:currentColor;stroke-width:1.8;fill:none}
 .agent-voice svg{width:18px;height:18px;display:block}
 .agent-voice:disabled{color:var(--faint);border-color:var(--line)}
 .agent-trace{align-self:flex-start;max-width:68ch;font-size:var(--fs-2);line-height:1.5}
@@ -699,10 +717,9 @@ main:has(#agent-dock[data-state=awake]) .task-board-block{animation:surface-fade
   .trip-tools{position:static;background:transparent}
   .trip-side{display:flex;flex-direction:column}
   main:has(#agent-dock[data-state=awake]) .trip-map-wrap{height:132px}
-  /* 窄屏唤醒态给对话记录一条高度下限：桌面那条 96px 下限在 min-width:1100 块里，
-     390 下根本不生效，于是 .agent-log 的 flex:1;min-height:0 被面板一压就剩 61px，
-     连一行过程（66px）都装不下，滚到底也停不进视口。这里补同一条下限，一行过程完整可见。 */
-  main:has(#agent-dock[data-state=awake]) .agent-log{min-height:96px}
+  /* The whole dock follows its contents; only the message history scrolls inside it. */
+  main:has(#agent-dock[data-state=awake]) .agent-dock{flex:none}
+  main:has(#agent-dock[data-state=awake]) .agent-log{flex:none;height:min(240px,40dvh);min-height:0}
   /* 说明条和图例整页都不画，窄屏不用再为它们改 padding。 */
   /* 署名已经贴在画布左下角里（见 .map-credit 那段），窄屏不用再抬高度、也不用再加描边。 */
   /* 390 宽放不下「时间 + 楼名」四站，横着滑读不出顺序：手机上只留楼名。 */
@@ -1301,7 +1318,7 @@ html[data-feed-width=full]{--feed-measure:none}
   .notice-toolbar{max-width:1180px}
   .notice-inbox{display:grid;grid-template-columns:minmax(360px,420px) minmax(0,1fr);gap:var(--space-6);align-items:start}
   .notice-row-body{display:none}
-  .notice-detail-panel{position:sticky;top:calc(var(--island-pad) + var(--space-4));padding:var(--space-4);border:1px solid var(--line);border-radius:var(--r-3);background:var(--paper-raise)}
+  .notice-detail-panel{position:sticky;top:var(--sticky-content);padding:var(--space-4);border:1px solid var(--line);border-radius:var(--r-3);background:var(--paper-raise)}
 }
 @media(max-width:1099px){.notice-detail-panel{display:none}}
 /* 手机宽度：一行还要放时间、类型、标题，右侧统计会挤到标题只剩几个字。
@@ -1335,7 +1352,7 @@ html[data-feed-width=full]{--feed-measure:none}
 #tab-settings[hidden]{display:none}
 .settings-subnav{
   display:flex;flex-direction:column;gap:var(--space-5);
-  position:sticky;top:calc(var(--island-pad) + var(--space-4));
+  position:sticky;top:var(--sticky-content);
   /* 整页只保留一条垂直滚动轴：导航不再自滚，sticky 仅吸附顶部，
      底部几项随整页滚动可见（矮视口下可能要滚到页面底部才看全）。 */
   padding-right:var(--space-1);
@@ -2141,7 +2158,7 @@ html[data-theme=dark] .journey-step[data-state=current]{background:var(--paper-s
   }
   /* 舞台里 main 拿到确定高度，行高由 grid 分，不再被内容顶开。 */
   /* 待办页的行高由栅格定死，main 自己不该再出滚动条（实测 main clientW 比 offsetW 少 15px） */
-  #stage>main{min-height:0;flex:1;overflow:hidden}
+  #stage>main{min-height:0;flex:1;overflow:hidden;scrollbar-gutter:auto;--sticky-content:var(--space-4)}
   /* 其余页签不是任务网格，内容照旧整页读：舞台内自己滚，别被外框裁掉。 */
   body[data-tab=detail] #stage>main,
   body[data-tab=notices] #stage>main,
@@ -2385,6 +2402,7 @@ html[data-device="1"] #device-mode{display:none}
 @keyframes sheet-in{from{transform:translateY(100%)}to{transform:none}}
 .surface-in{animation:surface-in 160ms var(--ease-out) both}
 .surface-out{animation:surface-out 110ms var(--ease-in) both}
+.section-title,#tab-settings .section-title,.panel-heading h2,.settings-group-title,#tab-settings .settings-group>summary,.agent-head-title,.agent-count,.agent-routines h3{font-family:var(--font-accent)}
 </style>
 </head>
 <body>
@@ -2567,11 +2585,13 @@ html[data-device="1"] #device-mode{display:none}
   <section id="agent-dock" class="agent-dock" data-state="idle" aria-label="智能体">
     <div id="agent-head" class="agent-head">
       <span class="agent-head-title">对话</span>
-      <button id="agent-collapse" class="agent-collapse" type="button" aria-label="收起对话，回到地图">收起</button>
+      <button id="agent-collapse" class="agent-collapse" type="button" aria-label="收起对话，回到地图" title="收起对话"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg></button>
     </div>
     <p id="agent-count" class="agent-count"></p>
     <div id="agent-log" class="agent-log" role="log" aria-live="polite"><p class="agent-empty">问它「今天还有哪些事」，或者说「把取快递改到明天」。</p></div>
+    <section id="agent-routines" class="agent-routines" aria-label="常做的事" hidden><h3>常做的事</h3><div id="agent-routines-slot"><div id="trip-routine-chips" class="trip-routine-chips"></div></div></section>
     <form id="agent-form" class="agent-form">
+      <div id="agent-selected" class="agent-selected" aria-label="已选常做事项" hidden></div>
       <label class="sr-only" for="agent-input">跟它说</label>
       <input id="agent-input" type="text" autocomplete="off" placeholder="例如：完成 实验报告，或改期 实验报告 明天">
       <button id="agent-voice" class="agent-voice" type="button" aria-label="语音"><svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M12 14a3 3 0 0 0 3-3V7a3 3 0 1 0-6 0v4a3 3 0 0 0 3 3z" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M6 11a6 6 0 0 0 12 0M12 17v3" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg></button>
@@ -5986,7 +6006,14 @@ function agentReplyText(line, text) {
     }
   });
 }
-function agentLine(kind, text) {
+function agentStampLine(line, stamp) {
+  if (!stamp) return;
+  var when = new Date(stamp);
+  if (!Number.isFinite(when.getTime())) return;
+  line.dataset.stamp = when.toISOString();
+  line.dataset.time = when.toLocaleTimeString('zh-CN', {hour: '2-digit', minute: '2-digit', hour12: false});
+}
+function agentLine(kind, text, stamp) {
   var log = document.getElementById('agent-log');
   if (!log || !text) return;
   keepAgentLogPinned(log);
@@ -5994,6 +6021,7 @@ function agentLine(kind, text) {
   line.className = 'agent-line ' + (kind === 'user' ? 'agent-line-user' : 'agent-line-bot');
   if (kind === 'user') line.textContent = text;
   else agentReplyText(line, text);
+  agentStampLine(line, stamp === undefined ? new Date().toISOString() : stamp);
   log.appendChild(line);
   log.scrollTop = log.scrollHeight;
   rememberAgentLog();
@@ -6029,14 +6057,14 @@ function rememberAgentLog() {
     lines.shift();
   }
   var rows = lines.map(function (line) {
-    return {role: line.classList.contains('agent-line-user') ? 'user' : 'bot', text: line._agentText === undefined ? line.textContent : line._agentText};
+    return {role: line.classList.contains('agent-line-user') ? 'user' : 'bot', text: line._agentText === undefined ? line.textContent : line._agentText, stamp: line.dataset.stamp || ''};
   });
   try { localStorage.setItem('nh-agent-log', JSON.stringify(rows)); } catch (error) {}
 }
 function paintAgentHistory(rows) {
   (rows || []).forEach(function (item) {
     if (!item) return;
-    agentLine(item.role === 'user' ? 'user' : 'bot', item.text || item.content || '');
+    agentLine(item.role === 'user' ? 'user' : 'bot', item.text || item.content || '', item.stamp || '');
   });
 }
 function restoreAgentLog() {
@@ -6101,6 +6129,7 @@ function agentWaitDone(line, text) {
     line.removeAttribute('role');
     line.removeAttribute('aria-label');
     agentReplyText(line, text);
+    agentStampLine(line, new Date().toISOString());
     rememberAgentLog();
     var log = document.getElementById('agent-log');
     if (log) log.scrollTop = log.scrollHeight;
@@ -6411,10 +6440,76 @@ function wakeEase(p) {
   var u = 1 - p;
   return 1 - u * u * u;
 }
+var agentChoices = [];
+function agentSelectRoutine(item) {
+  if (!item || !item.id || !String(item.title || '').trim()) return;
+  if (!agentChoices.some(function (choice) { return choice.id === item.id; })) {
+    agentChoices.push({id: item.id, title: String(item.title)});
+  }
+  renderAgentChoices();
+  document.getElementById('agent-input').focus({preventScroll: true});
+  document.getElementById('agent-form').scrollIntoView({block: 'nearest', behavior: 'instant'});
+}
+window.agentSelectRoutine = agentSelectRoutine;
+function renderAgentChoices() {
+  var selected = document.getElementById('agent-selected');
+  if (!selected) return;
+  selected.replaceChildren();
+  selected.hidden = !agentChoices.length;
+  agentChoices.forEach(function (choice) {
+    var chip = document.createElement('span');
+    chip.className = 'agent-chip';
+    var title = document.createElement('span');
+    title.textContent = choice.title;
+    chip.appendChild(title);
+    var close = document.createElement('button');
+    close.type = 'button';
+    close.setAttribute('aria-label', '移除' + choice.title);
+    close.innerHTML = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg>';
+    close.addEventListener('click', function () {
+      agentChoices = agentChoices.filter(function (item) { return item.id !== choice.id; });
+      renderAgentChoices();
+      document.getElementById('agent-input').focus({preventScroll: true});
+    });
+    chip.appendChild(close);
+    selected.appendChild(chip);
+  });
+}
+function applyAgentRoutines(awake) {
+  var band = document.getElementById('agent-routines');
+  if (!band) return;
+  band.hidden = !awake;
+  if (awake && window.nhTrip && window.nhTrip.loadRoutines) window.nhTrip.loadRoutines();
+}
+function animateAgentDock(dock, before, formBefore) {
+  if (!dock.animate || motionIsPaused() || dock.dataset.input === 'keyboard') return;
+  var after = dock.getBoundingClientRect();
+  var form = document.getElementById('agent-form');
+  var formAfter = form.getBoundingClientRect();
+  if (!after.width || !after.height || !before.height) return;
+  dock.getAnimations().forEach(function (animation) { animation.cancel(); });
+  var easing = getComputedStyle(dock).getPropertyValue('--ease-drawer').trim();
+  dock.animate([
+    {transform: 'translate(' + (before.left - after.left) + 'px,' + (before.top - after.top) + 'px) scale(' + before.width / after.width + ',' + before.height / after.height + ')'},
+    {transform: 'none'}
+  ], {duration: 240, easing: easing, pseudoElement: '::before'});
+  form.animate([
+    {transform: 'translate(' + (formBefore.left - formAfter.left) + 'px,' + (formBefore.top - formAfter.top) + 'px) scaleX(' + formBefore.width / formAfter.width + ')'},
+    {transform: 'none'}
+  ], {duration: 240, easing: easing});
+  ['agent-head', 'agent-count', 'agent-send', 'agent-log', 'agent-routines'].forEach(function (id) {
+    var node = document.getElementById(id);
+    if (node && !node.hidden) node.animate([{opacity: 0}, {opacity: 1}], {duration: 180, easing: easing});
+  });
+}
 function wakeAgentDock() {
   var dock = document.getElementById('agent-dock');
   if (!dock || dock.dataset.state === 'awake') return;
+  var before = dock.getBoundingClientRect();
+  var formBefore = document.getElementById('agent-form').getBoundingClientRect();
   dock.dataset.state = 'awake';
+  applyAgentRoutines(true);
+  animateAgentDock(dock, before, formBefore);
   var log = document.getElementById('agent-log');
   if (log) log.setAttribute('aria-live', 'polite');
   var input = document.getElementById('agent-input');
@@ -6423,7 +6518,9 @@ function wakeAgentDock() {
 function idleAgentDock() {
   var dock = document.getElementById('agent-dock');
   if (!dock || dock.dataset.state !== 'awake') return;
+  dock.getAnimations({subtree: true}).forEach(function (animation) { animation.cancel(); });
   dock.dataset.state = 'idle';
+  applyAgentRoutines(false);
   var log = document.getElementById('agent-log');
   if (log) log.setAttribute('aria-live', 'off');
   if (dock.contains(document.activeElement)) document.activeElement.blur();
@@ -6460,15 +6557,12 @@ function initAgentDock() {
     if (event.target.closest('button, a, input, textarea, select, label')) return;
     wakeAgentDock();
   });
-  // 点别处就收回：对话框抬头后地图只剩一条扁带，人去看别的事时地图该回来。
-  // 但「点自己」不能收回。判据不能只看这次 click 落在哪：按下输入框的瞬间焦点先到，
-  // wakeAgentDock 紧跟着重排，原来那道布局正好把面板从指针底下搬走，mouseup 便落在外面，
-  // 于是刚拉开又被这条打回待机——真实点击永远醒不过来（focus() 反而正常）。
-  // 所以记「这次按下是不是落在面板里」，落里面就放过这次 click，不再靠「面板不动」来保证。
   var pressedInDock = false;
   document.addEventListener('pointerdown', function (event) {
+    dock.dataset.input = 'pointer';
     pressedInDock = !!(event.target.closest && event.target.closest('#agent-dock'));
   }, true);
+  document.addEventListener('keydown', function () { dock.dataset.input = 'keyboard'; }, true);
   document.addEventListener('click', function (event) {
     if (dock.dataset.state !== 'awake') return;
     if (pressedInDock) return;
@@ -6478,8 +6572,15 @@ function initAgentDock() {
   form.addEventListener('submit', function (event) {
     event.preventDefault();
     wakeAgentDock();
-    var text = input.value;
+    var text = input.value.trim();
+    if (agentChoices.length) {
+      var titles = agentChoices.map(function (choice) { return '「' + choice.title + '」'; }).join('、');
+      text = text ? '关于常做的事' + titles + '：' + text : '把' + titles + '加入今天的行程';
+    }
+    if (!text) return;
     input.value = '';
+    agentChoices = [];
+    renderAgentChoices();
     submitAgent(text);
   });
   var Speech = window.SpeechRecognition || window.webkitSpeechRecognition;
