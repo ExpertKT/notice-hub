@@ -556,6 +556,58 @@ body[data-tab]:not([data-tab=tasks]) .trip-stage{display:none}
   .map-modes{position:relative;row-gap:4px}
   .map3d-zoom{position:absolute;right:8px;top:100%;margin:8px 0 0;z-index:5}
 }
+/* 地图侧边工具：不占画布高度；左边视图与渠道，右边路线、位置和缩放。 */
+.trip-map-wrap,.trip-stage>.trip-map-wrap{isolation:isolate}
+.map-modes{position:absolute;left:8px;top:8px;right:auto;bottom:auto;z-index:6;display:flex;flex-direction:column;align-items:stretch;gap:6px;padding:0;background:transparent;border:0;max-height:calc(100% - 44px);overflow-y:auto;scrollbar-width:none}
+.map-views,.map-channels,.map-tools,.map-line-tools{display:flex;flex-direction:column;gap:2px;padding:3px;border:1px solid var(--line);border-radius:16px;background:color-mix(in srgb,var(--paper-raise) 84%,transparent);backdrop-filter:blur(12px);box-shadow:0 2px 8px #0000000a}
+.map-tools{width:52px;box-sizing:border-box}
+.map-place-tool{position:relative;display:grid;place-items:center;width:44px;height:44px;color:var(--ink)}
+.map-place-tool svg{width:24px;height:24px;fill:none;stroke:currentColor;stroke-width:1.5}
+.map-place-tool .map-here-select{position:absolute;inset:0;width:44px;max-width:44px;height:44px;opacity:0;cursor:pointer}
+.map-place-tool:focus-within{outline:2px solid var(--accent);outline-offset:-2px;border-radius:10px}
+.map-modes button,.map-tools>button{min-width:44px;min-height:44px;padding:0 7px;border:0;border-radius:12px;background:transparent;color:var(--ink);font:inherit;font-size:12px;cursor:pointer;flex:none}
+.map-modes button[aria-pressed=true],.map-tools>button[aria-pressed=true]{background:var(--accent);color:var(--on-accent)}
+.map-channels[hidden]{display:none}
+.map-tools{position:absolute;right:8px;top:8px;z-index:6;align-items:center;max-width:94px}
+.map-tools>button{font-size:11px}
+.map-line-tools{display:flex}
+.map-line-tools button{width:44px;height:44px;padding:0;border:0;border-radius:12px;font:inherit;font-size:11px;background:transparent;color:var(--ink);cursor:pointer}
+.map-line-tools button[aria-pressed=true]{background:color-mix(in srgb,var(--accent) 16%,transparent);color:var(--ink)}
+.map-plane-zoom{display:flex;flex-direction:column}.map-plane-zoom[hidden]{display:none}
+.map-plane-zoom button{width:44px;height:44px;padding:0;border:0;border-radius:10px;background:transparent;color:var(--ink);font-size:16px;cursor:pointer}
+.map-cursor-tool svg,.map-line-tools svg{display:block;margin:auto;width:24px;height:24px;fill:none;stroke:currentColor;stroke-width:1.5}
+.map-tools .map-here-select{width:44px;max-width:44px;min-height:44px;font-size:12px;padding:0;border:0;background:transparent;color:var(--ink)}
+.map-tools .map3d-zoom{position:static;display:flex;flex-direction:column;gap:0;margin:0}
+.map-tools .map3d-zoom[hidden]{display:none}
+.map-tools .map3d-zoom button{width:44px;height:44px;border:0;background:transparent;border-radius:10px;color:var(--ink)}
+.map-tools button:hover,.map-modes button:hover{background:color-mix(in srgb,var(--accent) 12%,transparent)}
+.map-modes button[aria-pressed=true]:hover{background:var(--accent);color:var(--on-accent)}
+.map-tools button:focus-visible{outline:2px solid var(--accent);outline-offset:-2px}
+.map-here-marker{z-index:8;align-items:center;justify-content:center;border:2px solid var(--ink);border-radius:50%;background:var(--paper-raise);color:var(--accent);box-shadow:0 0 0 2px var(--paper),0 2px 8px #0006}
+.map-here-marker .map-here-dot{display:block;width:24px;height:24px;border-radius:50%;background:conic-gradient(var(--accent) 0deg 90deg,var(--paper) 90deg 180deg,var(--accent) 180deg 270deg,var(--paper) 270deg);border:2px solid currentColor;box-shadow:0 0 0 1px var(--paper)}
+.map-here-marker .map-here-dot::after{content:'';position:absolute;left:6px;right:6px;top:21px;border-top:1px solid currentColor}
+.map-here-marker .map-here-tip{position:absolute;top:6px;bottom:6px;left:21px;width:0;height:auto;margin:0;border:0;border-left:1px solid currentColor}
+.map-here-marker .map-here-hint{display:none}
+.map-cursor-prompt{position:absolute;z-index:7;left:64px;right:64px;top:8px;margin:0;padding:6px 8px;border:1px solid var(--line);border-radius:12px;pointer-events:none;text-align:center;font-size:12px;line-height:1.5;background:var(--paper-raise);color:var(--ink);opacity:0}
+.map-cursor-lens{position:absolute;z-index:7;top:52px;left:62px;width:144px;height:144px;overflow:hidden;border-radius:50%;pointer-events:none;opacity:0;transform:scale(.94);transition:opacity 180ms ease,transform 180ms cubic-bezier(.23,1,.32,1);background:var(--map-ground);mask-image:radial-gradient(circle closest-side,#000 85%,transparent 100%)}
+.map-cursor-lens::after{content:'';position:absolute;inset:10px;border:1px solid var(--ink);border-radius:50%;box-shadow:inset 0 0 0 1px var(--paper);pointer-events:none}
+.map-cursor-lens.is-visible{opacity:1;transform:scale(1)}
+.map-cursor-lens svg{display:block;width:100%;height:100%}
+.map-lens-cross{position:absolute;left:calc(50% - 8px);top:calc(50% - 8px);width:16px;height:16px;border:1px solid var(--accent);border-radius:50%}
+.map-lens-cross::before,.map-lens-cross::after{content:'';position:absolute;background:var(--accent)}
+.map-lens-cross::before{width:24px;height:1px;left:-5px;top:7px}.map-lens-cross::after{width:1px;height:24px;left:7px;top:-5px}
+.map-lens-scale{position:absolute;bottom:20px;left:50%;transform:translateX(-50%);white-space:nowrap;padding:2px 5px;border-radius:5px;background:var(--paper-raise);color:var(--ink);font-size:12px;line-height:1.4}
+.trip-map-wrap>.trip-map-note{display:block;position:absolute;z-index:3;left:60px;right:8px;bottom:3px;padding:2px 4px;font-size:10px;line-height:1.25;border-radius:5px;pointer-events:none}
+.trip-map-wrap .map-credit{white-space:normal}
+.trip-map-meta{display:none}
+.trip-map-wrap:has(.trip-strip) .map-tools{display:none}
+@media(min-width:1100px){main>.trip-stage>.trip-map-wrap{position:relative}}
+@media(prefers-reduced-motion:reduce){.map-cursor-lens{transition:none}}
+.trip-routine-chips [data-routine-select]{min-height:44px;padding:0 6px;color:inherit;font:inherit;background:transparent;border:0;cursor:grab;touch-action:none}
+@media(max-width:1099px){
+  body main:has(#agent-dock[data-state=awake]) .trip-map-wrap{height:300px;min-height:300px}
+  body main:has(#agent-dock[data-state=awake]) .trip-stage.is-routine-drag .trip-side{display:block;position:fixed;top:80px;left:12px;right:12px;bottom:auto;max-height:38vh;overflow:auto;z-index:45;padding:12px;border:1px solid var(--line);border-radius:12px;background:var(--paper-raise);box-shadow:0 8px 32px #0002}
+}
 /* 在线底图那一层盖在 3D 画布上；我们的点线画在它上面的 canvas 里，不吃鼠标事件。 */
 .map-online{position:absolute;inset:0;z-index:1;background:var(--map-ground)}
 .map-overlay{position:absolute;inset:0;z-index:2;pointer-events:none}
@@ -663,7 +715,7 @@ main:has(#agent-dock[data-state=awake]) .trip-head{margin-bottom:var(--space-1)}
 main:has(#agent-dock[data-state=awake]) .trip-map-wrap{height:104px}
 /* 窄带里模式栏改成占一行、落在行程条下方（不再 position:absolute 压在「第1趟」整行上）；
    104~280px 上 +/−/⟲ 按不了，留着只是噪音，收起。 */
-body:not(.has-route) main:has(#agent-dock[data-state=awake]) .map-modes{position:static;margin:6px 8px;align-self:flex-start}
+body:not(.has-route) main:has(#agent-dock[data-state=awake]) .map-modes{position:absolute;margin:0}
 body:not(.has-route) main:has(#agent-dock[data-state=awake]) .map3d-zoom{display:none}
 /* 说话的时候把概览收起：一屏只留行程条和对话，别让待办卡片抢掉一半高度。
    待办列表已经从概览里搬出来，这里要一并收，否则对话被它挤掉一截。 */
@@ -2275,7 +2327,7 @@ html[data-theme=dark] .journey-step[data-state=current]{background:var(--paper-s
   }
   main>.trip-stage>.trip-head{display:none}
   /* 地图仍按 42vh 封顶。右栏接到页面底之后，多出来的高度给行程列表自己滚。 */
-  main>.trip-stage>.trip-map-wrap{height:min(42vh,340px);margin:0;position:static;flex:none;animation:rail-in 240ms var(--ease-out) both}
+  main>.trip-stage>.trip-map-wrap{height:min(42vh,340px);margin:0;position:relative;flex:none;animation:rail-in 240ms var(--ease-out) both}
   /* 右栏下半是「列表滚 + 粘底一排常做的事」。以前整栏是滚动区、那排用 sticky 钉住，
      钉不住时它就跟着内容停在半路，下面还露出半截被淡掉的地名。改成 flex 竖排：
      列表自己滚（占满剩余），常做的事是普通一块安在底部，位置不再取决于滚到哪。 */
@@ -2411,7 +2463,7 @@ html[data-device="1"] #device-mode{display:none}
 <div id="net-bar" role="status" hidden><span id="net-bar-text"></span><button id="net-bar-retry" type="button">重试</button></div>
 <section id="platform-setup-wizard" class="platform-setup-wizard" role="dialog" aria-modal="true" aria-labelledby="platform-setup-title" hidden>
   <div class="platform-setup-card surface">
-    <div class="panel-heading"><div><span class="eyebrow">FIRST SETUP</span><h2 id="platform-setup-title">选择要接入的平台</h2></div></div>
+    <div class="panel-heading"><div><span class="eyebrow">首次配置</span><h2 id="platform-setup-title">选择要接入的平台</h2></div></div>
     <p id="platform-setup-intro" class="setting-note">选要配置的平台；也可以稍后再设置，主界面照样能用。</p>
     <div id="platform-setup-step-1" class="platform-setup-step">
       <fieldset id="platform-setup-choices" class="preference-list"><legend>接入平台（可多选）</legend>
@@ -2425,11 +2477,11 @@ html[data-device="1"] #device-mode{display:none}
     <div id="platform-setup-step-2" class="platform-setup-step" hidden><p id="platform-setup-status" class="setting-note" role="status" aria-live="polite">正在检查配置…</p><ol id="platform-setup-list" class="platform-setup-list"></ol><div class="platform-setup-actions"><button id="platform-setup-back" class="btn" type="button">返回选择</button><button id="platform-setup-done" class="btn primary" type="button">完成</button><button class="platform-setup-later btn" type="button">稍后配置</button></div></div>
     <div id="platform-setup-step-4" class="platform-setup-step" hidden>
       <p class="setting-note">手机与电脑不在同一个 Wi-Fi 下时，手机打不开电脑上的地址。开通公网入口后，手机用移动网络也能打开。第一次会下载约 19 MB 的通道程序，国内一般半分钟内完成。</p>
-      <div id="platform-setup-tunnel-url-box" hidden><input id="platform-setup-tunnel-url" class="sync-url" type="url" readonly aria-label="公网地址"><p class="setting-note">地址每次重启会变，重启后回设置 →「手机 App」卡里重新复制。</p></div>
+      <div id="platform-setup-tunnel-url-box" hidden><input id="platform-setup-tunnel-url" class="sync-url" type="url" readonly aria-label="公网地址"><p class="setting-note">重启后地址会变，回设置 → 手机 App 重新复制</p></div>
       <p id="platform-setup-tunnel-status" class="setting-note" role="status" aria-live="polite"></p>
       <div class="platform-setup-actions"><button id="platform-setup-tunnel-start" class="btn primary" type="button" data-mode="start">开通公网入口</button><button id="platform-setup-tunnel-back" class="btn" type="button">返回选择</button><button id="platform-setup-tunnel-later" class="btn" type="button">以后再说</button></div>
     </div>
-    <div id="platform-setup-step-3" class="platform-setup-step" hidden><p class="setting-note">配置引导就到这里。没配好的平台还可以随时点横幅上的「查看还差什么」，或从「设置 → 首次配置」回来。</p><div class="platform-setup-actions"><button id="platform-setup-enter" class="btn primary" type="button">进入主界面</button><button class="platform-setup-later btn" type="button">稍后配置</button></div></div>
+    <div id="platform-setup-step-3" class="platform-setup-step" hidden><p class="setting-note">配置完成。没配好的平台可从横幅「查看还差什么」或设置 → 首次配置回来</p><div class="platform-setup-actions"><button id="platform-setup-enter" class="btn primary" type="button">进入主界面</button><button class="platform-setup-later btn" type="button">稍后配置</button></div></div>
   </div>
 </section>
 <div id="announce-modal" class="announce-modal" role="dialog" aria-modal="true" aria-labelledby="announce-modal-title" hidden>
@@ -2442,15 +2494,15 @@ html[data-device="1"] #device-mode{display:none}
 </div>
 <section id="update-guide" class="platform-setup-wizard" role="dialog" aria-modal="true" aria-labelledby="update-guide-title" hidden>
   <div class="platform-setup-card surface">
-    <div class="panel-heading"><div><span class="eyebrow">UPDATE</span><h2 id="update-guide-title">手机在外也能连</h2></div></div>
+    <div class="panel-heading"><div><span class="eyebrow">手机</span><h2 id="update-guide-title">在外也能连</h2></div></div>
     <p class="setting-note">手机与电脑不在同一个 Wi-Fi 下时，手机打不开电脑上的地址。开通公网入口后，手机用移动网络也能打开。</p>
     <ul class="platform-setup-list"><li>Cloudflare：不用注册账号，地址每次重启会变。</li><li>Tailscale：地址固定，需要登录账号。</li></ul>
-    <div id="update-guide-tunnel-url-box" hidden><input id="update-guide-tunnel-url" class="sync-url" type="url" readonly aria-label="公网地址"><p class="setting-note">地址每次重启会变，重启后回设置 →「手机 App」卡重新复制。</p></div>
+    <div id="update-guide-tunnel-url-box" hidden><input id="update-guide-tunnel-url" class="sync-url" type="url" readonly aria-label="公网地址"><p class="setting-note">重启后地址会变，回设置 → 手机 App 重新复制。</p></div>
     <p id="update-guide-tunnel-status" class="setting-note" role="status" aria-live="polite"></p>
     <div class="platform-setup-actions"><button id="update-guide-start" class="btn primary" type="button" data-mode="start">开通公网入口</button><button id="update-guide-later" class="btn" type="button">稍后</button></div>
   </div>
 </section>
-<div id="onboarding" hidden style="position:fixed;inset:0;z-index:1200;background:rgba(10,20,18,.72);display:flex;align-items:center;justify-content:center;padding:20px"><section role="dialog" aria-modal="true" aria-labelledby="onboarding-title" style="position:relative;max-width:620px;max-height:90vh;overflow:auto;background:var(--paper);color:var(--ink);padding:var(--space-4);border-radius:var(--r-3);box-shadow:0 16px 40px rgba(0,0,0,.3)"><button id="onboarding-close" class="btn" type="button" aria-label="关闭" style="position:absolute;top:10px;right:10px">×</button><h2 id="onboarding-title">欢迎使用群务台</h2><p>它把你指定的 QQ 群里的通知挑出来，变成待办和手机日历。先看四步就能用起来。</p><ol><li>点「一键接入」装好引擎<div class="agent-hint" role="note"><p class="agent-hint-lead">建议让 agent 来装</p><p class="agent-hint-note">把这一段发给它，或者让它直接接手这台电脑 · <a href="https://github.com/ExpertKT/notice-hub" target="_blank" rel="noopener noreferrer">项目地址</a> · <button class="agent-hint-open" type="button" aria-haspopup="dialog">什么是 agent？</button></p></div></li><li>按页面提示完成 QQ 登录</li><li>在设置里选要订阅的群</li><li>把日历订阅地址加到手机日历</li></ol><div role="note" style="padding:12px;margin:12px 0;background:var(--amber-soft);border-left:3px solid var(--amber)"><strong>风险提示</strong><p>NapCat 是第三方 QQ 协议客户端。用它登录主号有被风控甚至封号的风险，建议用小号。群务台只读群消息，不发言、不改群设置、不主动加好友。请遵守 QQ 用户协议，风险自负。</p><p><strong>如果登录后很快就被踢下线</strong>（刚扫码几分钟就掉、反复重扫反复掉、手机上收到安全提醒），这通常说明该账号已被腾讯的风控识别为第三方客户端登录。<strong>这时请停止反复重扫</strong>——每次重连都是一次新的识别样本，连续重试只会让判定更重。先停几个小时到一两天，期间用手机上的官方 QQ 正常使用这个号，确认账号本身没有被限制，再回来试一次。接入问题可到「设置 → QQ 接入」查看状态与处理提示。</p></div><div role="note" style="padding:12px;margin:12px 0;background:var(--amber-soft);border-left:3px solid var(--amber)"><strong>微信（默认关闭）</strong><p>打开微信接入后，群务台会读取这台电脑上微信自己的聊天数据库，用来把微信群消息变成待办。它只读：不会替你发消息、不发送好友申请、不改群设置。微信的数据库是加密的，程序需要从微信进程内存里取出解密密钥，这种做法可能被微信判定为异常，存在触发风控甚至封号的风险。默认关闭，需要你自己在设置里手动打开，风险自负。</p></div><div role="note"><strong>数据说明</strong><p>消息、待办和附件都存在这台电脑的 SQLite 里，不上传到任何服务器。只有你自己配置了模型或推送通道时，内容才会发给你选的那家服务商。</p></div><p>本软件按 PolyForm Noncommercial 1.0.0 许可「按原样」提供，不提供任何担保；商用需授权，请联系 jkl2755908073@qq.com。</p><div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center"><button id="onboarding-accept" class="btn primary" type="button">我知道了，开始使用</button></div><p id="onboarding-error" role="alert" hidden style="margin:8px 0 0"></p></section></div>
+<div id="onboarding" hidden style="position:fixed;inset:0;z-index:1200;background:rgba(10,20,18,.72);display:flex;align-items:center;justify-content:center;padding:20px"><section role="dialog" aria-modal="true" aria-labelledby="onboarding-title" style="position:relative;max-width:620px;max-height:90vh;overflow:auto;background:var(--paper);color:var(--ink);padding:var(--space-4);border-radius:var(--r-3);box-shadow:0 16px 40px rgba(0,0,0,.3)"><button id="onboarding-close" class="btn" type="button" aria-label="关闭" style="position:absolute;top:10px;right:10px">×</button><h2 id="onboarding-title">欢迎使用群务台</h2><p>它把你指定的 QQ 群里的通知挑出来，变成待办和手机日历。先看四步就能用起来。</p><ol><li>点「一键接入」装好引擎<div class="agent-hint" role="note"><p class="agent-hint-lead">让 agent 来装</p><p class="agent-hint-note">把这一段发给它，或者让它直接接手这台电脑 · <a href="https://github.com/ExpertKT/notice-hub" target="_blank" rel="noopener noreferrer">项目地址</a> · <button class="agent-hint-open" type="button" aria-haspopup="dialog">什么是 agent？</button></p></div></li><li>按页面提示完成 QQ 登录</li><li>在设置里选要订阅的群</li><li>把日历订阅地址加到手机日历</li></ol><div role="note" style="padding:12px;margin:12px 0;background:var(--amber-soft);border-left:3px solid var(--amber)"><strong>风险提示</strong><p>NapCat 是第三方 QQ 协议客户端。用它登录主号有被风控甚至封号的风险，建议用小号。群务台只读群消息，不发言、不改群设置、不主动加好友。请遵守 QQ 用户协议，风险自负。</p><p><strong>如果登录后很快就被踢下线</strong>（刚扫码几分钟就掉、反复重扫反复掉、手机上收到安全提醒），这通常说明该账号已被腾讯的风控识别为第三方客户端登录。<strong>这时请停止反复重扫</strong>——每次重连都是一次新的识别样本，连续重试只会让判定更重。先停几个小时到一两天，期间用手机上的官方 QQ 正常使用这个号，确认账号本身没有被限制，再回来试一次。接入问题可到「设置 → QQ 接入」查看状态与处理提示。</p></div><div role="note" style="padding:12px;margin:12px 0;background:var(--amber-soft);border-left:3px solid var(--amber)"><strong>微信（默认关闭）</strong><p>打开微信接入后，群务台会读取这台电脑上微信自己的聊天数据库，用来把微信群消息变成待办。它只读：不会替你发消息、不发送好友申请、不改群设置。微信的数据库是加密的，程序需要从微信进程内存里取出解密密钥，这种做法可能被微信判定为异常，存在触发风控甚至封号的风险。默认关闭，需要你自己在设置里手动打开，风险自负。</p></div><div role="note"><strong>数据说明</strong><p>消息、待办和附件都存在这台电脑的 SQLite 里，不上传到任何服务器。只有你自己配置了模型或推送通道时，内容才会发给你选的那家服务商。</p></div><p>本软件按 PolyForm Noncommercial 1.0.0 许可「按原样」提供，不提供任何担保；商用需授权，请联系 jkl2755908073@qq.com。</p><div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center"><button id="onboarding-accept" class="btn primary" type="button">我知道了，开始使用</button></div><p id="onboarding-error" role="alert" hidden style="margin:8px 0 0"></p></section></div>
 <div id="stage">
 <header class="top-shell" role="banner">
   <div class="masthead-row">
@@ -2459,7 +2511,7 @@ html[data-device="1"] #device-mode{display:none}
   <nav class="tabs" aria-label="主导航" role="tablist">
     <button id="tab-tasks-button" data-tab="tasks" class="active" aria-current="page" role="tab" aria-selected="true" tabindex="0" aria-controls="tab-tasks" type="button"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 5h14v14H5zM8 12l2.5 2.5L16 9"/></svg><span>待办</span></button>
     <button id="tab-detail-button" data-tab="detail" role="tab" aria-selected="false" tabindex="-1" aria-controls="tab-detail" type="button"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 5h16v14H4zM8 9h8M8 13h5"/></svg><span>详情</span></button>
-    <button id="tab-notices-button" data-tab="notices" role="tab" aria-selected="false" tabindex="-1" aria-controls="tab-notices" type="button"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M18 8a6 6 0 0 0-12 0c0 7-3 7-3 9h18c0-2-3-2-3-9M10 21h4"/></svg><span>最近推送</span></button>
+    <button id="tab-notices-button" data-tab="notices" role="tab" aria-selected="false" tabindex="-1" aria-controls="tab-notices" type="button"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M18 8a6 6 0 0 0-12 0c0 7-3 7-3 9h18c0-2-3-2-3-9M10 21h4"/></svg><span>推送</span></button>
     <button id="tab-inbox-button" data-tab="inbox" role="tab" aria-selected="false" tabindex="-1" aria-controls="tab-inbox" type="button"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 4h16v16H4zM4 13h4l2 3h4l2-3h4"/></svg><span>收件箱</span></button>
     <button id="tab-settings-button" data-tab="settings" role="tab" aria-selected="false" tabindex="-1" aria-controls="tab-settings" type="button"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="m19 13 2 1-2 4-2-1-2 1v2H9v-2l-2-1-2 1-2-4 2-1v-2l-2-1 2-4 2 1 2-1V4h6v2l2 1 2-1 2 4-2 1z"/></svg><span>设置</span></button>
   </nav>
@@ -2480,21 +2532,21 @@ html[data-device="1"] #device-mode{display:none}
   <section class="journey-card">
     <div>
       <span class="eyebrow">开始使用</span>
-      <h2 id="journey-title">还差几步，群消息才会变成待办</h2>
+      <h2 id="journey-title">再 2 步，消息变待办</h2>
       <ol id="journey-steps" class="journey-steps"></ol>
     </div>
     <div class="journey-side">
       <p id="journey-next" class="journey-next" role="status" aria-live="polite"></p>
       <div class="journey-actions">
         <button id="journey-action" class="btn primary" type="button">继续</button>
-        <button id="journey-dismiss" class="btn" type="button">别再提醒</button>
+        <button id="journey-dismiss" class="btn" type="button">不再提醒</button>
       </div>
     </div>
   </section>
 </div>
 <dialog id="agent-help-dialog" class="agent-help-dialog" aria-labelledby="agent-help-title">
   <button class="btn agent-help-close" type="button" aria-label="关闭">×</button>
-  <h2 id="agent-help-title">agent 是什么</h2>
+  <h2 id="agent-help-title">agent 能做什么</h2>
   <p>能自己读指令、开网页、点按钮、改文件的 AI 工具。你把「帮我装好群务台」发给它，它会自己去下载、安装、配置，出错也能自己看日志再试。</p>
   <p>常见的：Trae、WorkBuddy、Cursor、Claude Code、Codex 等。它们大多有「让 AI 自己操作这台电脑」的模式，开着那一档再发指令。</p>
   <p>没有的话也不用管，按上面的步骤自己装就行。</p>
@@ -2516,13 +2568,13 @@ html[data-device="1"] #device-mode{display:none}
   <div class="announce-panel-main">
     <div id="announce-pane-notice" class="announce-pane" role="tabpanel" aria-labelledby="announce-tab-notice">
       <div id="notice-stack" class="notice-stack" role="region" aria-label="通知" aria-live="polite"></div>
-      <p id="announce-pane-notice-empty" class="announce-pane-empty" hidden>现在没有新通知。推送结果、体检提醒和公告到的时候会出现在这里。</p>
+      <p id="announce-pane-notice-empty" class="announce-pane-empty" hidden>暂无通知。有推送会出现在这里。</p>
     </div>
     <div id="announce-pane-announce" class="announce-pane" role="tabpanel" aria-labelledby="announce-tab-announce" hidden>
       <div id="announce-panel-list" class="announce-panel-list"></div>
     </div>
   </div>
-  <div id="announce-panel-foot" class="announce-panel-foot"><button id="announce-panel-read-all" class="btn" type="button">全部标为已读</button><span id="announce-panel-hint" class="announce-panel-hint"></span></div>
+  <div id="announce-panel-foot" class="announce-panel-foot"><button id="announce-panel-read-all" class="btn" type="button">全部已读</button><span id="announce-panel-hint" class="announce-panel-hint"></span></div>
 </div>
   <div id="action-feedback" class="action-feedback" data-state="success" hidden><span id="feedback-message" role="status" aria-live="polite" aria-atomic="true"></span><div class="feedback-actions"><button id="feedback-retry" type="button" hidden>重试</button><button id="feedback-close" type="button" aria-label="关闭操作反馈">×</button></div></div>
 <main>
@@ -2548,7 +2600,7 @@ html[data-device="1"] #device-mode{display:none}
       <button id="ov-close" class="ov-close" type="button">收起明细</button>
       <div class="ov-top">
       <div class="ov-lead">
-        <span class="eyebrow" id="overview-title">待办概览</span>
+        <span class="eyebrow" id="overview-title">今日行程</span>
         <h1 id="headline">加载中…</h1>
       </div>
     </div>
@@ -2565,19 +2617,17 @@ html[data-device="1"] #device-mode{display:none}
   </div>
   <!-- 今天几趟：左边校园地图，右边一趟一趟的行程。点下面的输入条，行程让位给对话。 -->
   <section id="trip-stage" class="trip-stage" aria-labelledby="trip-title">
-    <div class="trip-head">
-      <h2 id="trip-title">今天几趟</h2>
-      <span id="trip-meta" class="trip-meta"></span>
-    </div>
+    <h2 id="trip-title" class="sr-only">今天几趟</h2>
+    <span id="trip-meta" class="trip-meta" hidden></span>
     <div class="trip-map-wrap">
       <div id="trip-map" class="trip-map" aria-hidden="true"></div>
       <p id="trip-map-meta" class="trip-map-meta"></p>
       <div id="trip-legend" class="trip-legend" hidden></div>
-      <p class="trip-map-note">校园示意，非精确比例 · 楼位与道路据 OpenStreetMap 数据换算，虚线为估算位置</p>
+      <p class="trip-map-note" title="楼位与道路据 OpenStreetMap 数据换算，虚线为估算位置">校园示意，非测绘</p>
     </div>
     <div class="trip-side">
       <div class="trip-scroll">
-        <div id="trip-list" class="trip-list"><p class="trip-empty">正在读今天的课表和待办…</p></div>
+        <div id="trip-list" class="trip-list"><p class="trip-empty">正在排今天的行程…</p></div>
         <div id="trip-rest" class="trip-rest" hidden></div>
       </div>
     </div>
@@ -2588,12 +2638,12 @@ html[data-device="1"] #device-mode{display:none}
       <button id="agent-collapse" class="agent-collapse" type="button" aria-label="收起对话，回到地图" title="收起对话"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg></button>
     </div>
     <p id="agent-count" class="agent-count"></p>
-    <div id="agent-log" class="agent-log" role="log" aria-live="polite"><p class="agent-empty">问它「今天还有哪些事」，或者说「把取快递改到明天」。</p></div>
+    <div id="agent-log" class="agent-log" role="log" aria-live="polite"><p class="agent-empty">今天还有什么事？或者：把取快递改到明天</p></div>
     <section id="agent-routines" class="agent-routines" aria-label="常做的事" hidden><h3>常做的事</h3><div id="agent-routines-slot"><div id="trip-routine-chips" class="trip-routine-chips"></div></div></section>
     <form id="agent-form" class="agent-form">
       <div id="agent-selected" class="agent-selected" aria-label="已选常做事项" hidden></div>
       <label class="sr-only" for="agent-input">跟它说</label>
-      <input id="agent-input" type="text" autocomplete="off" placeholder="例如：完成 实验报告，或改期 实验报告 明天">
+      <input id="agent-input" type="text" autocomplete="off" placeholder="说一句话，我来改">
       <button id="agent-voice" class="agent-voice" type="button" aria-label="语音"><svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M12 14a3 3 0 0 0 3-3V7a3 3 0 1 0-6 0v4a3 3 0 0 0 3 3z" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M6 11a6 6 0 0 0 12 0M12 17v3" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg></button>
       <button id="agent-send" class="btn primary" type="submit">发送</button>
     </form>
@@ -2601,7 +2651,7 @@ html[data-device="1"] #device-mode{display:none}
   <div class="bento" hidden aria-label="概览与快捷面板">
     <section id="pinned-panel" class="pinned-panel" aria-labelledby="pinned-title">
       <div class="panel-heading"><h2 id="pinned-title">置顶日程</h2><span class="panel-index" id="pinned-count" hidden></span></div>
-      <p id="pinned-empty" class="pinned-empty" role="status" aria-live="polite">还没有置顶日程。在待办卡片里点「置顶」，就会固定到这里。</p>
+      <p id="pinned-empty" class="pinned-empty" role="status" aria-live="polite">暂无置顶。点待办上的图钉固定到这里。</p>
       <ul id="pinned-list" class="pinned-list" aria-label="置顶日程列表"></ul>
       <button id="pinned-resize" class="pinned-resize" type="button" role="separator" aria-orientation="horizontal" aria-label="拖动调整置顶日程高度；上下方向键微调，双击恢复默认" aria-valuemin="120" aria-valuemax="720" aria-valuenow="280" title="拖动调整高度；双击恢复默认">拖动调整高度</button>
     </section>
@@ -2618,15 +2668,15 @@ html[data-device="1"] #device-mode{display:none}
     <section id="rail-actions" class="rail-panel" aria-labelledby="rail-actions-title">
       <div class="panel-heading"><h2 id="rail-actions-title">快捷操作</h2></div>
       <div class="rail-actions">
-        <button id="rail-new-task" class="btn primary" type="button" aria-expanded="false" aria-controls="rail-new-form">新建待办</button>
-        <button id="rail-copy-today" class="btn" type="button">复制今日清单</button>
-        <button id="rail-export-ics" class="btn" type="button">导出日历 .ics</button>
-        <button id="rail-show-qr" class="btn" type="button">跳到二维码</button>
-        <button id="rail-top" class="btn" type="button">回到顶部</button>
+        <button id="rail-new-task" class="btn primary" type="button" aria-expanded="false" aria-controls="rail-new-form" aria-label="新建待办">新建</button>
+        <button id="rail-copy-today" class="btn" type="button" aria-label="复制今日清单">复制</button>
+        <button id="rail-export-ics" class="btn" type="button" aria-label="导出日历 .ics">日历</button>
+        <button id="rail-show-qr" class="btn" type="button" aria-label="跳到二维码">扫码</button>
+        <button id="rail-top" class="btn" type="button" aria-label="回到顶部">顶部</button>
       </div>
       <form id="rail-new-form" class="rail-new-form" hidden>
         <label class="rail-new-label" for="rail-new-summary">待办内容</label>
-        <input id="rail-new-summary" class="rail-new-input" type="text" maxlength="200" autocomplete="off" placeholder="例如：周五前交实验报告">
+        <input id="rail-new-summary" class="rail-new-input" type="text" maxlength="200" autocomplete="off" placeholder="交实验报告 · 周五前">
         <label class="rail-new-label" for="rail-new-deadline">截止时间（不填就放在「以后」）</label>
         <input id="rail-new-deadline" class="rail-new-input" type="datetime-local">
         <div class="rail-new-buttons">
@@ -2646,22 +2696,22 @@ html[data-device="1"] #device-mode{display:none}
       </section>
       <section id="tab-notices" class="view-screen" role="tabpanel" aria-label="最近推送" aria-labelledby="tab-notices-button" hidden></section>
       <section id="tab-inbox" class="view-screen" role="tabpanel" aria-label="回溯收件箱" aria-labelledby="tab-inbox-button" hidden>
-        <header class="masthead"><h1>消息都在这儿<br>等你过目</h1></header>
+        <header class="masthead"><h1>等你过目</h1></header>
         <section class="surface" aria-labelledby="history-title">
-          <div class="panel-heading"><div><span class="eyebrow">LOCAL HISTORY</span><h2 id="history-title">回溯聊天记录</h2></div></div>
+          <div class="panel-heading"><div><span class="eyebrow">本地历史</span><h2 id="history-title">回溯聊天记录</h2></div></div>
           <p class="history-note" role="note">只能回溯到 NapCat 本地缓存最早的时间，不代表完整聊天历史；本机实测活跃群的缓存最早到 2026-08-27。按群逐个探测可查看实际边界。</p>
           <div class="history-grid">
             <div><div class="history-controls"><button id="history-all-groups" class="btn" type="button">全选</button><button id="history-clear-groups" class="btn" type="button">清空</button><button id="history-probe" class="btn" type="button">探测最早时间</button></div><p id="history-group-note" class="history-status" role="status" aria-live="polite">正在读取可选群…</p><div id="history-groups" class="history-groups"></div></div>
             <div><div class="history-controls"><label>开始日期<input id="history-since" type="date"></label><label>结束日期<input id="history-until" type="date"></label><label>最多判定条数<input id="history-limit" type="number" min="1" max="20000" step="1" value="1000"></label></div><div class="history-controls" style="margin-top:8px"><button id="history-7" class="btn" type="button">最近 7 天</button><button id="history-30" class="btn" type="button">最近 30 天</button><button id="history-all-dates" class="btn" type="button">全部可用</button></div><p id="history-floor-note" class="history-status" role="status" aria-live="polite">尚未探测缓存底线。</p></div>
           </div>
-          <div class="history-actions"><button id="history-fetch" class="btn primary" type="button">① 回溯聊天记录</button><button id="history-classify" class="btn" type="button">② 提取通知</button></div>
+          <div class="history-actions"><button id="history-fetch" class="btn primary" type="button">① 回溯记录</button><button id="history-classify" class="btn" type="button">② 提取通知</button></div>
           <div id="history-job" class="history-job" role="status" aria-live="polite" hidden><strong id="history-job-title"></strong><progress id="history-progress" max="1" value="0"></progress><p id="history-job-note"></p><button id="history-cancel" class="btn" type="button" hidden>取消回溯</button></div>
         </section>
         <section class="surface" aria-labelledby="inbox-title">
-          <div class="panel-heading"><div><span class="eyebrow">CLASSIFIED MESSAGES</span><h2 id="inbox-title">通知收件箱</h2></div><span class="panel-index" id="inbox-total" hidden></span></div>
-          <div class="inbox-counts" role="group" aria-label="按判定筛选" hidden><button type="button" data-inbox-verdict="all" aria-pressed="true" hidden>全部 <span id="count-all"></span></button><button type="button" data-inbox-verdict="notice" aria-pressed="false" hidden>确定通知 <span id="count-notice"></span></button><button type="button" data-inbox-verdict="suspect" aria-pressed="false" hidden>疑似通知 <span id="count-suspect"></span></button><button type="button" data-inbox-verdict="promoted" aria-pressed="false" hidden>已转待办 <span id="count-promoted"></span></button></div>
-          <div class="inbox-kinds" role="group" aria-label="按消息类型筛选"><button type="button" data-inbox-kind="all" aria-pressed="true">全部</button><button type="button" data-inbox-kind="text" aria-pressed="false">文字</button><button type="button" data-inbox-kind="image" aria-pressed="false">图片</button><button type="button" data-inbox-kind="link" aria-pressed="false">链接</button><button type="button" data-inbox-kind="file" aria-pressed="false">文件</button><button type="button" data-inbox-noise="1" aria-pressed="false">含占位符</button></div>
-          <div class="inbox-filter"><label>群筛选<select id="inbox-group"><option value="">全部群</option></select></label><label class="search">正文关键词<input id="inbox-search" type="search" maxlength="200" placeholder="搜索消息正文"></label><div class="inbox-filter-tools"><button id="inbox-search-button" class="btn" type="button">筛选</button><button id="inbox-refresh" class="btn" type="button">刷新</button></div></div>
+          <div class="panel-heading"><div><span class="eyebrow">消息分类</span><h2 id="inbox-title">通知收件箱</h2></div><span class="panel-index" id="inbox-total" hidden></span></div>
+          <div class="inbox-counts" role="group" aria-label="按判定筛选" hidden><button type="button" data-inbox-verdict="all" aria-pressed="true" hidden>全部 <span id="count-all"></span></button><button type="button" data-inbox-verdict="notice" aria-pressed="false" hidden>通知 <span id="count-notice"></span></button><button type="button" data-inbox-verdict="suspect" aria-pressed="false" hidden>疑似 <span id="count-suspect"></span></button><button type="button" data-inbox-verdict="promoted" aria-pressed="false" hidden>已转待办 <span id="count-promoted"></span></button></div>
+          <div class="inbox-kinds" role="group" aria-label="按消息类型筛选"><button type="button" data-inbox-kind="all" aria-pressed="true">全部</button><button type="button" data-inbox-kind="text" aria-pressed="false">文字</button><button type="button" data-inbox-kind="image" aria-pressed="false">图片</button><button type="button" data-inbox-kind="link" aria-pressed="false">链接</button><button type="button" data-inbox-kind="file" aria-pressed="false">文件</button><button type="button" data-inbox-noise="1" aria-pressed="false">占位</button></div>
+          <div class="inbox-filter"><label>群筛选<select id="inbox-group"><option value="">全部群</option></select></label><label class="search">正文关键词<input id="inbox-search" type="search" maxlength="200" placeholder="搜正文"></label><div class="inbox-filter-tools"><button id="inbox-search-button" class="btn" type="button">筛选</button><button id="inbox-refresh" class="btn" type="button">刷新</button></div></div>
           <p id="inbox-message" class="inbox-empty" role="status" aria-live="polite">正在读取通知…</p><ul id="inbox-items" class="inbox-items"></ul><div class="inbox-pagination"><button id="inbox-more" class="btn" type="button" hidden>加载更多</button></div>
         </section>
       </section>
@@ -2681,8 +2731,8 @@ html[data-device="1"] #device-mode{display:none}
         </section>
         <aside class="settings-subnav" aria-label="设置分组">
           <div class="settings-search" role="search">
-            <label class="sr-only" for="settings-search">搜索设置项</label>
-            <input id="settings-search" class="input" type="search" role="searchbox" autocomplete="off" spellcheck="false" placeholder="搜索设置项" aria-controls="tab-settings" aria-describedby="settings-search-count">
+            <label class="sr-only" for="settings-search">搜索设置</label>
+            <input id="settings-search" class="input" type="search" role="searchbox" autocomplete="off" spellcheck="false" placeholder="搜设置" aria-controls="tab-settings" aria-describedby="settings-search-count">
             <p id="settings-search-count" class="settings-search-count" role="status" aria-live="polite"></p>
           </div>
           <label class="sr-only" for="settings-jump">跳到某个设置项</label>
@@ -2722,7 +2772,7 @@ html[data-device="1"] #device-mode{display:none}
           <section id="connect" class="connect-panel" data-setting-anchor="qq" data-setting-static="1" aria-labelledby="connect-title">
             <div class="panel-heading"><h2 id="connect-title">QQ 接入</h2></div>
             <div class="status-slot"><div id="status" role="status" aria-live="polite">正在检查 QQ 登录状态…</div><p class="status-slot-fit" aria-hidden="true">NapCat 的接口端口（127.0.0.1:3001）在监听，但接口调用失败：这是配置问题，不是没登录，继续扫码解决不了。请核对连接密码是否和 NapCat 里填的一致，以及 3001 端口是否被别的程序占用（换端口或关掉占用它的程序），改完点「重启引擎」。</p></div>
-            <div id="install-box"><p id="napcat-engine" role="status">正在检查 NapCat 引擎…</p><p>NapCat 会安装到独立数据目录，不会动你平时使用的电脑版 QQ；移除该目录即可卸载。</p><div class="agent-hint" role="note"><p class="agent-hint-lead">建议让 agent 来装</p><p class="agent-hint-note">把这一段发给它，或者让它直接接手这台电脑 · <a href="https://github.com/ExpertKT/notice-hub" target="_blank" rel="noopener noreferrer">项目地址</a> · <button class="agent-hint-open" type="button" aria-haspopup="dialog">什么是 agent？</button></p></div><details id="napcat-dir-details"><summary>已经自己装过 NapCat？</summary><label class="field"><input id="napcat-dir" type="text" autocomplete="off" placeholder="NapCat 安装目录"></label><button id="napcat-dir-save" class="btn" type="button">保存并重载</button><p id="napcat-dir-result" role="status"></p><p class="connect-hint">目录保存后要重启群务台生效；高级方式：在 .env 写 QQ_DIGEST_NAPCAT_DIR=&lt;目录&gt; 后重启。</p></details><p id="install-result" role="status"></p></div>
+            <div id="install-box"><p id="napcat-engine" role="status">正在检查 NapCat 引擎…</p><p>NapCat 会安装到独立数据目录，不会动你平时使用的电脑版 QQ；移除该目录即可卸载。</p><div class="agent-hint" role="note"><p class="agent-hint-lead">让 agent 来装</p><p class="agent-hint-note">把这一段发给它，或者让它直接接手这台电脑 · <a href="https://github.com/ExpertKT/notice-hub" target="_blank" rel="noopener noreferrer">项目地址</a> · <button class="agent-hint-open" type="button" aria-haspopup="dialog">什么是 agent？</button></p></div><details id="napcat-dir-details"><summary>已经自己装过 NapCat？</summary><label class="field"><input id="napcat-dir" type="text" autocomplete="off" placeholder="NapCat 安装目录"></label><button id="napcat-dir-save" class="btn" type="button">保存并重载</button><p id="napcat-dir-result" role="status"></p><p class="connect-hint">保存后重启生效</p><p class="connect-hint">高级：在 .env 写 QQ_DIGEST_NAPCAT_DIR=&lt;目录&gt; 后重启。</p></details><p id="install-result" role="status"></p></div>
             <div class="connect-actions"><div class="connect-actions-primary"><button id="auto-setup" class="btn ghost" type="button" hidden title="第一次用点这个：下载安装 NapCat、启动引擎并显示登录二维码">一键接入</button><button id="go" class="btn primary" type="button" hidden aria-label="启动 NapCat 并登录" title="只启动引擎并确认登录状态；不会退出电脑版 QQ">启动并登录</button><button id="napcat-connect" class="btn primary" type="button" hidden title="手动起的 NapCat 在跑、群务台连不上它的接口时点这个：按 3001 → 3000 → NapCat 自己配置里的端口逐个试，连上就把地址记下来">帮我连上它</button></div><div class="connect-actions-secondary"><button id="refresh-qr" class="btn" type="button" hidden title="二维码过期或看不清时重新获取一张">刷新二维码</button><button id="restart-napcat" class="btn" type="button" hidden title="引擎卡住、二维码一直不变时点这个：停掉本安装的 NapCat 再启动一次，需要用手机重新扫码">重启引擎</button></div></div>
             <p id="qq-next-step" class="setting-note" role="status" hidden></p>
             <div id="napcat-connect-help" class="setting-note" role="status" hidden></div>
@@ -2736,8 +2786,8 @@ html[data-device="1"] #device-mode{display:none}
             <p id="groups-message" role="status" aria-live="polite">登录后读取群列表。</p><p id="group-pull-status" class="group-pull-status" role="status" aria-live="polite">尚未拉取群列表。</p><a id="groups-connect-link" class="group-empty-link" href="#connect" hidden>前往 QQ 接入</a>
             <div id="group-source" class="group-source" hidden></div>
             <div id="groupbox-controls" hidden>
-              <label class="sr-only" for="group-search">搜索群组</label><input id="group-search" class="group-search" type="search" placeholder="搜索群名或群号" autocomplete="off">
-              <div class="group-tools"><button id="select-suggested" class="btn" type="button">全选建议</button><button id="clear-groups" class="btn" type="button">清空</button><button id="retry-groups" class="btn" type="button">重试</button></div>
+              <label class="sr-only" for="group-search">搜索群组</label><input id="group-search" class="group-search" type="search" placeholder="搜群名 / 群号" autocomplete="off">
+              <div class="group-tools"><button id="select-suggested" class="btn" type="button">全选</button><button id="clear-groups" class="btn" type="button">清空</button><button id="retry-groups" class="btn" type="button">重试</button></div>
               <div id="groups" class="group-list"></div>
               <button id="save" class="btn primary" type="button">保存订阅</button><p id="result" role="status" aria-live="polite"></p>
             </div>
@@ -2763,7 +2813,7 @@ html[data-device="1"] #device-mode{display:none}
       </section>
     </div>
     <section id="calendar-panel" class="surface calendar-panel" aria-labelledby="calendar-title">
-       <div class="panel-heading"><div><span class="eyebrow">SCHEDULE</span><h2 id="calendar-title">月历</h2></div><div class="month-controls"><button id="calendar-toggle" class="btn calendar-toggle" type="button" aria-expanded="false" aria-controls="calendar">查看月历</button><button id="cal-prev" class="mini-btn" type="button" aria-label="上一月" title="上一月"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 5l-7 7 7 7"/></svg></button><button id="cal-next" class="mini-btn" type="button" aria-label="下一月" title="下一月"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 5l7 7-7 7"/></svg></button><button id="cal-today" class="btn tinted sm" type="button">今天</button></div></div><div class="weekday-row" aria-hidden="true"><span>日</span><span>一</span><span>二</span><span>三</span><span>四</span><span>五</span><span>六</span></div>
+       <div class="panel-heading"><div><span class="eyebrow">今日行程</span><h2 id="calendar-title">月历</h2></div><div class="month-controls"><button id="calendar-toggle" class="btn calendar-toggle" type="button" aria-expanded="false" aria-controls="calendar">查看月历</button><button id="cal-prev" class="mini-btn" type="button" aria-label="上一月" title="上一月"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 5l-7 7 7 7"/></svg></button><button id="cal-next" class="mini-btn" type="button" aria-label="下一月" title="下一月"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 5l7 7-7 7"/></svg></button><button id="cal-today" class="btn tinted sm" type="button">今天</button></div></div><div class="weekday-row" aria-hidden="true"><span>日</span><span>一</span><span>二</span><span>三</span><span>四</span><span>五</span><span>六</span></div>
        <div id="calendar" aria-label="任务月历"></div>
        <p class="calendar-note">格子里只留圆点：有事项才画，每格最多 3 个；点一下日期格（或键盘回车）看当天全部事项与截止时刻。</p>
        <div id="calendar-detail" class="calendar-detail" role="region" aria-live="polite" aria-label="当天全部事项" hidden></div>
@@ -3152,7 +3202,7 @@ function scrollTargetIntoView(target, behavior) {
       if (button) button.hidden = !hit;
     });
     empty.hidden = matched !== 0;
-    if (!matched) empty.textContent = '没有匹配「' + search.value.trim() + '」的设置项。可以换一个关键词，例如「主题」「推送」。';
+    if (!matched) empty.textContent = '没找到「' + search.value.trim() + '」。试试：主题、推送';
     setGroupsFiltered(true);
     if (countLabel) countLabel.textContent = matched ? '匹配 ' + matched + ' 项' : '没有匹配项';
     var first = panels.filter(function (panel) { return !panel.hidden; })[0];
@@ -3531,7 +3581,7 @@ var clearFinishedButton = document.getElementById('tasks-clear-done');
 var clearFinishedTimer = null;
 if (clearFinishedButton) clearFinishedButton.onclick = function () {
   if (clearFinishedTimer === null) {
-    clearFinishedButton.textContent = '确认清空？已完成、已忽略、已过期（4 秒内再点一次）';
+    clearFinishedButton.textContent = '确认清空？再点一次生效';
     clearFinishedTimer = window.setTimeout(function () {
       clearFinishedTimer = null;
       if (!clearFinishedButton.disabled) clearFinishedButton.textContent = '清空已完成';
@@ -4489,7 +4539,7 @@ function paintTimeline(axis, board, columns) {
     if (!column.tasks.length) {
       var empty = document.createElement('p');
       empty.className = 'timeline-empty';
-      empty.textContent = '没有';
+      empty.textContent = '这个时段没有安排';
       lane.appendChild(empty);
     } else {
       var list = document.createElement('ul');
@@ -4664,7 +4714,7 @@ initTimelineOverflow();
 function render(data) {
   window.__nhTasks = data || {};
   var headline = document.getElementById('headline');
-  if (headline) headline.textContent = data.headline || '今天没有待办';
+  if (headline) headline.textContent = data.headline || '今天没有安排';
   var stats = data.stats || {};
   setColdStartTasks((stats.open || 0) + (stats.done || 0));
   var today = data.today || [];
@@ -5113,7 +5163,7 @@ function renderNoticeInbox() {
     if (!kept) noticeState.activeId = rows[0].id;
   }
   if (!rows.length) {
-    rowRoot.appendChild(el('p', 'notice-empty', '没有匹配的推送。可以换一个关键词，或把筛选改回「全部」。'));
+    rowRoot.appendChild(el('p', 'notice-empty', '没匹配的推送，试试换个关键词'));
     renderNoticePanel(rows);
     return;
   }
@@ -5266,7 +5316,7 @@ function loadNotices() {
     head.appendChild(heading);
     next.appendChild(head);
     if (!noticeState.entries.length) {
-      next.appendChild(el('div', 'empty', data.error || '暂无推送记录。等第一次推送成功后，这里会留下记录。'));
+      next.appendChild(el('div', 'empty', data.error || '还没有推送记录'));
     } else {
       next.appendChild(noticeToolbar());
       var feed = el('div', 'notice-feed');
@@ -5536,7 +5586,7 @@ function renderInboxItem(item) {
   // 结构按原型 .inbox-row：左边「标题 + 元信息行」，右边一组动作靠右。
   var row = el('li', 'inbox-item');
   var main = el('div', 'inbox-main');
-  var verdicts = {notice: '确定通知', suspect: '疑似通知', noise: '非通知'};
+  var verdicts = {notice: '通知', suspect: '疑似', noise: '非通知'};
   var methods = {llm: 'AI 判定', heuristic: '关键词判定', mixed: 'AI 与关键词判定'};
   var content = String(item.content || '');
   var title = content.split('\n')[0].trim();
@@ -5693,7 +5743,7 @@ function renderEventPanel(item, events, content) {
   head.appendChild(el('span', '', events.length ? ('这条消息里认出 ' + events.length + ' 个日程') : '没认出日程'));
   panel.appendChild(head);
   if (!events.length) {
-    panel.appendChild(el('p', 'inbox-event-empty', '要写成「明天下午三点在 302 开会」这样的句子才认得出时间、地点。也可以直接点旁边的「转成待办」。'));
+    panel.appendChild(el('p', 'inbox-event-empty', '写成「明天下午三点在 302 开会」这样带时间、地点的句子才认得出；也可以直接点旁边的「转成待办」。'));
     return panel;
   }
   var list = el('ul', 'inbox-events-list');
@@ -5786,7 +5836,7 @@ function loadInbox(append) {
     inboxState.offset += data.items.length;
     document.getElementById('inbox-more').hidden = inboxState.offset >= inboxState.total || data.items.length === 0;
     if (!inboxState.total) {
-      message.textContent = filterCounts.all ? '当前筛选条件下暂无通知。' : '暂无判定结果。先去「设置」里看看消息来源和推送通道接上没有。';
+      message.textContent = filterCounts.all ? '这个筛选下没有通知' : '暂无判定结果。先去「设置」里看看消息来源和推送通道接上没有。';
     } else {
       message.textContent = '显示 ' + inboxState.offset + ' / ' + inboxState.total + ' 条';
     }
@@ -6774,7 +6824,7 @@ function railCreateTask() {
 
 function railCopyToday() {
   var tasks = (latestTasks && latestTasks.today) || [];
-  if (!tasks.length) { railNote('今天还没有待办。', 'warn'); return; }
+  if (!tasks.length) { railNote('今天还没有安排', 'warn'); return; }
   var text = tasks.map(function (task) {
     var when = task.deadline_text || (task.deadline ? String(task.deadline).slice(5, 16).replace('T', ' ') : '无截止时间');
     return '[' + when + '] ' + (task.summary || '未命名任务');
@@ -7009,7 +7059,7 @@ function pubTunnelPaint(ui,snap){
     if(ready)ui.status.textContent='公网入口已开通，手机用移动网络也能打开这个地址。';
     else if(busy)ui.status.textContent='正在开通公网入口…第一次会下载约 19 MB 的通道程序，国内一般半分钟内完成。';
     else if(state==='error')ui.status.textContent=snap.message||'开通没有成功，可以再试一次。';
-    else ui.status.textContent='还没有开通公网入口。';
+    else ui.status.textContent='未开通公网入口';
   }
   return ready;
 }
@@ -7365,7 +7415,7 @@ maybeOpenUpdateGuide();
 </script>
 <div id="star-prompt" class="star-prompt" hidden role="dialog" aria-modal="true" aria-labelledby="star-prompt-title">
   <div class="star-prompt-card surface">
-    <h2 id="star-prompt-title">群务台已经帮你推送过消息了</h2>
+    <h2 id="star-prompt-title">已推送成功，给个 star？</h2>
     <p class="setting-note">如果它确实省了你的事，去 GitHub 点个 star；不方便也没关系，随时可以关掉。</p>
     <div class="star-prompt-actions">
       <a id="star-prompt-go" class="btn primary" href="https://github.com/ExpertKT/notice-hub" target="_blank" rel="noopener noreferrer">去 GitHub 点 star</a>
