@@ -63,6 +63,10 @@ def judge(case, result):
     wanted = case.get('tools') or ([case['tool']] if case.get('tool') else [])
     if wanted and not any(step.get('tool') in wanted for step in calls):
         return 'wrong', '没调用 %s' % ' / '.join(wanted)
+    # 该动数据的一条，什么都没动、回话里在问是哪一件——这是提示词要求的行为（对不上唯一
+    # 一条就不许动手），算「追问一次」，不算办错；追问本身要用户再说一句，本来就是代价。
+    if case.get('changed') and not changed and any(mark in say for mark in ASK_MARKS):
+        return 'ask', say[:40]
     if failed and not case.get('tolerate_fail'):
         return 'wrong', '工具失败：%s' % '、'.join(str(step.get('tool')) for step in failed)
     if not say.strip():

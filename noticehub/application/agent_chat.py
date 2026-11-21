@@ -454,8 +454,9 @@ def _run_call(
             # 否则会抛「请填写待办内容」，什么都没建，界面却已经说了「已记」。
             summary = str(call.get("summary") or "").strip() or str(user_text or "").strip()
             # 实测踩过：用户只说了「嗯」，模型拿上一轮的班费问题建了一件待办。新建只许照着
-            # 用户这一句建——两个字都对不上就是它自己编的，一个字都不写库。
-            if summary and not _title_from_user(summary, user_text):
+            # 用户这一句建：连两个字都对不上就是它自己编的，一个字都不写库。用字面重合而不是
+            # 连续两字，是因为「把这个表交了」→「提交表格」这种换词说法是正常的。
+            if summary and len(set("".join(summary.split())) & set("".join(str(user_text or "").split()))) < 2:
                 return {
                     "ok": False,
                     "changed": False,

@@ -235,6 +235,15 @@ class AgentChatTurnTest(unittest.TestCase):
         self.assertEqual(self.store.list_tasks(), [])
         self.assertIn("没记", result["say"])
 
+    def test_create_with_reworded_summary_still_writes(self) -> None:
+        # 别把守卫做成字面完全一致：「把这个表交了」→「提交表格」是正常说法，得照记。
+        result = chat_turn(
+            self.store, self.settings, "session1234", "提醒我明天把这个表交了",
+            poster=lambda messages: _reply("好的，已添加待办「提交表格」", [{"name": "create", "summary": "提交表格"}]),
+        )
+        self.assertTrue(result["changed"])
+        self.assertEqual([task["summary"] for task in self.store.list_tasks()], ["提交表格"])
+
     def test_here_without_a_place_uses_the_building_named_in_the_sentence(self) -> None:
         # 实测踩过：用户说了「我在博雅居」，模型还是把 place 发成空的，
         # 工具报错、回复回头问用户在哪儿——用户上一句刚说完。
