@@ -14,12 +14,14 @@ if str(PROJECT_ROOT) not in sys.path:
 import datetime as dt
 
 import re
+from typing import Any
 
 from noticehub.application.tasks import (  # noqa: E402
     apply_task_action,
     correct_task,
     create_task,
     list_task_board,
+    overview,
     set_task_pinned,
     set_task_urgent,
     task_id_text,
@@ -295,3 +297,37 @@ class ListTaskBoardTest(unittest.TestCase):
         self.assertEqual(labor["action"], labor["summary"])
         self.assertEqual(labor["evidence"], raw)
         self.assertEqual(self.store.get_task(labor["id"])["summary"], raw)
+
+
+class OverviewHeadlineTest(unittest.TestCase):
+    """抬头在「没截止件、没待确认」时按趟次说，别和右侧「N 件·M 趟」打架。"""
+
+    @staticmethod
+    def _grouped() -> dict[str, Any]:
+        return {"today": [], "candidates": []}
+
+    def test_trips_make_the_headline_trip_aware(self) -> None:
+        headline = overview(
+            [{"status": "open", "deadline": ""}],
+            self._grouped(),
+            dt.datetime(2026, 9, 30, 9, 0),
+            trips=[{"zone": "教学", "start_at": "08:00", "stops": [{"place": "教学区"}]}],
+        )["headline"]
+        self.assertEqual(headline, "今天 1 趟，最早一趟 08:00 去教学区")
+
+    def test_trip_without_time_or_place_still_counts_trips(self) -> None:
+        headline = overview(
+            [{"status": "open", "deadline": ""}],
+            self._grouped(),
+            dt.datetime(2026, 9, 30, 9, 0),
+            trips=[{"zone": "生活", "start_at": "", "stops": []}],
+        )["headline"]
+        self.assertEqual(headline, "今天 1 趟")
+
+    def test_no_trips_keeps_the_old_empty_headline(self) -> None:
+        headline = overview(
+            [{"status": "open", "deadline": ""}],
+            self._grouped(),
+            dt.datetime(2026, 9, 30, 9, 0),
+        )["headline"]
+        self.assertEqual(headline, "今天没有要截止的事")

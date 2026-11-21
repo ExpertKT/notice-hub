@@ -77,6 +77,25 @@ class AgentBriefTest(unittest.TestCase):
         self.assertEqual(brief["count"], 0)
         self.assertEqual(brief["items"][0]["summary"], "有空再看")
 
+    def test_trips_make_the_sentence_trip_aware(self) -> None:
+        # 没写截止日的待办会被 trips 按就近排进今天的趟：有趟时按数据说，
+        # 别再说「没有要截止的事」和行程卡打架。
+        brief = agent_brief(
+            [_task(id=9, deadline="", summary="有空再看")],
+            now=NOW,
+            trips=[{"zone": "教学", "start_at": "08:00", "stops": [{"place": "教学区"}]}],
+        )
+        self.assertEqual(brief["sentence"], "今天 1 趟，最早一趟 08:00 去教学区")
+        self.assertEqual(brief["action"], "open")
+
+    def test_trip_without_time_or_place_still_counts_trips(self) -> None:
+        brief = agent_brief(
+            [_task(id=10, deadline="", summary="有空再看")],
+            now=NOW,
+            trips=[{"zone": "生活", "start_at": "", "stops": []}],
+        )
+        self.assertEqual(brief["sentence"], "今天 1 趟")
+
     def test_finished_tasks_do_not_count(self) -> None:
         brief = agent_brief(
             [

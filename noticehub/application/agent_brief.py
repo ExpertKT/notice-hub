@@ -33,14 +33,17 @@ def agent_brief(
     now: dt.datetime,
     latest_digest: dict[str, Any] | None = None,
     job: dict[str, Any] | None = None,
+    trips: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """返回 sentence、action、count、items、updated_at。
 
     count 是浮球角标：有待确认时用待确认条数，否则用今天的待办件数。
     items 最多 3 条，字段只留 id、summary、deadline、source。
+    `trips` 是今天排出的趟（`plan_day(...)["trips"]`）：没写截止日的待办会被排进趟，
+    有趟次时 sentence 按数据说，只有 0 趟且 0 件截止才说「没有要截止的事」。
     """
     candidates, today, later_open = _partition(tasks, now)
-    sentence = _sentence(candidates, today, later_open, now, latest_digest)
+    sentence = _sentence(candidates, today, later_open, now, latest_digest, trips=trips)
     prefix = _job_prefix(job)
     if prefix and sentence == _EMPTY:
         sentence = prefix
@@ -96,6 +99,7 @@ def _sentence(
     later_open: list[dict[str, Any]],
     now: dt.datetime,
     latest_digest: dict[str, Any] | None,
+    trips: list[dict[str, Any]] | None = None,
 ) -> str:
     parts: list[str] = []
     if today:
@@ -108,9 +112,23 @@ def _sentence(
         parts.append(f"{len(candidates)} 条还要你确认")
     if parts:
         return "，".join(parts)
+    trips = list(trips or [])
+    if trips:
+        # later_open 这些没写截止日的待办被 trips 按就近排进了今天的趟：浮球按数据说
+        # （几趟 / 最早一趟几点去哪），别让人以为今天没事、和行程卡对不上。
+        earliest = trips[0]
+        stops = earliest.get("stops") or []
+        first_place = str(stops[0].get("place") or "") if stops else ""
+        start_at = str(earliest.get("start_at") or "").strip()
+        text = f"今天 {len(trips)} 趟"
+        if start_at:
+            text += f"，最早一趟 {start_at}"
+            if first_place:
+                text += f" 去{first_place}"
+        return text
     if later_open:
-        # later_open = 有 open 待办但没写截止日：它们会被 trips 按就近排进今天的趟，
-        # 浮球说「没有到期的事」会让人以为今天没事、和行程卡对不上。
+        # later_open = 有 open 待办但没写截止日，且今天确实 0 趟且 0 件截止：
+        # 这时才说「没有要截止的事」。
         return "今天没有要截止的事"
     count = _digest_count(latest_digest)
     if count:

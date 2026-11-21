@@ -5,7 +5,7 @@ from __future__ import annotations
 import datetime as dt
 import json
 import secrets
-from typing import Any, Mapping
+from typing import Any, Mapping, Sequence
 
 import qq_digest
 from noticehub.domain.time import iso, parse_iso
@@ -278,11 +278,24 @@ def group_tasks(tasks: list[dict[str, Any]], now: dt.datetime) -> dict[str, Any]
     }
 
 
-def overview(tasks: list[dict[str, Any]], grouped: dict[str, Any], now: dt.datetime) -> dict[str, Any]:
+def overview(
+    tasks: list[dict[str, Any]],
+    grouped: dict[str, Any],
+    now: dt.datetime,
+    trips: Sequence[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """今日抬头。
+
+    `trips` 是今天排出的趟（`plan_day(...)["trips"]`）。没写截止日的待办会被
+    trips 按就近原则排进今天的趟，抬头若只说「没有要截止的事」会和右侧「N 件·M 趟」
+    同屏打架——所以有趟次时按数据说（几趟 / 最早一趟几点去哪），只有今天确实
+    0 趟且 0 件截止才说「没有要截止的事」。
+    """
     open_tasks = [task for task in tasks if str(task.get("status") or "open") == "open"]
     candidates = grouped.get("candidates") or []
     done_count = sum(1 for task in tasks if str(task.get("status") or "") == "done")
     today = grouped["today"]
+    trips = list(trips or [])
     if today:
         nearest = min(
             (parse_iso(task.get("deadline")) for task in today if parse_iso(task.get("deadline"))),
@@ -297,10 +310,21 @@ def overview(tasks: list[dict[str, Any]], grouped: dict[str, Any], now: dt.datet
             headline = f"今天 {len(today)} 件"
     elif candidates:
         headline = f"{len(candidates)} 条通知待确认"
+    elif trips:
+        # 没写截止日的待办被 trips 按就近原则排进了今天的趟：抬头按数据说
+        # （几趟 / 最早一趟几点去哪），别和右侧「N 件·M 趟」同屏打架。
+        earliest = trips[0]
+        stops = earliest.get("stops") or []
+        first_place = str(stops[0].get("place") or "") if stops else ""
+        start_at = str(earliest.get("start_at") or "").strip()
+        headline = f"今天 {len(trips)} 趟"
+        if start_at:
+            headline += f"，最早一趟 {start_at}"
+            if first_place:
+                headline += f" 去{first_place}"
     elif open_tasks:
-        # 有 open 待办但都没写截止日：这几件会被 trips 按就近原则排进今天的趟，
-        # 抬头只说「没有到期的事」会和右侧「N 件·M 趟」同屏打架，所以点明是
-        # 「没有要截止的」、并在副标题交代没写日期的也照排。
+        # 有 open 待办但都没写截止日、今天又确实排不出趟（0 趟且 0 件截止）：
+        # 这时才说「没有要截止的」，并在副标题交代没写日期的也照排。
         headline = "今天没有要截止的事"
     else:
         headline = "所有待办都清空了"
@@ -347,7 +371,14 @@ def list_task_board(store: Any, settings: Any, *, now: dt.datetime | None = None
             for group_id in (task.get("groups") or [])
         ]
     grouped = group_tasks(tasks, stamp)
-    payload = overview(tasks, grouped, stamp)
+    # 抬头只有在「今天没有截止件、也没有待确认」时才可能落到趟次分支；这时才算一趟
+    # today_plan（读地点表 + 排程），别让带截止件的常见路径白付这笔开销。
+    trips: list[dict[str, Any]] = []
+    if not grouped["today"] and not (grouped.get("candidates") or []):
+        from noticehub.application.agent_plan import today_plan
+
+        trips = list(today_plan(store, settings).get("trips") or [])
+    payload = overview(tasks, grouped, stamp, trips=trips)
     payload["stats"] = task_stats(store)
     payload.update(grouped)
     payload["pinned"] = sorted(
