@@ -8574,7 +8574,12 @@ class TaskApiTest(unittest.TestCase):
         self.assertIn("id=\"tab-inbox-button\"", html)
         self.assertIn("回溯聊天记录", html)
         self.assertIn("确定通知", html)
-        self.assertIn("疑似通知", html)
+        # 四个判定筛选按钮。文案在 11-21 的文案收敛里改成了「全部 / 通知 / 疑似 / 已转待办」，
+        # 旧断言查的「疑似通知」在产品里已经不存在（页面上只剩 JS 状态句里的「确定通知」），
+        # 所以按现在的契约锁：四个 verdict + 各自带计数的 span。
+        for verdict in ("all", "notice", "suspect", "promoted"):
+            self.assertIn('data-inbox-verdict="%s"' % verdict, html)
+            self.assertIn('id="count-%s"' % verdict, html)
         self.assertIn("启动时自动回溯最近 N 天", PAGE_SOURCE)
         self.assertIn("var order = ['tasks', 'notices', 'inbox', 'settings'];", html)
         # 外链资源（脚本/字体/图片）会拖慢或泄露本机状态，一律不许引入；
