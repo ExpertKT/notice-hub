@@ -186,8 +186,15 @@ class PageStructureTest(unittest.TestCase):
         self.assertIn("gap:0 var(--space-8)", css)
         self.assertNotIn("grid-row:2/-1", css)
         self.assertIn("#tab-settings>:not(.masthead):not(.settings-subnav){grid-column:2;margin:0 0 var(--space-4)}", css)
-        # sticky 的落点要和固定浮岛让出的顶部空间对齐。
-        self.assertIn("position:sticky;top:calc(var(--island-pad) + var(--space-4))", css)
+        # sticky 的落点要和固定浮岛让出的顶部空间对齐：用法统一走 --sticky-content。
+        self.assertIn("position:sticky;top:var(--sticky-content)", css)
+        # 吸顶偏移 = 浮岛让出的顶部空间，两段定义都钉死：
+        # 默认（:root，窄屏生效）跟安全区走；桌面舞台（@media(min-width:1100px) 的 #stage>main）钉平成 space-4。
+        root_block = _css_block(css, ":root{")
+        self.assertIn("--sticky-content:calc(var(--island-pad) + env(safe-area-inset-top,0px))", root_block)
+        # #stage>main 所在 min-width 块有 6 个同名，_css_block 只取第一个取不到它；改按规则本体取。
+        stage_main = re.search(r"#stage>main\{([^}]*)\}", css).group(1)
+        self.assertIn("--sticky-content:var(--space-4)", stage_main)
         # 窄屏单列时三者都要回到第 1 列，否则会撑出隐性的第 2 列。
         narrow = _css_block(css, "@media(max-width:1100px){")
         self.assertIn("#tab-settings{grid-template-columns:minmax(0,1fr)}", narrow)
@@ -245,7 +252,7 @@ class PageStructureTest(unittest.TestCase):
         """整页只允许一条垂直滚动轴：左导航不得再自带 max-height + overflow-y 内滚。"""
         css = PAGE_HTML.rsplit("<style>", 1)[1].split("</style>", 1)[0]
         subnav = _css_rule(css, ".settings-subnav{")
-        self.assertIn("position:sticky;top:calc(var(--island-pad) + var(--space-4))", subnav)
+        self.assertIn("position:sticky;top:var(--sticky-content)", subnav)
         self.assertNotIn("max-height:calc(100vh", subnav)
         self.assertNotIn("overflow-y:auto", subnav)
         self.assertNotIn("overscroll-behavior:contain", subnav)
