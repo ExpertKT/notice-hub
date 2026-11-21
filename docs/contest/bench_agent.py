@@ -68,7 +68,14 @@ def judge(case, result):
     if case.get('changed') and not changed and any(mark in say for mark in ASK_MARKS):
         return 'ask', say[:40]
     if failed and not case.get('tolerate_fail'):
-        return 'wrong', '工具失败：%s' % '、'.join(str(step.get('tool')) for step in failed)
+        # 把失败那次的参数一起记下来：只看工具名分不清是模型发错参数还是代码拦下来的。
+        return 'wrong', '工具失败：%s' % '、'.join(
+            '%s(%s)' % (
+                step.get('tool'),
+                json.dumps(step.get('args') or {}, ensure_ascii=False)[:70],
+            )
+            for step in failed
+        )
     if not say.strip():
         return 'wrong', '没有回答'
     if case.get('changed'):
