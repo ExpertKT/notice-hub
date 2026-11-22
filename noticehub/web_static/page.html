@@ -812,7 +812,10 @@ main:has(#agent-dock[data-state=awake]) .task-board-block{animation:surface-fade
   /* 待机输入栏钉在底部，滑到底时用 scroll-padding 给最后一条留出高度，别被压住。
      不再用 padding-bottom 抬滚动区：那 168px 会把 dock 从视口底顶上去（390 实测底 716，
      离视口 844 还差 128），dock 就悬在半空。改用 dock 的 margin-top:auto 把它推到
-     main 内容盒底（= 视口底），滚动留白交给 scroll-padding。 */
+     main 内容盒底（= 视口底），滚动留白交给 scroll-padding。
+     scroll-padding 必须挂在真正滚的那一层：390 下滚的是 main（body overflow hidden、
+     main overflow-y auto），挂到 html 上等于没写——详情展开后 scrollIntoView('nearest')
+     不会把面板让到输入栏上面，实测面板底 790 压在输入栏（顶 720）底下 70px。 */
   main:has(#agent-dock[data-state=idle]){scroll-padding-bottom:168px;display:flex;flex-direction:column;min-height:100dvh}
   /* 待机输入栏钉在底部：给实底 + 顶边线，跟上面的行程内容分开，
      不然透明底让行程卡看起来被一刀切断（390#2）。 */
@@ -4205,6 +4208,25 @@ function taskNode(task) {
   // 「拿这件事问智能体」等于白摆着。展开时把详情挪进视野，收起时把滚动位置放回去，
   // 不然展开一次列表就整体跳一截，收起也不回原位。
   var restoreScroll = null;
+  // scrollIntoView('nearest') 只把目标让到滚动区底边，而待机输入条是 fixed 的，
+  // 正压在那一段上：390 实测详情底边 790、输入栏顶 720，最后 70 像素连同「问智能体」
+  // 那枚按钮一起被盖住。让完再按输入条顶边补一次，滚到它上面为止。
+  function liftAboveDock(box) {
+    var dock = document.getElementById('agent-dock');
+    if (!dock || !box || !box.isConnected) return;
+    var room = dock.getBoundingClientRect().top - box.getBoundingClientRect().bottom;
+    if (room >= 0) return;
+    for (var node = box.parentNode; node && node !== document.body; node = node.parentNode) {
+      var style = getComputedStyle(node);
+      if (!/(auto|scroll)/.test(style.overflowY)) continue;
+      var spare = node.scrollHeight - node.clientHeight - node.scrollTop;
+      if (spare <= 0) continue;
+      var step = Math.min(-room, spare);
+      node.scrollTop += step;
+      room += step;
+      if (room >= 0) return;
+    }
+  }
   taskDetail.addEventListener('toggle', function () {
     detailButton.setAttribute('aria-expanded', taskDetail.open ? 'true' : 'false');
     if (taskDetail.open) {
@@ -4217,6 +4239,7 @@ function taskNode(task) {
         if (/(auto|scroll)/.test(style.overflowY)) restoreScroll.push([node, node.scrollTop]);
       }
       detailBody.scrollIntoView({block: 'nearest'});
+      liftAboveDock(detailBody);
     } else if (restoreScroll) {
       var snapshot = restoreScroll;
       restoreScroll = null;

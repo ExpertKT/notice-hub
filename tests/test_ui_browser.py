@@ -2216,6 +2216,9 @@ class QrViewportBrowserTest(unittest.TestCase):
                     page.set_default_timeout(15000)
                     page.wait_for_selector(".trip-map-wrap", state="visible")
                     page.wait_for_function("() => window.nhMap && window.nhTrip", timeout=20000)
+                    # 底图渠道收在 2D 视图里：3D 档只留 3D/2D 两个键，点 2D 才把四档底图展开。
+                    page.click("[data-map-view='2d']")
+                    page.wait_for_selector(".map-channels:not([hidden])", state="visible")
                     for mode in ("osm", "amap", "baidu", "sketch"):
                         page.click("[data-map-mode='%s']" % mode)
                         page.wait_for_timeout(600)
@@ -4743,6 +4746,19 @@ class QrViewportBrowserTest(unittest.TestCase):
             route.fulfill(status=200, content_type="application/json",
                           body=json.dumps({"ok": True, "plan": base_plan}, ensure_ascii=False))
 
+        def marker_offset(page) -> float:
+            """针在地图坐标系里的横坐标（placeHereMarker 写的 transform x）。
+
+            不能拿视口坐标比：起点一变，取景会跟着重算，整张图平移/缩放，
+            针在屏幕上可能反而变左（实测 1125 → 886），可它在地图上确实往东挪了。
+            """
+            return page.evaluate("""() => {
+                const marker = document.querySelector('.map-here-marker');
+                if (!marker) return -1;
+                const found = /translate\\(([-0-9.]+)px/.exec(marker.style.transform || '');
+                return found ? parseFloat(found[1]) : -1;
+            }""")
+
         def marker_state(page) -> dict:
             return page.evaluate("""() => {
                 const marker = document.querySelector('.map-here-marker');
@@ -4770,11 +4786,16 @@ class QrViewportBrowserTest(unittest.TestCase):
                 try:
                     open_authed_page(context, page, self.base, TOKEN)
                     page.set_default_timeout(15000)
+                    # 图钉只属于「游标拿出来了」这个状态（trip.js markerVisible 要 cursorMode），
+                    # 先点侧栏那枚游标按钮——比演示视频里「把小针拖到博雅居」多一步拉出游标，
+                    # 但用户看到的仍是同一套动作。
+                    page.locator(".map-cursor-tool").click()
                     page.wait_for_function(
                         "() => { const m = document.querySelector('.map-here-marker');"
                         " return m && !m.hidden && m.offsetHeight > 0; }",
                         timeout=20000)
                     before = marker_state(page)
+                    offset_before = marker_offset(page)
                     self.assertTrue(before["present"], "没有那枚「我在哪」的图钉")
                     self.assertFalse(before["hidden"], "图钉藏着没显示：%s" % before)
                     self.assertGreaterEqual(before["box"][2], 40,
@@ -4799,11 +4820,15 @@ class QrViewportBrowserTest(unittest.TestCase):
                                        "往东挪一格，x 却没变大：%r" % posted[0])
                     page.wait_for_function(
                         "() => { const m = document.querySelector('.map-here-marker');"
-                        " return m && m.getBoundingClientRect().left > %f; }"
-                        % (before["box"][0] + 0.5,), timeout=10000)
+                        " if (!m) return false;"
+                        " const found = /translate\\(([-0-9.]+)px/.exec(m.style.transform || '');"
+                        " return !!found && parseFloat(found[1]) > %f; }"
+                        % (offset_before + 0.5,), timeout=10000)
+                    offset_after = marker_offset(page)
                     after = marker_state(page)
-                    self.assertGreater(after["box"][0], before["box"][0],
-                                       "接口回来了，图钉却没跟着挪：%s → %s" % (before, after))
+                    self.assertGreater(offset_after, offset_before,
+                                       "接口回来了，图钉却没跟着挪：%s → %s（屏幕位置 %s → %s）"
+                                       % (offset_before, offset_after, before["box"], after["box"]))
                 finally:
                     safe_close(context)
             finally:
@@ -5369,6 +5394,10 @@ class QrViewportBrowserTest(unittest.TestCase):
                     self.assertIn("demo-campus", ids,
                                   "register 后 list() 里没有 demo-campus：%s" % ids)
                     # ② 底图那排按钮里点得到它
+                    # 底图渠道收在 `.map-channels` 里（trip.js 建的时候 hidden = true），
+                    # 先点 2D 把它展开，跟用户的操作顺序一致。
+                    page.click("[data-map-view='2d']")
+                    page.wait_for_selector(".map-channels:not([hidden])", state="visible")
                     page.wait_for_selector("[data-map-mode='demo-campus']")
                     # ③ 点它，走真实 choose→openOnline→makeMap→init，抓 init 收到的 ctx.key
                     page.click("[data-map-mode='demo-campus']")
