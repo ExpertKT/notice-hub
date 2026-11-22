@@ -5056,8 +5056,8 @@ class QrViewportBrowserTest(unittest.TestCase):
         文档一直写着「点别处回来还是那张图」，实际只有「收起」按钮和 Esc 两条路径
         （page.html 里 #agent-collapse 与 keydown Escape），点概览、点别处地图都还
         缩在 132 的扁带里，等于许诺了做不到的事。这条按数字锁住：点输入条抬头
-        （dock awake、wrap 132）→ 点顶栏那个「群务台」标志 → dock 回 idle、wrap 回满高；
-        高度不到 200 时 trip.js:86 会把地图换成行程条，所以下限按 200 卡。
+        （dock awake、wrap 让位）→ 点顶栏那个「群务台」标志 → dock 回 idle、wrap 回满高；
+        高度不到 200 时 trip.js:86 会把地图换成行程条，所以抬头后的下限按 200 卡。
         """
         plan = {
             "origin": None,
@@ -5107,14 +5107,19 @@ class QrViewportBrowserTest(unittest.TestCase):
                     page.wait_for_function(
                         "() => (document.getElementById('agent-dock') || {}).dataset"
                         " && document.getElementById('agent-dock').dataset.state === 'awake'")
-                    # 132 那条是 260ms 的过渡，等它落定再量；不等就量到中间帧（实测 161）。
+                    # 让位那条是 260ms 的过渡，等它落定再量；不等就量到中间帧。
+                    # 参数变了：cc382c4 之后 ≤1099 抬头是 300（待机 46vh，390×844 实测 388），
+                    # 不再是 132 那条扁带——对话时地图还得是一张看得见的图。
                     page.wait_for_function(
                         "() => { const w = document.querySelector('.trip-map-wrap');"
-                        " return !!w && w.getBoundingClientRect().height <= 160; }",
+                        " return !!w && w.getBoundingClientRect().height <= 320; }",
                         timeout=5000)
                     awake = self._eval_alive(page, measure)
-                    self.assertLessEqual(awake["wrapH"], 160,
-                                         "抬头后地图没让位：%s" % awake)
+                    self.assertLess(awake["wrapH"], idle["wrapH"],
+                                    "抬头后地图没让位：%s → %s" % (idle, awake))
+                    self.assertGreaterEqual(
+                        awake["wrapH"], 200,
+                        "抬头后地图被压到 200 以下，trip.js 会把它换成行程条：%s" % awake)
 
                     # 点顶栏左上角那个「群务台」标志。抬头时概览（#overview 就是 .summary）
                     # 已经被藏掉了，量不到也点不到；顶栏那条一直在，是真实用户会去点的地方。
