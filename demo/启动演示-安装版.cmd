@@ -8,6 +8,9 @@ set NOTICEHUB_AGENT_SHELL=1
 set NOTICEHUB_WEB=1
 set NOTICEHUB_WEB_PORT=8899
 set NOTICEHUB_WEB_TOKEN=demo
+rem 演示版是 1.1.0-beta.19，线上正式版 1.1.0 比它新：开着更新检查会立刻挂「有新版本」横幅
+rem 并自动下好包，评委点一下就把比赛版换成不含智能体的正式版。关掉通道，不提示也不下载。
+set NOTICEHUB_UPDATE_CHANNEL=off
 set PYTHONUTF8=1
 if not exist "%~dp0demo-data\digest.sqlite3" (
   echo 正在铺演示数据……
