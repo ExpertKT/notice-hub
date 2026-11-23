@@ -111,6 +111,13 @@ def _geo_table() -> dict[str, Any]:
     return pois if isinstance(pois, dict) else {}
 
 
+def geo_projection() -> dict[str, Any]:
+    """campus-geo.json 的 projection 段：像素平面怎么换算成经纬度。读不到给空字典。"""
+    raw = _read_json(GEO_FILE)
+    projection = raw.get("projection") if isinstance(raw, dict) else None
+    return projection if isinstance(projection, dict) else {}
+
+
 def _xy_spot(item: dict[str, Any]) -> dict[str, Any] | None:
     """seed 条目自带 x/y（campus_poi.json 格式）→ 凑成 _placed 认的 geo 行。"""
     x = _finite_number(item.get("x"), None)

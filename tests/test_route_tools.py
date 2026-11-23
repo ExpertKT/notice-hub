@@ -7,10 +7,12 @@ from itertools import permutations
 from noticehub.application import route_tools
 
 
+# 合成样本的坐标故意挪到校园快照之外（x 加 20000）：挪进快照里就会被校园路网接上，
+# 量出来的长度是绕楼的折线，这几条用例要验的是枚举/2-opt 的几何，不是校园测绘。
 POIS = [
-    {"id": "a", "name": "起点楼", "x": 0, "y": 0},
-    {"id": "b", "name": "远处楼", "x": 600, "y": 0},
-    {"id": "c", "name": "中间楼", "x": 300, "y": 0},
+    {"id": "a", "name": "起点楼", "x": 20000, "y": 0},
+    {"id": "b", "name": "远处楼", "x": 20600, "y": 0},
+    {"id": "c", "name": "中间楼", "x": 20300, "y": 0},
 ]
 
 
@@ -42,7 +44,8 @@ class RouteToolsTest(unittest.TestCase):
         self.assertEqual(result['algorithm'], 'exact')
 
     def test_large_route_uses_two_opt_and_never_worsens_input(self):
-        pois = [dict(id=str(i), name=str(i), x=x, y=y) for i, (x, y) in enumerate(
+        # 同样挪到校园快照外：这 10 个点只做 2-opt 的几何样本。
+        pois = [dict(id=str(i), name=str(i), x=20000 + x, y=y) for i, (x, y) in enumerate(
             [(73, 88), (67, 94), (61, 32), (95, 42), (89, 84), (95, 6), (69, 52), (83, 54), (97, 76), (3, 78)]
         )]
         result = route_tools.plan_route([str(i) for i in range(1, 10)], start='0', pois=pois)
@@ -93,20 +96,21 @@ class RouteToolsTest(unittest.TestCase):
             route_tools.plan_route(['起点楼'], pois=[*pois, dict(id='other', name='起点楼', x=2, y=2)])
 
     def test_contest_coordinates_are_computed_not_scripted(self):
-        # 形态稿上那两个数：用内置楼的坐标现算，不是抄进代码里的。只复算直线距离，
-        # 不声称已测量校园步行路网。坐标随 campus-geo.json（OSM 楼面质心，0.9 米/像素）
-        # 换成 295.5 米；手摆坐标那版是 264.4 米，同一次 8.9° 旋转的误差。
+        # 形态稿上那两个数：用内置楼的坐标现算，不是抄进代码里的。
+        # 坐标随 campus-geo.json（OSM 楼面质心，0.9 米/像素）：直线 295.5 米；
+        # 接上校园路网后这一段在地图上要绕楼走，折线 534.0 米（1.81 倍直线），
+        # 报出来的就是这个走在路网上的长度，和地图画的是同一条线。
         result = route_tools.plan_route(['立德楼', '图书馆'])
         self.assertEqual(result['order'], ['立德楼', '图书馆'])
-        self.assertEqual(result['distance_m'], 295.5)
-        self.assertEqual(result['walk_minutes'], 4.22)
-        self.assertEqual(result['legs'][0]['distance_m'], 295.5)
-        self.assertEqual(result['legs'][0]['walk_minutes'], 4.22)
+        self.assertEqual(result['distance_m'], 534.0)
+        self.assertEqual(result['walk_minutes'], 7.63)
+        self.assertEqual(result['legs'][0]['distance_m'], 534.0)
+        self.assertEqual(result['legs'][0]['walk_minutes'], 7.63)
 
     def test_one_walk_speed_for_the_whole_app(self):
         """同一段路，路线工具和行程面板只能报一个时间。
 
-        两处各写一个数（75 与 70 米/分钟）时，立德楼到图书馆 295.5 米在路线里是
+        两处各写一个数（75 与 70 米/分钟）时，立德楼到图书馆 534.0 米在路线里是
         3.94 分钟、在行程面板里是 4.22 分钟——评委在同一个屏幕上对一眼就露了。
         这条按同一个距离复算两边，锁住「只有一个来源」。
         """
@@ -132,3 +136,34 @@ class RouteToolsTest(unittest.TestCase):
         blocked = route_tools.plan_route(['8号楼', '第一餐厅'])
         self.assertTrue(blocked['legs'][0]['degraded'])
         self.assertEqual(blocked['legs'][0]['reason'], 'straight')
+
+    def test_a_leg_that_rides_the_road_network_reports_the_polyline(self):
+        """地图画的是折线，气泡报的必须是同一条线的长度，不能拿两端直线糊过去。
+
+        立德楼→第一餐厅：直线 293.7 米，地图上要绕楼，折线约 379.5 米（1.29 倍）。
+        这条路是格子避让建筑与水面走出来的（地图路层里这一段没有登记道路），
+        所以文案只能说「可通行路径」，不许说「路网」——数据里根本没有那条路。
+        """
+        result = route_tools.plan_route(['立德楼', '第一餐厅'])
+        leg = result['legs'][0]
+        self.assertFalse(leg['degraded'])
+        self.assertEqual(result['distance_m'], leg['distance_m'])
+        self.assertEqual(result['walk_minutes'], round(result['distance_m'] / 70.0, 2))
+        self.assertAlmostEqual(leg['distance_m'], 379.5, delta=379.5 * 0.05)
+        self.assertIn('可通行路径', result['basis'])
+        self.assertNotIn('路网', result['basis'])
+        self.assertEqual(leg['via'], '沿可通行路径（避让建筑与水面）')
+
+    def test_a_leg_that_could_not_be_routed_still_reports_the_straight_line(self):
+        """接不上路网的那一段只能按直线估：数字还是直线，basis 也要说明，不许混成一种口径。"""
+        from noticehub.application.campus import load_pois
+        from noticehub.application.trips import _distance
+
+        catalog = {p['name']: p for p in load_pois(None)}
+        result = route_tools.plan_route(['8号楼', '第一餐厅'])
+        leg = result['legs'][0]
+        self.assertTrue(leg['degraded'])
+        self.assertEqual(leg['distance_m'],
+                         round(_distance(catalog['8号楼'], catalog['第一餐厅']), 1))
+        self.assertEqual(result['distance_m'], leg['distance_m'])
+        self.assertIn('直线', result['basis'])

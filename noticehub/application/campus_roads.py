@@ -1041,10 +1041,16 @@ def road_line(
     return cleaned
 
 
-def road_leg(here: Sequence[float] | None, there: Sequence[float] | None) -> dict[str, Any]:
+def road_leg(
+    here: Sequence[float] | None,
+    there: Sequence[float] | None,
+    detail: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
     """一段腿画成什么样，以及这一段是不是只能拿直线顶着。
 
-    返回 {"path", "degraded", "reason"}：
+    返回 {"path", "degraded", "reason"}，传 `detail` 时再多一个 "mode"
+    （"graph" 走了地图上登记的道路 / "grid" 绕建筑与水面 / "straight" 直线）：
+    上层要跟用户说清这段是怎么算出来的，就不能只凭 degraded 一刀切。
     - 接上路网：path 是绕楼折线，degraded=False，reason="routed"；
     - 只画出两点且那条直线穿楼（或过水）：degraded=True，reason="straight"，
       界面据实标「这一段没接上路网，按直线估的距离」，不假装是路网；
@@ -1057,11 +1063,15 @@ def road_leg(here: Sequence[float] | None, there: Sequence[float] | None) -> dic
     try:
         a = (float(here[0]), float(here[1]))
         b = (float(there[0]), float(there[1]))
-        path = road_line([a, b])
+        path = road_line([a, b], detail=detail)
     except (KeyError, IndexError, TypeError, ValueError, OverflowError):
         return {"path": None, "degraded": True, "reason": "missing_data"}
     straight = len(path) <= 2 and _straight_crosses_obstacle(a, b)
-    return {"path": path, "degraded": straight, "reason": "straight" if straight else "routed"}
+    result = {"path": path, "degraded": straight, "reason": "straight" if straight else "routed"}
+    if detail:
+        # 「这条路是哪来的」由画线的那个函数给：graph 是登记道路，grid 是避让障碍走出来的格子路。
+        result["mode"] = str(detail[0].get("mode") or "")
+    return result
 
 
 def _straight_crosses_obstacle(a: tuple[float, float], b: tuple[float, float]) -> bool:

@@ -1,4 +1,4 @@
-"""校园坐标上的开放路线与附近待办；距离为直线估算，不是步行路网导航。"""
+"""校园坐标上的开放路线与附近待办；接上路的腿按折线量距离，没接上的按直线。"""
 
 from __future__ import annotations
 
@@ -7,8 +7,16 @@ from itertools import permutations
 from typing import Any
 
 from noticehub.application.campus import load_pois, match_place
-from noticehub.application.campus_roads import road_leg
-from noticehub.application.trips import WALK_M_PER_MIN, _distance, _order_stops
+from noticehub.application.trips import (
+    MAX_ROUTED_STOPS,
+    VIA_PATH,
+    VIA_ROAD,
+    VIA_STRAIGHT,
+    WALK_M_PER_MIN,
+    _distance,
+    _order_stops,
+    walked,
+)
 
 
 def _place(value: Any, pois: list[dict[str, Any]]) -> dict[str, Any]:
@@ -74,22 +82,53 @@ def plan_route(points: list[str], start: str | None = None, *, pois: list[dict[s
                 break
             route = best
         algorithm = 'nearest_neighbor_2opt'
-    distance = _length(route)
-    input_distance = _length(baseline)
+    # 每段腿「走起来有多远」：接上路网就用折线长度（和地图上画的是同一条线），
+    # 只有接不上（degraded）才退回直线。同一对点只算一次——总距离、输入顺序距离、
+    # 每段腿三处都要用，各算各的就会出现「总数按直线、腿按路网」两种口径。
+    # 量距离的 walked() 在 trips 里，行程面板用的是同一个函数，不然同一对楼两个数。
+    can_route = len(route) <= MAX_ROUTED_STOPS
+    cache: dict[tuple[str, str], tuple[float, dict[str, Any] | None]] = {}
+
     legs = []
+    distance = 0.0
+    road_legs = 0
+    grid_legs = 0
+    straight_legs = 0
     for a, b in zip(route, route[1:]):
-        leg = dict(start=a['name'], end=b['name'], distance_m=round(_distance(a, b), 1),
-                   walk_minutes=round(_distance(a, b) / WALK_M_PER_MIN, 2))
-        # 这一段在地图上接没接上路网：界面据此标「按直线示意」。腿太多就不算，
-        # 算一条腿要跑一次 A*，64 个点会把这句回答拖成好几秒。
-        if len(route) <= 13:
-            road = road_leg(
-                (a['x'], a['y']) if 'x' in a and 'y' in a else (),
-                (b['x'], b['y']) if 'x' in b and 'y' in b else (),
-            )
+        metres, road = walked(a, b, can_route=can_route, cache=cache)
+        distance += metres
+        leg = dict(start=a['name'], end=b['name'], distance_m=round(metres, 1),
+                   walk_minutes=round(metres / WALK_M_PER_MIN, 2))
+        if road is not None:
             leg['degraded'] = road['degraded']
             leg['reason'] = road['reason']
+        via = str((road or {}).get('via') or VIA_STRAIGHT)
+        leg['via'] = via
+        if via == VIA_ROAD:
+            road_legs += 1
+        elif via == VIA_PATH:
+            grid_legs += 1
+        else:
+            straight_legs += 1
         legs.append(leg)
+    input_distance = sum(walked(a, b, can_route=can_route, cache=cache)[0] for a, b in zip(baseline, baseline[1:]))
+    # 怎么说这段路取决于地图上到底有什么：登记道路很少，格子绕行才是常态，不能一律叫路网。
+    tail = '步速 %d 米/分钟；未计进楼、办理时间及营业时间' % WALK_M_PER_MIN
+    if straight_legs >= len(legs):
+        basis = '校园米制坐标直线估算，' + tail
+    elif grid_legs == 0 and straight_legs == 0:
+        basis = '沿校园登记道路的折线距离，' + tail
+    elif road_legs == 0 and straight_legs == 0:
+        basis = '沿可通行路径（避让建筑与水面）的折线距离，' + tail
+    else:
+        parts = []
+        if road_legs:
+            parts.append('%d 段沿校园登记道路' % road_legs)
+        if grid_legs:
+            parts.append('%d 段绕开建筑与水面' % grid_legs)
+        if straight_legs:
+            parts.append('%d 段按直线估算' % straight_legs)
+        basis = '沿可通行路径的折线距离（%s），%s' % ('、'.join(parts), tail)
     return {
         'order': [p['name'] for p in route],
         'poi_ids': [p['id'] for p in route],
@@ -100,7 +139,7 @@ def plan_route(points: list[str], start: str | None = None, *, pois: list[dict[s
         'saved_m': round(max(0.0, input_distance - distance), 1),
         'algorithm': algorithm,
         # 步速只有一个来源（trips.WALK_M_PER_MIN）：同一段路，路线工具和行程面板不能报两个时间。
-        'basis': '校园米制坐标直线估算，步速 %d 米/分钟；未计道路、进楼、办理时间及营业时间' % WALK_M_PER_MIN,
+        'basis': basis,
     }
 
 

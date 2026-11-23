@@ -86,6 +86,9 @@ def create_task(store: Any, summary: Any, deadline: Any = "") -> dict[str, Any]:
         task_key=f"manual:{secrets.token_hex(8)}",
         summary=text,
         deadline=stamp,
+        # 用户自己说的事就是待办：不传 category 会落到 store 的默认 "info"，
+        # 卡片上挂「通知」标签——一句刚被口述出来的事被当成群通知，是性质错。
+        category="action",
         source="manual",
         confidence=1.0,
         classification_reason="页面手动新建",

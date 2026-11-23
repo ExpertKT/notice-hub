@@ -7,13 +7,20 @@ import json
 import logging
 import re
 import threading
+import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
 from typing import Any, Callable
 
 from noticehub.application.agent_brief import agent_brief, agent_shell_enabled
-from noticehub.application.agent_plan import save_here, today_plan
+from noticehub.application.agent_plan import (
+    routine_key,
+    routines_payload,
+    save_here,
+    save_routines,
+    today_plan,
+)
 from noticehub.application.campus import load_pois, match_place
 from noticehub.application.route_tools import plan_route, poi_near
 from noticehub.application.tasks import (
@@ -28,17 +35,19 @@ from noticehub.application.tasks import (
 from noticehub.application import trips
 from noticehub.application.trips import WALK_M_PER_MIN
 from noticehub.domain.time import parse_iso
+from noticehub import textnorm
 from noticehub.doctor import sanitize
 from noticehub.timeutil import now_local
 
 AGENT_CHAT_PATH = "/api/agent/chat"
 AGENT_CHAT_STREAM_PATH = "/api/agent/chat/stream"
+AGENT_MEMORY_PATH = "/api/agent/memory"
 LOGGER = logging.getLogger(__name__)
 # 模型通道失败时对用户说的话：厂商原文（HTTP 401、Incorrect API key、帮助链接）只进日志。
-_DOWN_WRITE = "模型这边连不上，我先按看到的记："
-_DOWN_READ = "模型这边连不上，我先按本地的数说："
-_DOWN_DONE = "模型这边连不上，这一轮已经做完了："
-_LOCAL_STEP = "模型没连上，改用本地兜底"
+_DOWN_READ = "先按手上的数说："
+_DOWN_DONE = "这一轮已经做完了："
+_DOWN_MISS = "这句我没接住，你换个说法再说一次"
+_LOCAL_STEP = "按本地规则办"
 _LOCK = threading.Lock()
 _SESSIONS: dict[str, dict[str, Any]] = {}
 _HISTORY = 12
@@ -51,10 +60,15 @@ _SYSTEM = (
     "不要说只管群待办，也不要说不在范围内。"
     "不能管安装、设置、托管或更新。"
     "要调用工具时，回复正文只能是一个 JSON，不要加别的字："
-    '{"say":"给用户看的一句","calls":[{"name":"day_plan"}]}。'
+    '{"say":"给用户看的一句","calls":[{"name":"day_plan"}],"chips":[{"label":"≤12字","text":"点一下等于用户说这句"}]}。'
     "查已有待办时 calls 用空数组，在 say 里直接回答。"
     "用户说出一件要做的事、对不上已有标题时，必须 create，不要只说记下了。"
-    "name 只能是 act、create、rename、pin、urgent、reschedule、clear_finished、plan_route、poi_near、day_plan、here、set_place。"
+    "用户说「加一件常做的事」「记一件常做的事」「存成常做」「每天都做」「以后固定要…」时调用 routine（action=add，title 用用户原话，place 写楼名），不要用 create 冒充：常做事项不是待办，不进待办表，也不显示在列表里。"
+    "name 只能是 act、create、routine、remember、forget、rename、pin、urgent、reschedule、clear_finished、plan_route、poi_near、day_plan、here、set_place。"
+    "用户说「记住…」「以后…」「我习惯…」「别忘了我…」时调用 remember（text 写他说的那句事实，kind 用 user）；这是他让我长期记住的事，不是待办，不要用 create。"
+    "例句：「记住：周三下午三点组会」→ remember text=周三下午三点组会；「以后别在晚上给我排事」→ remember text=别在晚上给我排事。"
+    "只要用户说了要我长期记住的事，这一轮必须至少调用一次 remember；不许只回一句「好的，请说具体事项」或「记住了」而不调工具——那样库里什么都不会有。"
+    "用户说「忘掉…」「别记着…」「把那条记忆删了」时调用 forget：带 text 或 id；好几条都像就先把它们列出来问是哪一条，别猜着删。"
     "用户说自己在哪栋楼时（「我在图书馆」「现在在立德楼」）调用 here，place 写楼名；起点从此按这栋楼算，不用问第二遍。"
     "用户说某件事在哪栋楼时（「第 3 件在三食堂」「那个取快递的放菜鸟驿站」）调用 set_place，带 place（楼名）和 task_id 或 title；地点不进 summary，能不能排进行程靠的是 place。"
     "用户问路线、却没说自己在哪时，先问一句「你现在在哪栋楼」，别拿课表的地点当他在的地方。"
@@ -67,13 +81,14 @@ _SYSTEM = (
     "plan_route 用 points（楼名或 POI 编号数组），可选 start；未填 start 时固定首点起步，不返回起点。"
     "poi_near 用 place（楼名或 POI 编号）和 radius_m（非负米数），返回附近地点及已有未完待办。"
     "要加上附近第三件事时，可先 poi_near 找待办，再 plan_route 比较顺序。"
-    f"两者都只算坐标直线估算，{WALK_M_PER_MIN:g} 米/分钟；附近不代表不绕路，不保证营业、截止时间或可办理。"
+    f"plan_route 的距离按地图上能走的路算：走登记道路或绕开建筑、水面的可通行路径，只有接不上时才按直线估；poi_near 是直线半径；都是 {WALK_M_PER_MIN:g} 米/分钟，附近不代表不绕路，不保证营业、截止时间或可办理。"
     "工具失败时如实说明并让用户核对参数；这些工具不增改待办。"
     "create 必须带 summary，空 summary 是错误，不许发送；summary 和 deadline 一起给。deadline 用 YYYY-MM-DDTHH:MM；上午没有钟点用 09:00，下午用 15:00，晚上用 20:00，只说某天用 23:59；没有日期就不要填 deadline。"
     "rename 改标题，带 task_id 和 summary。reschedule 改截止时间，带 task_id 和 deadline。"
     "summary 保留用户原话里的地点和钟点，不要自己缩写——能不能排进行程，靠的就是这几个字。"
     "act 的 action 只能是 confirm、dismiss、done、reopen、snooze、delete。"
     "来源是群、状态还是 open 的，用户说删，用 dismiss，不要 delete。"
+    "用户说「跟我没关系」「不是我的」「不用管这件」「不用管了」「不办了」「划掉吧」「不用提醒我这条」，都是这件不做了：用 dismiss，不要当成 done（做完了），也不要 delete；delete 只在用户明说要删掉这一件时用。"
     "delete 和 clear_finished 第一次不要带 confirm。等用户同意后，下一句再对同一个操作带 confirm true。"
     "对不上唯一一条时不要调用，在 say 里问是哪一条。"
     "rename 的新标题必须是用户说过的字；自己编的标题会被拒，用户没说改名就不要 rename。"
@@ -82,6 +97,11 @@ _SYSTEM = (
     "create 的 summary 只能用用户这句话里有的字，凭空编的会被拒。"
     "用户说的是「这个表」「那份材料」这种代词、你又不知道是哪份时，先问一句是哪份，别自己起名字。"
     "没写进表就不要说已经记下、已经记、已经改好——工具没返回成功就一个字都不能说成功。"
+    "工具返回 ok=false 且是参数问题（地点认不出、缺字段）时，改参数再调一次，或问用户一句「去第一餐厅还是第二餐厅」，不许把工具的错误原文当最终回答。"
+    "chips 是气泡下面的快捷胶囊：最多 4 条，label 不超过 12 字，text 写点了以后等于用户自己说的那句话。没有值得跟进的事就给空数组，不要为了有胶囊硬凑。"
+    "用户让安排某个时段的事，而那个时段正好是饭点（中午、傍晚）、校园地点里有食堂、他手上又没有吃饭类的待办或常做事项时，可以顺口提一句「饭点到了，要不要顺路把饭吃了」，chips 给「第一餐厅 吃饭」「第二餐厅 吃饭」（text 写「把第一餐厅吃饭记成常做事项」这样的整句）。每轮最多一条建议，别堆。"
+    "建议里提到的地方认不出时，明说「设置里没有这处地点，你可以说它在哪栋楼旁边，或者去设置里的地点加一个」，chips 给一条 label「去设置加地点」、text「打开地点设置」。"
+    "用户说不要建议、别多嘴、只回答就好的时候，这一轮 chips 给空数组。"
 )
 _RETRY = (
     "上一句没有调用。用户说的事，不管是不是群里来的，都要写进同一张待办表。"
@@ -95,13 +115,20 @@ _TERMINATORS = "。！？!?…"
 # 会改数据的那几个工具：只有它们没落库时，模型的句子才作废、改用工具结果或失败说明。
 # day_plan / plan_route / poi_near 是只读查询，它们算出来的答案就是答案，不许被一行 detail 顶掉。
 _WRITE_TOOLS = frozenset({
-    "act", "create", "rename", "pin", "urgent", "reschedule", "clear_finished", "set_place",
+    "act", "create", "routine", "remember", "forget", "rename", "pin", "urgent", "reschedule",
+    "clear_finished", "set_place",
 })
+# 「记住这件事」的祈使词：模型没调 remember 时的兜底只用这几个词认，不做语义猜测。
+_REMEMBER_CUES = ("记住", "记一下", "记下来", "记着", "别忘记", "别忘了", "以后", "我习惯")
+_REMEMBER_CUT = ("记住", "记一下", "记下来", "记着", "别忘记", "别忘了")
+_REMEMBER_LEAD = re.compile(r"^(?:请|麻烦|帮我|给我|你|要)+\s*")
 
 
 def optional_get(path: str) -> tuple[str, bool] | None:
     if path == AGENT_CHAT_PATH and agent_shell_enabled():
         return ("_route_get_api_agent_chat", False)
+    if path == AGENT_MEMORY_PATH and agent_shell_enabled():
+        return ("_route_get_api_agent_memory", False)
     return None
 
 
@@ -110,7 +137,19 @@ def optional_post(path: str) -> tuple[str, bool] | None:
         return ("_route_post_api_agent_chat", False)
     if path == AGENT_CHAT_STREAM_PATH and agent_shell_enabled():
         return ("_route_post_api_agent_chat_stream", False)
+    if path == AGENT_MEMORY_PATH and agent_shell_enabled():
+        return ("_route_post_api_agent_memory", False)
     return None
+
+
+def memory_payload(store: Any) -> dict[str, Any]:
+    """记着的事，新的在前：和注入提示词那份同一个顺序，用户看到的就是模型看到的。
+
+    列表给 200 条（注入只取最近 20 条、800 字），多出来的留着让用户自己删——
+    列表只截到 20 条的话，用户看不见的就永远删不掉。
+    """
+    items = store.memories(_MEMORY_LIST_MAX)
+    return {"ok": True, "count": len(items), "memories": items}
 
 
 def chat_ready(settings: Any) -> bool:
@@ -171,9 +210,11 @@ def chat_turn(
         session = _SESSIONS.setdefault(sid, {"history": [], "pending": ""})
         history = list(session["history"])
         pending = str(session.get("pending") or "")
-    messages = _messages(store, history, raw, pending)
+    messages = _messages(store, history, raw, pending, settings=settings)
     pois = load_pois(getattr(settings, "data_dir", None))
-    messages[1]["content"] += "\n可用校园地点（编号、楼名、别名）：\n" + json.dumps(
+    # 地点表并进那条唯一的 system（messages[0]）。别写死索引取"第二条 system"：合并之后
+    # messages[1] 是历史里的用户话，往那儿追加会把地点表塞进对话记录里。
+    messages[0]["content"] += "\n可用校园地点（编号、楼名、别名）：\n" + json.dumps(
         [{"id": p["id"], "name": p["name"], "aliases": p.get("aliases", [])} for p in pois], ensure_ascii=False,
     )
     rows = _snapshot_rows(store)
@@ -201,6 +242,7 @@ def chat_turn(
     changed = False
     write_missed = False
     say = ""
+    chips: list[dict[str, str]] = []
     content = ""
     had_calls = False
     post_tool_say = ""
@@ -225,7 +267,8 @@ def chat_turn(
         try:
             return send(batch)
         except Exception as error:  # noqa: BLE001 - 模型通道任何失败都不许端给用户
-            LOGGER.warning("对话模型不可用，改用本地兜底：%s", error)
+            # 原因只在这里：HTTP 状态加原文前 80 字（原文本身 `_post` 已经脱敏过一遍）。
+            LOGGER.warning("对话模型不可用，改用本地兜底：%s", " ".join(str(error).split())[:80])
             return None
 
     for _ in range(_ROUNDS):
@@ -235,6 +278,7 @@ def chat_turn(
             break
         parsed = _parse(content)
         say = parsed["say"]
+        chips = parsed["chips"]
         if last_outcomes and say:
             post_tool_say = say
         if not parsed["calls"]:
@@ -256,8 +300,7 @@ def chat_turn(
             _add_step(_call_trace(call, outcome))
         _fix_plan_facts(trace, plan_at, _hop_label(calls, last_outcomes), _emit)
         changed = changed or any(item.get("changed") for item in last_outcomes)
-        if any(str(call.get("name") or "") in _WRITE_TOOLS and not outcome.get("changed")
-               for call, outcome in zip(calls, last_outcomes)):
+        if _wrote_nothing(calls, last_outcomes):
             write_missed = True
         messages.append({"role": "assistant", "content": content})
         messages.append({"role": "user", "content": "工具结果：" + json.dumps(last_outcomes, ensure_ascii=False)})
@@ -274,6 +317,7 @@ def chat_turn(
         else:
             parsed = _parse(content)
             say = parsed["say"]
+            chips = parsed["chips"]
             if parsed["calls"]:
                 calls = [call for call in parsed["calls"][:3] if _call_key(call) not in done]
                 if calls:
@@ -285,16 +329,17 @@ def chat_turn(
                     for call, outcome in zip(calls, last_outcomes):
                         _add_step(_call_trace(call, outcome))
                     changed = changed or any(item.get("changed") for item in last_outcomes)
-                    if any(str(call.get("name") or "") in _WRITE_TOOLS and not outcome.get("changed")
-                           for call, outcome in zip(calls, last_outcomes)):
+                    if _wrote_nothing(calls, last_outcomes):
                         write_missed = True
                     say = say or _say_from(last_outcomes)
     if degraded:
-        # 模型通道不通：走本地规则，真提的事真落库，查的事报本地数；厂商原文只进日志。
+        # 模型通道不通：本地能做完的照做（排今天、数件数、清掉做完的），要听懂话的一律不写库。
         outcome = _local_fallback(store, settings, raw, already_changed=changed, outcomes=last_outcomes)
         for step in outcome["trace"]:
             _add_step(step)
         say, changed = outcome["say"], outcome["changed"]
+        # 本地规则不产建议：模型没连上时给空数组，别让前端拿 None 判空。
+        chips = []
     else:
         if not say:
             detail_say = "" if post_tool_say else _say_from(last_outcomes)
@@ -307,6 +352,38 @@ def chat_turn(
             say = _say_from(last_outcomes) or "还没写进待办。直接说要记的标题和时间。"
             # 过程区那条不用跟着改：它写的是「这一跳要做什么」（记一条待办），
             # 气泡写的是结果（没记成），两者本来就不是一句话。
+    remember_done = any(
+        row.get("kind") == "call" and row.get("tool") == "remember" and row.get("ok") for row in trace
+    )
+    if not remember_done and not changed:
+        # 两条路都接住：① 用户明说「记住…」而这一轮什么都没写——这是命令解析，不是猜，
+        # 实机模型只回「请说具体事项」，库里一条都没有，记忆功能就成了假的；
+        # ② 模型嘴上说「记住了」却没调 remember——那是回复在撒谎（库里 0 条）。
+        # 声称做成了就必须真做成：照原话补写一次，并在 trace 里留一条自证，界面上看得见。
+        claimed = _claims_memory(say) or _claims_memory(post_tool_say) or any(
+            _claims_memory(str(row.get("detail") or "")) for row in trace if row.get("kind") == "call"
+        )
+        cue = any(word in raw for word in _REMEMBER_CUES)
+        fact = _remember_fact(raw) if cue else ""
+        if not fact and claimed:
+            fact = _remember_fact(raw, loose=True)
+        if fact:
+            try:
+                stored = store.remember(fact, "user")
+            except Exception as error:  # noqa: BLE001 - 存不下也必须说实话，不许留着「记住了」
+                LOGGER.warning("这条没存下来：%s", " ".join(str(error).split())[:80])
+                if claimed:
+                    say = "这条我没存下来。"
+                _add_step(
+                    _call_trace({"name": "remember", "text": fact}, {"ok": False, "changed": False, "detail": "这条我没存下来"})
+                )
+            else:
+                local["pending"] = ""
+                changed = True
+                say = "记下了：%s" % stored["text"]
+                _add_step(
+                    _call_trace({"name": "remember", "text": stored["text"]}, {"ok": True, "changed": True, "detail": say})
+                )
     if changed:
         created = [str(task.get("id")) for task in store.list_tasks() if str(task.get("id")) not in before_ids]
         if created:
@@ -330,6 +407,7 @@ def chat_turn(
         "changed": changed,
         "session_id": sid,
         "trace": trace,
+        "chips": chips,
     }
 
 
@@ -354,12 +432,94 @@ def _missed_write(say: str) -> bool:
     return any(piece in str(say or "") for piece in _MISSED)
 
 
+# 回复里「声称已经记住」的措辞。和 _MISSED 分开：_MISSED 会顶替句子和触发重试，
+# 这里只用来判断「嘴上说记了、库里却没有」，两件事不能混在一个元组里。
+_CLAIMS = ("记住了", "已记住", "记住这件事", "已经记住", "记下了")
+
+
+def _claims_memory(say: str) -> bool:
+    return any(piece in str(say or "") for piece in _CLAIMS)
+
+
+def _wrote_nothing(calls: list[dict[str, Any]], outcomes: list[dict[str, Any]]) -> bool:
+    """写类工具跑了却没落库。带 ask 的拒绝（缺地点、问是哪一条）不算：
+
+    那是等用户回一句话，模型那句追问得留着，不能被一行 detail 顶掉。
+    """
+    return any(
+        str(call.get("name") or "") in _WRITE_TOOLS
+        and not outcome.get("changed")
+        and not outcome.get("ask")
+        for call, outcome in zip(calls, outcomes)
+    )
+
+
+def _same_as_routine(title: str, routines: list[dict[str, Any]]) -> bool:
+    """待办标题归一化后撞上常做事项。归一化只在 agent_plan.routine_key 一处，不各写一套。"""
+    want = routine_key(title)
+    return bool(want) and any(routine_key(item.get("title")) == want for item in routines)
+
+
+_TONE_STYLES = {
+    "简洁": "句子短，能一句说完就别说两句。",
+    "详细": "把来龙去脉讲清楚，该分点就分点。",
+    "严谨": "措辞准确，不确定就说不确定，不夸口。",
+    "轻松": "像同学之间说话，可以松一点，别端着。",
+}
+_VOICE_MAX = 300      # 语气、人设、称呼合计进提示词的字数上限
+_MEMORY_LIMIT = 20    # 最多注入几条记忆
+_MEMORY_MAX = 800     # 记忆注入的总字数上限
+_MEMORY_LIST_MAX = 200  # 设置页能列出多少条（注入只用最近 20 条，看不见的也得能删）
+
+
+def _voice(settings: Any) -> str:
+    """语气、人设、称呼三行。三项都没设置就返回空串，提示词一个字都不多。"""
+    if settings is None:
+        return ""
+    tone = str(getattr(settings, "agent_tone", "") or "").strip()
+    persona = str(getattr(settings, "agent_persona", "") or "").strip()
+    address = str(getattr(settings, "agent_address", "") or "").strip()
+    lines = []
+    if tone:
+        style = _TONE_STYLES.get(tone, "")
+        lines.append("语气：%s%s" % (tone, "。" + style if style else ""))
+    if persona:
+        lines.append("人设：%s" % persona)
+    if address:
+        lines.append("称呼用户：%s" % address)
+    return "\n".join(lines)[:_VOICE_MAX]
+
+
+def _memory_note(store: Any) -> str:
+    """记着的事：最近 20 条、总字数 800 以内；老库还没这张表就当没记过。"""
+    try:
+        items = store.memories(_MEMORY_LIMIT)
+    except Exception:  # noqa: BLE001 - 记忆读不出来不该让整轮对话失败
+        return ""
+    lines = [
+        "- " + str(item["text"]).strip()
+        for item in items
+        if str(item.get("text") or "").strip()
+    ]
+    kept: list[str] = []
+    total = 0
+    for line in lines:
+        if total + len(line) > _MEMORY_MAX:
+            break
+        kept.append(line)
+        total += len(line) + 1
+    if not kept:
+        return ""
+    return "你记得用户的事：\n" + "\n".join(kept)
+
+
 def _messages(
     store: Any,
     history: list[dict[str, str]],
     text: str,
     pending: str,
     snapshot: str | None = None,
+    settings: Any = None,
 ) -> list[dict[str, str]]:
     today = now_local()
     note = "今天是 %s 周%s。\n当前待办：\n%s" % (
@@ -369,9 +529,14 @@ def _messages(
     )
     if pending:
         note += "\n有待确认、还没执行的操作：" + pending
+    content = _SYSTEM + "\n\n" + note
+    # 语气三件套与跨会话记忆拼在同一条 system 后面：只能有一条 system，
+    # 第二条会让 qwen 系（本机 Ollama 兜底）直接 500。都没设置就一个字不加。
+    extra = [part for part in (_voice(settings), _memory_note(store)) if part]
+    if extra:
+        content += "\n\n" + "\n\n".join(extra)
     return [
-        {"role": "system", "content": _SYSTEM},
-        {"role": "system", "content": note},
+        {"role": "system", "content": content},
         *history,
         {"role": "user", "content": text},
     ]
@@ -449,8 +614,36 @@ def _parse(content: str) -> dict[str, Any]:
                 "say": str(payload.get("say") or "").strip(),
                 "calls": [_call_args(item) for item in calls if isinstance(item, dict)]
                 if isinstance(calls, list) else [],
+                "chips": _chips(payload.get("chips")),
             }
-    return {"say": text, "calls": []}
+    return {"say": text, "calls": [], "chips": []}
+
+
+# 气泡下面的快捷胶囊：label 按 12 字排的版，多了要截；最多 4 条，多了横着放不下。
+_CHIP_MAX = 4
+_CHIP_LABEL = 12
+
+
+def _chips(raw: Any) -> list[dict[str, str]]:
+    """模型给的 chips 只做形状规整，不补内容：没给就是空数组，绝不按关键词硬凑一条。
+
+    text 是点了以后等于用户自己说的那句话，缺了整条丢掉（点了没反应比不显示更糟）；
+    label 缺省用 text 兜底，超过 12 字截断。
+    """
+    if not isinstance(raw, list):
+        return []
+    chips: list[dict[str, str]] = []
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        text = " ".join(str(item.get("text") or "").split())
+        if not text:
+            continue
+        label = " ".join(str(item.get("label") or "").split()) or text
+        chips.append({"label": label[:_CHIP_LABEL], "text": text})
+        if len(chips) >= _CHIP_MAX:
+            break
+    return chips
 
 
 # 「明天」这类相对词由后端解析，不交给模型换算：查表加减天数而已，确定性的活不该赌模型；
@@ -458,7 +651,8 @@ def _parse(content: str) -> dict[str, Any]:
 _PLAN_DAY_WORDS = {"今天": 0, "今日": 0, "明天": 1, "明日": 1, "后天": 2}
 _PLAN_WEEKDAYS = {"一": 1, "二": 2, "三": 3, "四": 4, "五": 5, "六": 6, "日": 7, "天": 7}
 # 「下午」这类时段同样是查表：起点时刻是排程的输入，不该让模型自己换算。
-_PLAN_PARTS = {"上午": "08:00", "早上": "08:00", "下午": "13:30", "晚上": "18:30"}
+# 「中午」以前认不出，会落成「按上午 08:00 排」——用户说中午排的却是早上；饭点的事必须排到饭点。
+_PLAN_PARTS = {"上午": "08:00", "早上": "08:00", "中午": "11:30", "下午": "13:30", "晚上": "18:30"}
 
 
 def _plan_date(raw: Any) -> tuple[dt.date, str]:
@@ -616,8 +810,19 @@ def _run_call(
                 result = plan_route(call.get("points"), call.get("start"), pois=pois)
                 saving = ("和输入顺序一致，没有更顺的顺序" if result["saved_m"] == 0
                           else "比输入顺序少 %s 米" % result["saved_m"])
-                detail = "%s；直线估算 %s 米，步行约 %s 分钟，%s" % (
-                    "→".join(result["order"]), result["distance_m"], result["walk_minutes"], saving,
+                # 距离是什么算出来的照实说：登记道路 / 避让建筑水面的可通行路径 / 直线估算。
+                vias = {str(leg.get("via") or "") for leg in result["legs"]}
+                for known in (trips.VIA_ROAD, trips.VIA_PATH, trips.VIA_STRAIGHT):
+                    if known in vias:
+                        how = known
+                        break
+                else:
+                    how = trips.VIA_STRAIGHT
+                if len(vias) > 1:
+                    how = "按可通行路径（部分段直线估算）"
+                detail = "%s；%s %s 米，步行约 %s 分钟，%s" % (
+                    "→".join(result["order"]), how,
+                    result["distance_m"], result["walk_minutes"], saving,
                 )
             else:
                 result = poi_near(call.get("place"), call.get("radius_m"), pois=pois, tasks=store.list_tasks())
@@ -625,6 +830,125 @@ def _run_call(
                     result["place"], result["radius_m"], len(result["places"]), len(result["tasks"]),
                 )
             return {"ok": True, "changed": False, "detail": detail, "result": result}
+        if name == "remember":
+            session["pending"] = ""
+            text = " ".join(str(call.get("text") or "").strip().split())
+            if not text:
+                return {"ok": False, "changed": False, "ask": True, "detail": "要记的是哪句话？说一句。"}
+            item = store.remember(text, "user" if str(call.get("kind") or "user") == "user" else "auto")
+            return {
+                "ok": True,
+                "changed": True,
+                "detail": "记住了：%s" % item["text"],
+                "result": {"id": item["id"], "text": item["text"]},
+            }
+        if name == "forget":
+            session["pending"] = ""
+            memory_id = _as_int_id(call.get("id"))
+            want = " ".join(str(call.get("text") or "").strip().split())
+            if memory_id:
+                removed = store.forget(memory_id=memory_id)
+                if not removed:
+                    return {"ok": False, "changed": False, "ask": True, "detail": "记的事里没有第 %s 条" % memory_id}
+                return {"ok": True, "changed": True, "detail": "忘掉了第 %s 条" % memory_id}
+            if not want:
+                return {"ok": False, "changed": False, "ask": True, "detail": "要忘掉哪一条？说一句。"}
+            key = textnorm.key(want)
+            hits = [
+                item for item in store.memories(200)
+                if key and (key in textnorm.key(item["text"]) or textnorm.key(item["text"]) in key)
+            ]
+            if not hits:
+                return {"ok": False, "changed": False, "ask": True, "detail": "记的事里没有「%s」" % want}
+            if len(hits) > 1:
+                # 好几条都像：列出来问，不替用户挑一条删。
+                return {
+                    "ok": False,
+                    "changed": False,
+                    "ask": True,
+                    "detail": "记的事里有 %d 条像「%s」：%s。说清是哪一条，或给编号。" % (
+                        len(hits), want, "；".join("%s. %s" % (item["id"], item["text"]) for item in hits),
+                    ),
+                }
+            removed = store.forget(memory_id=hits[0]["id"])
+            if not removed:
+                return {"ok": False, "changed": False, "ask": True, "detail": "那条已经不在了"}
+            return {"ok": True, "changed": True, "detail": "忘掉了：%s" % hits[0]["text"]}
+        if name == "routine":
+            session["pending"] = ""
+            action = str(call.get("action") or "add").strip() or "add"
+            routines = routines_payload(settings)["routines"]
+            if action == "remove":
+                routine_id = str(call.get("id") or "").strip()
+                want = " ".join(str(call.get("title") or "").strip().split())
+                title = next((item["title"] for item in routines if item["id"] == routine_id), "")
+                if not routine_id:
+                    if not want:
+                        return {"ok": False, "changed": False, "ask": True, "detail": "要删哪一条？说个名字。"}
+                    hits = [
+                        item for item in routines
+                        if want in item["title"] or item["title"] in want
+                    ]
+                    if not hits:
+                        return {
+                            "ok": False,
+                            "changed": False,
+                            "ask": True,
+                            "detail": "常做事项里没有「%s」" % want,
+                        }
+                    if len(hits) > 1:
+                        return {
+                            "ok": False,
+                            "changed": False,
+                            "ask": True,
+                            "detail": "常做事项里有 %d 条像「%s」，说全一点" % (len(hits), want),
+                        }
+                    routine_id = hits[0]["id"]
+                    title = hits[0]["title"]
+                # 删不掉时 save_routines 抛的那句（没这一条）原样交回，不改写成成功。
+                save_routines(settings, {"action": "remove", "id": routine_id})
+                return {
+                    "ok": True,
+                    "changed": True,
+                    "detail": "常做事项里删掉了「%s」" % (title or routine_id),
+                }
+            title = " ".join(str(call.get("title") or call.get("summary") or "").strip().split())
+            # place 没给时拿 title 认地点（「去图书馆还书」这种自带楼名的照样能进）。
+            # 两个都认不出就把能选的地点报出来：模型看见候选才会追问一句去哪家，
+            # 而不是把「没认出地点」当最终回答吐给用户（11-23 实机就是这么卡的）。
+            pois = load_pois(getattr(settings, "data_dir", None))
+            place = str(call.get("place") or "").strip()
+            if title and not match_place(place or title, pois):
+                names = "、".join(
+                    str(item.get("name") or "") for item in pois
+                    if str(item.get("kind") or "") == "food" and item.get("name")
+                )
+                return {
+                    "ok": False,
+                    "changed": False,
+                    "ask": True,
+                    "detail": ("还差地点：%s，写其中一个" % names) if names else "还差地点：写个校园里的楼名再试",
+                }
+            # 模型经常漏填 minutes，而用户原话里往往写着「30 分钟」；漏填会退回默认 10 分钟，
+            # 行程就按 10 分钟排。能从原话里认出来就别问模型要。
+            minutes = call.get("minutes")
+            if not minutes:
+                said = re.search(r"(\d{1,3})\s*分钟", str(user_text or ""))
+                minutes = int(said.group(1)) if said else None
+            # 同一件事加第二遍由 save_routines 拒（写库那一处判重，HTTP 那条路一起受益），
+            # 这里不重复判一次：它抛的那句原样交回，模型就不会说「已加进」。
+            result = save_routines(settings, {
+                "action": "add",
+                "title": title,
+                "place": place,
+                "minutes": minutes,
+            })
+            saved = next((item for item in result["routines"] if item["title"] == title), {})
+            return {
+                "ok": True,
+                "changed": True,
+                "detail": "已加进常做事项：「%s」（%s）" % (title, saved.get("place") or title),
+            }
         if name == "create":
             session["pending"] = ""
             # 模型偶尔发裸 {"name":"create"}：摘要本来就该保留用户原话，空的时候退回原话当标题，
@@ -638,6 +962,14 @@ def _run_call(
                     "ok": False,
                     "changed": False,
                     "detail": "没记：这句话里没有要办的那件事的名字，说的是哪一件？说清我再记。",
+                }
+            # 模型偶尔拿 create 冒充 routine：「第一餐厅 吃饭」既进了常做事项又建了一条待办，
+            # 行程里就是同一栋楼两行。标题归一化后撞上常做事项就不建，让它回 routine。
+            if _same_as_routine(summary, routines_payload(settings)["routines"]):
+                return {
+                    "ok": False,
+                    "changed": False,
+                    "detail": "「%s」已经是常做事项了，不用再建一条待办" % summary,
                 }
             result = create_task(store, summary, _coerce_deadline(call.get("deadline")))
             return {"ok": True, "changed": True, "id": result.get("task_id"), "detail": "已新建「%s」" % result.get("summary")}
@@ -890,6 +1222,12 @@ def _title_from_user(title: str, user_text: str) -> bool:
     return any(name[i:i + 2] in text for i in range(max(1, len(name) - 1)))
 
 
+def _as_int_id(value: Any) -> int:
+    """工具参数里的编号：数字或数字串都收，别的当没给。"""
+    text = str(value if value is not None else "").strip()
+    return int(text) if text.isdigit() else 0
+
+
 def _resolve_for_place(store: Any, call: dict[str, Any]) -> tuple[int | None, str]:
     """set_place 定位待办：给了数字 id 就用它（已完成的不许标），否则按 title 在未完成任务里做包含匹配。
 
@@ -992,6 +1330,33 @@ def _asks_a_question(text: str) -> bool:
     return any(piece in text for piece in ("？", "?", "吗", "几件", "多少", "什么", "怎么", "哪", "几点"))
 
 
+def _remember_fact(raw: str, *, loose: bool = False) -> str:
+    """从用户原话里抠出「要记住的那件事」，不落库（落库在调用处，一处写）。
+
+    只做命令解析、不做理解：命中祈使词就取指令后面那截；loose 时（模型声称已记住、
+    却没调 remember）取整句——那句话本来就是用户交代的事。问句不是交代，一律不要。
+    """
+    text = " ".join(str(raw or "").split())
+    if not text or text.endswith(("？", "?")) or "吗" in text:
+        return ""
+    fact = ""
+    for cue in _REMEMBER_CUT:
+        index = text.find(cue)
+        if index >= 0:
+            fact = text[index + len(cue):]
+            break
+    else:
+        for cue in ("以后", "我习惯"):
+            index = text.find(cue)
+            if index >= 0:
+                fact = text[index + len(cue):]
+                break
+    if not fact and loose:
+        fact = text
+    fact = _REMEMBER_LEAD.sub("", fact.strip(" ：:，,。!！~～、")).strip()
+    return fact[:200] if len(fact) >= 2 else ""
+
+
 def _local_fallback(
     store: Any,
     settings: Any,
@@ -1000,34 +1365,49 @@ def _local_fallback(
     already_changed: bool,
     outcomes: list[dict[str, Any]],
 ) -> dict[str, Any]:
-    """模型通道不通时的本地兜底：提事就真落一条待办，查事就报本地数出来的件数。
+    """模型通道不通时的本地兜底：只做不靠模型推理的事，需要读懂一句话的一律不写库。
 
-    复用现有本地能力：`_PLAN` 词判「是在交代一件事」，`create_task` 落库，
-    `agent_brief` 数今天有几件。厂商原文一个字都不往外露。
+    11-23 实测：这条路径原来把「中午帮我安排一下，顺路的话给我排个路线」当成交代的事
+    落成待办（任务 14/15/16，行程里三行「没认出地点」）。现在只留三件本地做得完的：
+    排今天的行程、数件数、清掉做完的；create / rename / reschedule / routine add 这类
+    要先听懂话的一律不碰库。真实原因只进日志（`_post` 与 `_ask` 各一条），界面一个字不露。
     """
     step = {"kind": "fallback", "text": _LOCAL_STEP}
     if already_changed:
+        # 断线前那几跳工具已经真落了库：这一句得说实话，不能反过来说「什么都没改」。
         return {"say": _DOWN_DONE + (_say_from(outcomes) or "改动已生效"), "changed": True, "trace": [step]}
-    # 兜底时宁可多记一条（用户看得见、点得掉），也不假装回答；只有明显在问才走「数件数」。
-    if any(piece in raw for piece in _PLAN) or not _asks_a_question(raw):
-        deadline = _coerce_deadline(raw)
-        call: dict[str, Any] = {"name": "create"}
-        if parse_iso(deadline) is not None:
-            call["deadline"] = deadline
-        outcome = _run_call(store, settings, {}, call, allow_confirm=False, user_text=raw)
-        step["detail"] = outcome.get("detail") or ""
-        if outcome.get("changed"):
-            return {"say": _DOWN_WRITE + str(outcome.get("detail") or ""), "changed": True, "trace": [step]}
-        return {"say": _DOWN_WRITE.rstrip("：") + "这次没写进去：" + str(outcome.get("detail") or ""), "changed": False, "trace": [step]}
-    brief = agent_brief(store.list_tasks(), now=now_local())
-    step["detail"] = "今天 %s 件" % brief["count"]
-    return {"say": _DOWN_READ + str(brief.get("sentence") or ""), "changed": False, "trace": [step]}
+    if _wants_a_plan(raw):
+        outcome = _run_call(store, settings, {}, {"name": "day_plan"}, allow_confirm=False, user_text=raw)
+        step["detail"] = str(outcome.get("detail") or "")
+        return {"say": step["detail"] or _DOWN_MISS, "changed": False, "trace": [step]}
+    if _wants_finished_cleared(raw):
+        # 这句话本身就是确认：没有模型可以再问一遍，直接清做完的，没做完的不动。
+        outcome = _clear(store)
+        step["detail"] = str(outcome.get("detail") or "")
+        return {"say": step["detail"] or _DOWN_MISS, "changed": bool(outcome.get("changed")), "trace": [step]}
+    if _asks_a_question(raw):
+        brief = agent_brief(store.list_tasks(), now=now_local())
+        step["detail"] = "今天 %s 件" % brief["count"]
+        return {"say": _DOWN_READ + str(brief.get("sentence") or ""), "changed": False, "trace": [step]}
+    return {"say": _DOWN_MISS, "changed": False, "trace": [step]}
+
+
+def _wants_a_plan(text: str) -> bool:
+    return any(word in text for word in _PLAN_WORDS)
+
+
+def _wants_finished_cleared(text: str) -> bool:
+    """「把做完的清掉」这类：动作与对象都在字面上，不用模型也认得出来。"""
+    return any(word in text for word in _CLEAR_WORDS) and any(word in text for word in _FINISHED_WORDS)
 
 
 _RULE_STEP = "没有模型，这句按本地规则办的"
 _RULE_DUNNO = "这句我按本地规则读不懂；放一把钥匙到 llm.key 我就能懂"
 _WRITE_HEADS = ("记一件", "帮我记", "加一件", "记一下", "记上", "提醒我", "新建")
 _QUERY_HINTS = ("还有哪些", "有哪些", "几件", "有没有", "什么事", "清单")
+_PLAN_WORDS = ("几趟", "行程", "怎么安排", "怎么走", "顺路", "路线")
+_CLEAR_WORDS = ("清掉", "清除", "清理", "清一下", "清空")
+_FINISHED_WORDS = ("做完", "完成", "办完")
 
 
 def _match_task(rows: list[dict[str, Any]], fragment: str) -> tuple[dict[str, Any] | None, str]:
@@ -1072,7 +1452,7 @@ def _no_model_turn(
     head = next((item for item in _WRITE_HEADS if raw.startswith(item)), "")
     # 「立德楼附近有什么」「今天几趟路」这类问题不写库，但要真去调工具，别一句「读不懂」把人挡回去。
     near = re.match(r"^(.{2,12}?)(?:附近|周边|周围)(?:有(?:什么|啥|哪些)?|的(?:地点|地方))?[？?。!\s]*$", raw)
-    trip_ask = any(word in raw for word in ("几趟", "行程", "怎么安排", "怎么走", "顺路", "路线"))
+    trip_ask = _wants_a_plan(raw)
     if resched:
         task, error = _match_task(rows, resched.group(1))
         deadline = _coerce_deadline(resched.group(2))
@@ -1162,7 +1542,7 @@ def _no_model_turn(
         kept = _SESSIONS.setdefault(sid, local)
         kept["history"] = (history + [{"role": "user", "content": raw}, {"role": "assistant", "content": say}])[-_HISTORY * 2 :]
         kept["pending"] = ""
-    return {"ok": True, "fallback": True, "say": say, "changed": changed, "session_id": sid, "trace": trace}
+    return {"ok": True, "fallback": True, "say": say, "changed": changed, "session_id": sid, "trace": trace, "chips": []}
 
 
 def _with_advice(say: str, advice: str) -> str:
@@ -1217,6 +1597,7 @@ _HOP_LABELS = (
     ("poi_near", "看附近有什么"),
     ("here", "记下你在哪"),
     ("set_place", "给待办标地点"),
+    ("routine", "记一件常做的事"),
     ("create", "记一条待办"),
     ("rename", "改个标题"),
     ("reschedule", "换个时间"),

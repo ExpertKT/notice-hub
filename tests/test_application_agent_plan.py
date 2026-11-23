@@ -33,6 +33,8 @@ from noticehub.application.agent_plan import (  # noqa: E402
     optional_get,
     optional_post,
     parse_schedule_text,
+    poi_payload,
+    routine_key,
     save_here,
     save_plan_order,
     save_poi,
@@ -614,6 +616,28 @@ class TodayPlanOrderTest(unittest.TestCase):
             self.assertEqual(len(plan["trips"]), 1)
             self.assertEqual([stop["title"] for stop in plan["trips"][0]["stops"]], ["吃饭", "还书"])
 
+    def test_duplicate_routines_collapse_to_one_stop(self) -> None:
+        """历史数据里同一件事存了两条（归一化后同名的）：排程只出一站，并在 warnings 里说明。
+
+        11-23 实机：`第一餐厅 吃饭`、`第一餐厅吃饭`、`中午去第一餐厅买饭` 三条并存，
+        生活区那趟就成了同一栋楼三站、待 90 分钟，其中两站还是 degraded 直线。
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = SimpleNamespace(data_dir=Path(tmp))
+            (Path(tmp) / "campus_routines.json").write_text(
+                json.dumps({"routines": [
+                    {"id": "r1", "title": "第一餐厅 吃饭", "place": "第一餐厅", "minutes": 30},
+                    {"id": "r2", "title": "第一餐厅吃饭", "place": "第一餐厅", "minutes": 30},
+                    {"id": "r3", "title": "中午去第一餐厅买饭", "place": "第一餐厅", "minutes": 20},
+                ]}, ensure_ascii=False),
+                encoding="utf-8",
+            )
+            plan = today_plan(_Store([]), settings)
+            titles = [stop["title"] for trip in plan["trips"] for stop in trip["stops"]]
+            # 前两条归一化后同名（只差一个空格），压成一条；第三条是另一句话，按规则不合并。
+            self.assertEqual(sorted(titles), sorted(["第一餐厅 吃饭", "中午去第一餐厅买饭"]))
+            self.assertIn("跳过 1 条重复的常做事项", plan["warnings"])
+
     def test_order_belongs_to_its_own_day(self) -> None:
         """手排是按天的：给明天排的顺序不许改今天的走法。"""
         with tempfile.TemporaryDirectory() as tmp:
@@ -698,6 +722,25 @@ class PoiOverrideTest(unittest.TestCase):
             plan = today_plan(_Store([]), SimpleNamespace(data_dir=Path(tmp)))
         self.assertIn("图书馆", names)
         self.assertIn("pois", plan)  # 坏 override 没拖垮排程，plan 照常算出来。
+
+    def test_zone_is_picked_and_unknown_zone_is_refused(self) -> None:
+        """设置页要能填片区：选三个片区之一就落那一片，不填仍单开一趟，
+        乱填（前端不该发出来的值）直接拒，不许悄悄改成别的片区。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = SimpleNamespace(data_dir=Path(tmp))
+            saved = save_poi(settings, {"action": "add", "name": "我的实验室",
+                                        "x": 420.0, "y": 700.0, "zone": "教学区"})
+            plain = save_poi(settings, {"action": "add", "name": "快递自提点",
+                                        "x": 120.0, "y": 300.0})
+            with self.assertRaises(ValueError) as caught:
+                save_poi(settings, {"action": "add", "name": "实验区小屋",
+                                    "x": 200.0, "y": 400.0, "zone": "实验区"})
+            pois = {item["id"]: item for item in load_pois(tmp)}
+        self.assertEqual(saved["poi"]["zone"], "教学区")
+        self.assertEqual(plain["poi"]["zone"], "自定义")
+        self.assertEqual(pois["custom_1"]["zone"], "教学区")
+        self.assertIn("片区只能是", str(caught.exception))
+        self.assertNotIn("实验区小屋", [p["name"] for p in pois.values()])
 
     def test_rename_rules(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -916,6 +959,106 @@ class CampusPoiTest(unittest.TestCase):
             self.assertTrue(conf["baidu"]["enabled"])
             self.assertEqual(conf["baidu"]["key"], "abc")
             self.assertFalse(conf["amap"]["enabled"])
+
+
+class PoiPayloadTest(unittest.TestCase):
+    """`GET /api/agent/campus/poi` 吐给外面的那份：内置 + 自建，带平面到经纬度的换算。"""
+
+    def test_lists_builtin_then_custom_with_projection(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = SimpleNamespace(data_dir=Path(tmp))
+            builtin = poi_payload(settings)
+            self.assertTrue(builtin["ok"])
+            self.assertEqual(builtin["count"], len(builtin["pois"]))
+            self.assertEqual(builtin["count"], len(load_pois(tmp)))
+            self.assertEqual(builtin["custom"], 0)
+            self.assertIn("projection", builtin)
+            self.assertTrue(all(poi.get("name") for poi in builtin["pois"]))
+
+            save_poi(settings, {"action": "add", "name": "实验楼东门", "x": 420.0, "y": 700.0})
+            after = poi_payload(settings)
+            # 加一处自建点，count 和 custom 都得跟着走：只涨一个不改另一个就是漏了标记。
+            self.assertEqual(after["count"], builtin["count"] + 1)
+            self.assertEqual(after["custom"], 1)
+            self.assertIn("实验楼东门", [poi["name"] for poi in after["pois"]])
+
+            save_poi(settings, {"action": "hide", "id": "custom_1"})
+            # 隐藏的点不进表——地图和排程都不该再看见它。
+            self.assertEqual(poi_payload(settings)["count"], builtin["count"])
+
+    def test_reads_without_writing_anything(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = SimpleNamespace(data_dir=Path(tmp))
+            before = sorted(p.name for p in Path(tmp).iterdir())
+            poi_payload(settings)
+            self.assertEqual(before, sorted(p.name for p in Path(tmp).iterdir()))
+
+
+class RoutineKeyTest(unittest.TestCase):
+    """常做事项的比对键：空白、标点、大小写不算差异。"""
+
+    def test_ignores_spacing_and_punctuation(self) -> None:
+        self.assertEqual(routine_key("一食堂 吃饭"), routine_key("一食堂吃饭"))
+        self.assertEqual(routine_key("一食堂，吃饭"), routine_key("一食堂吃饭"))
+        self.assertEqual(routine_key("A-1楼 302"), routine_key("a1楼302"))
+
+    def test_empty_is_empty(self) -> None:
+        self.assertEqual(routine_key(""), "")
+        self.assertEqual(routine_key(None), "")
+        self.assertEqual(routine_key("   "), "")
+
+
+class PoiIdTest(unittest.TestCase):
+    """自建点的 id：前端给了就用，不合规矩就拒；删一个不存在的 id 不许说成「内置地点」。"""
+
+    def test_caller_supplied_id_is_used_and_manageable(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = SimpleNamespace(data_dir=Path(tmp))
+            builtin = len(poi_payload(settings)["pois"])
+            saved = save_poi(settings, {"action": "add", "id": "lab_east", "name": "实验楼东门",
+                                        "x": 420.0, "y": 700.0})
+            self.assertEqual(saved["poi"]["id"], "lab_east")
+
+            save_poi(settings, {"action": "hide", "id": "lab_east"})
+            self.assertEqual(len(poi_payload(settings)["pois"]), builtin)
+            save_poi(settings, {"action": "unhide", "id": "lab_east"})
+            save_poi(settings, {"action": "edit", "id": "lab_east", "name": "实验楼东门（新）"})
+            self.assertIn("实验楼东门（新）", [p["name"] for p in poi_payload(settings)["pois"]])
+
+            removed = save_poi(settings, {"action": "remove", "id": "lab_east"})
+            self.assertEqual(removed["count"], builtin)
+
+    def test_duplicate_and_builtin_ids_are_refused(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = SimpleNamespace(data_dir=Path(tmp))
+            save_poi(settings, {"action": "add", "id": "lab_east", "name": "实验楼东门",
+                                "x": 420.0, "y": 700.0})
+            with self.assertRaises(ValueError) as caught:
+                save_poi(settings, {"action": "add", "id": "lab_east", "name": "实验楼西门",
+                                    "x": 100.0, "y": 200.0})
+            self.assertIn("已经有一处 id 是", str(caught.exception))
+            # 内置编号不能被自建点遮住：遮了之后 load_pois 里会出现两条同名不同源的 library。
+            with self.assertRaises(ValueError) as caught:
+                save_poi(settings, {"action": "add", "id": "library", "name": "我的图书馆",
+                                    "x": 100.0, "y": 200.0})
+            self.assertIn("内置地点的编号", str(caught.exception))
+
+    def test_id_charset_and_length_are_checked(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = SimpleNamespace(data_dir=Path(tmp))
+            for bad in ("lab east", "实验楼", "lab/east", "x" * 41):
+                with self.assertRaises(ValueError) as caught:
+                    save_poi(settings, {"action": "add", "id": bad, "name": "随便",
+                                        "x": 100.0, "y": 200.0})
+                self.assertIn("id 只能用", str(caught.exception))
+
+    def test_remove_unknown_id_does_not_claim_it_is_builtin(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = SimpleNamespace(data_dir=Path(tmp))
+            with self.assertRaises(ValueError) as caught:
+                save_poi(settings, {"action": "remove", "id": "no_such_place"})
+            self.assertIn("没找到这个地点", str(caught.exception))
+            self.assertNotIn("内置地点", str(caught.exception))
 
 
 if __name__ == "__main__":

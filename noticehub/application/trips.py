@@ -15,7 +15,7 @@ import math
 from typing import Any, Iterable, Sequence
 
 from noticehub.application.campus import match_place, route_room
-from noticehub.application.campus_roads import road_leg
+from noticehub.application.campus_roads import _polyline_length, road_leg
 
 WALK_M_PER_MIN = 70.0      # 含进楼、找教室、等电梯，比纯步行速度略保守
 DWELL_MIN = 10             # 每件事在楼里停留的默认分钟数
@@ -77,6 +77,55 @@ def _xy(place: dict[str, Any] | None) -> tuple[float, float] | tuple[()]:
     if "x" not in place or "y" not in place:
         return ()
     return (float(place["x"]), float(place["y"]))
+
+
+# 超过这些站就不给每段跑路网 A*，整趟按直线——行程面板和路线工具共用这一条门槛，
+# 不然一趟十几站时面板按折线、聊天按直线，同一个行程两个数。
+MAX_ROUTED_STOPS = 13
+
+# 一段腿的距离是哪来的。地图路层里登记的道路很少，多数腿是格子避让建筑水面绕出来的，
+# 所以「沿校园道路」只在真走登记道路时说，其余按实际说，别一律叫路网。
+VIA_ROAD = "沿校园道路"
+VIA_PATH = "沿可通行路径（避让建筑与水面）"
+VIA_STRAIGHT = "直线估算"
+
+
+def walked(
+    one: dict[str, Any],
+    two: dict[str, Any],
+    *,
+    can_route: bool = True,
+    cache: dict[tuple[str, str], tuple[float, dict[str, Any] | None]] | None = None,
+) -> tuple[float, dict[str, Any] | None]:
+    """这一腿走起来有多远：接上路网按折线长度，接不上才按直线。
+
+    路线工具和行程面板都走这一个函数——地图画的是折线，数字就得是那条折线的长度，
+    否则同一对楼在聊天里和面板上是两个数。cache 用来让同一对点只算一次。
+    """
+    key = (str(one.get("id") or ""), str(two.get("id") or ""))
+    if cache is not None and key in cache:
+        return cache[key]
+    crow = _distance(one, two)
+    road = None
+    metres = crow
+    if can_route:
+        detail: list[dict[str, Any]] = []
+        road = road_leg(_xy(one), _xy(two), detail)
+        path = road.get("path") or []
+        if not road["degraded"] and len(path) >= 2:
+            metres = _polyline_length(path)
+        # 说清这段距离是哪来的：登记道路、避让建筑水面的格子路、还是只能按直线估。
+        # 地图上的路层里 pedestrian 只有 1 条，多数腿其实是格子绕出来的——不能一律说「路网」。
+        if road["degraded"] or len(path) < 2:
+            road["via"] = VIA_STRAIGHT
+        elif road.get("mode") == "graph":
+            road["via"] = VIA_ROAD
+        else:
+            road["via"] = VIA_PATH
+    answer = (metres, road)
+    if cache is not None:
+        cache[key] = answer
+    return answer
 
 
 def free_windows(
@@ -316,12 +365,19 @@ def _build_trip(
     overflow: list[dict[str, Any]] = []
     warnings: list[str] = []
     limit = limit_minutes
+    # 同一对楼只量一次：走的距离和画给地图的折线出自同一个结果，不会两个数打架。
+    legs: dict[tuple[str, str], tuple[float, dict[str, Any] | None]] = {}
+    can_route = len(ordered) <= MAX_ROUTED_STOPS
 
     for stop in ordered:
+        road = None
         if cursor_place is not None:
-            metres = _distance(cursor_place, stop["place"])
+            metres, road = walked(cursor_place, stop["place"], can_route=can_route, cache=legs)
             walk_total += metres
             cursor += _walk_minutes(metres, speed)
+        else:
+            # 还没确定从哪出发：这腿没有起点，照旧让画线那边报缺起点，距离不计。
+            road = road_leg(_xy(cursor_place), _xy(stop["place"]))
         dwell = int(stop.get("minutes") or DWELL_MIN)
         open_window = _poi_open(stop["place"])
         arrives_minutes = cursor
@@ -350,7 +406,7 @@ def _build_trip(
                 "minutes": dwell,
                 "why": _why(stop, cursor_place, origin, first=not placed),
                 # 这一站从上一站怎么走过来：接上路网给折线，接不上就直说按直线示意。
-                "road": road_leg(_xy(cursor_place), _xy(stop["place"])),
+                "road": road,
             }
         )
         cursor = leave

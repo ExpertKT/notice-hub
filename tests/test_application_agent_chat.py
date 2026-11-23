@@ -14,18 +14,23 @@ from unittest.mock import patch
 
 from noticehub.application.agent_chat import (
     AGENT_CHAT_PATH,
+    _HISTORY,
     _SYSTEM,
     _coerce_deadline,
+    _messages,
     chat_history,
     chat_ready,
     chat_turn,
+    memory_payload,
     optional_get,
     optional_post,
     reset_sessions,
 )
+from noticehub.application.agent_plan import load_routines
 from noticehub.application.trips import WALK_M_PER_MIN
 from noticehub.infrastructure.sqlite.store import Store
 from noticehub.routes import POST_ROUTES
+from noticehub.summarizer import CATEGORY_LABELS
 from noticehub.timeutil import now_local
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -44,8 +49,11 @@ class _Settings:
             setattr(self, key, value)
 
 
-def _reply(say, calls=None):
-    return json.dumps({"say": say, "calls": calls or []}, ensure_ascii=False)
+def _reply(say, calls=None, chips=None):
+    payload = {"say": say, "calls": calls or []}
+    if chips is not None:
+        payload["chips"] = chips
+    return json.dumps(payload, ensure_ascii=False)
 
 
 class AgentChatTurnTest(unittest.TestCase):
@@ -102,7 +110,7 @@ class AgentChatTurnTest(unittest.TestCase):
                 self.assertEqual(outcomes[0]['result']['tasks'][0]['task_id'], task_id)
                 self.assertEqual(outcomes[1]['result']['saved_m'], 300)
                 return _reply('')  # 模型没总结时仍保留工具结论
-            self.assertIn('起点楼', messages[1]['content'])
+            self.assertIn('起点楼', messages[0]['content'])  # 地点表并在那条唯一的 system 里
             self.assertIn('plan_route', messages[0]['content'])
             return _reply('算一下', calls)
         result = chat_turn(self.store, self.settings, 'session1234', '第三件事顺路吗', poster=poster)
@@ -646,6 +654,24 @@ class AgentChatTurnTest(unittest.TestCase):
         self.assertIn("summary 保留用户原话里的地点和钟点", _SYSTEM)
         self.assertIn("能不能排进行程，靠的就是这几个字", _SYSTEM)
 
+    def test_ignoring_wording_is_ruled_a_dismiss_not_a_delete(self) -> None:
+        # 「跟我没关系」「不是我的」在手工建的单上会被模型判成 delete（实测 3 轮里 2 轮）；
+        # 真删有二次确认挡着不丢数据，所以只在 prompt 里把口径写死，不在代码里加关键词表。
+        # 只锁「dismiss」不够——有人把这句改成「跟删除也差不多」照样绿，所以「不是删除（delete）」必须一起锁。
+        self.assertIn(
+            "用户说「跟我没关系」「不是我的」「不用管这件」「不用管了」「不办了」「划掉吧」「不用提醒我这条」，都是这件不做了",
+            _SYSTEM,
+        )
+        self.assertIn("用 dismiss，不要当成 done（做完了），也不要 delete", _SYSTEM)
+        self.assertIn("delete 只在用户明说要删掉这一件时用", _SYSTEM)
+
+    def test_crossing_out_is_not_done(self) -> None:
+        # 「划掉吧」实测被判成 done×3——用户会以为没干的事被记成干完了。
+        # 两件事必须一起锁：这群话都归 dismiss，且明确不许落成 done。
+        self.assertIn("「划掉吧」", _SYSTEM)
+        self.assertIn("都是这件不做了：用 dismiss", _SYSTEM)
+        self.assertIn("不要当成 done（做完了）", _SYSTEM)
+
     def test_the_same_call_is_not_run_twice_in_one_turn(self) -> None:        # 本机模型会把上一跳那件事又说一遍；照单执行就是重复建单
         same = _reply("好的，已添加待办。", [{"name": "create", "summary": "去西门打印店取材料", "deadline": "明天上午"}])
         replies = [same, same]
@@ -722,13 +748,18 @@ class AgentChatTurnTest(unittest.TestCase):
         self.assertNotIn("已记", result["say"])
         self.assertIn("没有标题里含", result["say"])
 
-    def test_model_failure_falls_back_to_local_rules(self) -> None:
-        """模型通道挂了（401／超时／返回乱码）：说人话、真落待办，不端厂商原文。"""
+    def test_model_failure_writes_nothing_and_says_so(self) -> None:
+        """模型通道挂了（401／402／超时／返回乱码）：不许写库，也不许把怎么挂的讲给用户听。
+
+        11-23 实测：DeepSeek 余额 402 期间这条路径把「中午帮我安排一下，顺路的话给我排个路线」
+        连建三条同名待办（14/15/16），行程里三行「没认出地点」。现在这句话只能走本地能做完的部分。
+        """
         failures = {
             "401": RuntimeError(
                 "模型请求失败：HTTP 401：Incorrect API key provided. For details, see: "
                 "https://help.aliyun.com/zh/model-studio/error-code#apikey-error"
             ),
+            "402": RuntimeError("模型请求失败：HTTP 402：Insufficient balance"),
             "timeout": RuntimeError("模型太慢，这一轮没等到回应：timed out"),
             "garbage": RuntimeError("模型接口返回结构不认识"),
         }
@@ -737,20 +768,71 @@ class AgentChatTurnTest(unittest.TestCase):
                 def boom(messages, error=error):
                     raise error
 
+                before = self.store.list_tasks()
                 result = chat_turn(
-                    self.store, self.settings, "session" + name, "3号楼405交实验报告", poster=boom
+                    self.store, self.settings, "session" + name, "把「交实验报告」改到明天下午三点", poster=boom
                 )
                 self.assertTrue(result["ok"])
                 self.assertTrue(result["fallback"])
-                self.assertTrue(result["changed"], "兜底也得真落一条待办")
-                for word in ("HTTP", "401", "http", "Incorrect", "aliyun"):
-                    self.assertNotIn(word, result["say"])
+                self.assertFalse(result["changed"], "兜底这条路不许替用户动数据")
                 self.assertEqual(
-                    [task["summary"] for task in self.store.list_tasks()][-1], "3号楼405交实验报告"
+                    [task["summary"] for task in self.store.list_tasks()],
+                    [task["summary"] for task in before],
+                    "模型不可用时不create、不reschedule、不routine add",
                 )
-                self.assertTrue(
-                    any("本地兜底" in str(item.get("text") or "") for item in result["trace"])
-                )
+                # 用户看到的只能是「这件事没接住」，不许出现任何通道/厂商字样。
+                for word in ("模型", "连不上", "接口", "超时", "402", "401", "HTTP", "Incorrect", "aliyun"):
+                    self.assertNotIn(word, result["say"])
+                    for step in result["trace"]:
+                        self.assertNotIn(word, str(step.get("text") or ""))
+                        self.assertNotIn(word, str(step.get("detail") or ""))
+                steps = [item for item in result["trace"] if item["kind"] == "fallback"]
+                self.assertEqual(len(steps), 1)
+
+    def test_model_failure_still_plans_the_day_by_local_rules(self) -> None:
+        """排行程不靠模型推理：模型挂了也照常排出今天的行程，只读不写。
+
+        这句话就是 11-23 实机上被建成三条垃圾待办的那句——现在它只该排出行程。
+        """
+        self.store.upsert_task(
+            task_key="manual:report", summary="图书馆交班会材料", source="manual", status="open",
+        )
+
+        def boom(messages):
+            raise RuntimeError("模型请求失败：HTTP 402：Insufficient balance")
+
+        with patch("noticehub.application.agent_chat.now_local", return_value=dt.datetime(2026, 11, 17, 9, 0)):
+            result = chat_turn(
+                self.store, self.settings, "sessionplan1", "中午帮我安排一下，顺路的话给我排个路线", poster=boom
+            )
+        self.assertTrue(result["fallback"])
+        self.assertFalse(result["changed"], "只读的排程不许改任何数据")
+        self.assertIn("行程", result["say"], result["say"])
+        self.assertIn("趟", result["say"], result["say"])
+        for word in ("模型", "连不上", "超时", "402"):
+            self.assertNotIn(word, result["say"])
+        # 排出的是真行程：那句原话一条待办都没多建。
+        self.assertEqual([task["summary"] for task in self.store.list_tasks()], ["图书馆交班会材料"])
+
+    def test_model_failure_still_clears_finished_tasks(self) -> None:
+        """「把做完的清掉」字面上就够清楚：模型挂了也该真清掉，并说清清了几条。"""
+        self.store.upsert_task(
+            task_key="manual:done", summary="交实验报告", source="manual", status="done",
+        )
+        self.store.upsert_task(
+            task_key="manual:open", summary="取快递", source="manual", status="open",
+        )
+
+        def boom(messages):
+            raise RuntimeError("模型请求失败：HTTP 402：Insufficient balance")
+
+        result = chat_turn(self.store, self.settings, "sessionclear1", "把做完的清掉", poster=boom)
+        self.assertTrue(result["fallback"])
+        left = [task["summary"] for task in self.store.list_tasks()]
+        self.assertNotIn("交实验报告", left, "做完的那条要真被清掉")
+        self.assertIn("取快递", left, "没做完的不许跟着消失")
+        for word in ("模型", "连不上", "超时", "402"):
+            self.assertNotIn(word, result["say"])
 
     def test_model_failure_answers_counts_from_local_data(self) -> None:
         """问句走「数件数」，不硬造一条待办。"""
@@ -1261,6 +1343,265 @@ class SetPlaceToolTest(unittest.TestCase):
         self.assertFalse(result["changed"])
 
 
+class ChipsTest(unittest.TestCase):
+    """气泡下面的快捷胶囊：透传模型给的结构化 chips，只规整形状，不按关键词硬凑。"""
+
+    def setUp(self) -> None:
+        reset_sessions()
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.store = Store(Path(self.tmp.name) / "chips.sqlite3")
+        self.settings = _Settings(dashscope_api_key="sk-test")
+        self.settings.data_dir = self.tmp.name
+
+    def _turn(self, chips, say="饭点到了，要不要顺路把饭吃了？"):
+        def poster(messages):
+            if messages[-1]["content"].startswith("工具结果："):
+                return _reply("")
+            return _reply(say, [], chips=chips)
+
+        return chat_turn(self.store, self.settings, "sesschips", "中午怎么安排", poster=poster)
+
+    def test_model_chips_come_out_unchanged(self) -> None:
+        result = self._turn([{"label": "第一餐厅 吃饭", "text": "把第一餐厅吃饭记成常做事项"}])
+        self.assertEqual(result["chips"], [{"label": "第一餐厅 吃饭", "text": "把第一餐厅吃饭记成常做事项"}])
+
+    def test_chips_are_capped_and_the_label_falls_back_to_the_text(self) -> None:
+        """5 条只留 4 条；没 label 的用 text 顶上；超过 12 字的 label 截断。"""
+        result = self._turn([
+            {"text": "把第一餐厅吃饭记成常做事项"},
+            {"label": "这是一个特别特别长的胶囊标签", "text": "改到明天"},
+            {"label": "b", "text": "b"}, {"label": "c", "text": "c"}, {"label": "d", "text": "d"},
+        ])
+        chips = result["chips"]
+        self.assertEqual(len(chips), 4)
+        self.assertEqual(chips[0]["label"], "把第一餐厅吃饭记成常做事项"[:12])
+        self.assertEqual(chips[1]["label"], "这是一个特别特别长的胶囊标签"[:12])
+        # text 是点了以后等于用户说的那句，一个字都不许改。
+        self.assertEqual(chips[1]["text"], "改到明天")
+
+    def test_no_chips_is_an_empty_list_not_none(self) -> None:
+        """模型没给 chips：回 []，别让前端拿 None 判空。"""
+        result = self._turn(None, say="今天两件，先去图书馆。")
+        self.assertEqual(result["chips"], [])
+
+
+class SingleSystemMessageTest(unittest.TestCase):
+    """发给模型的消息只能有一条 system，而且在最前面。
+
+    本机 Ollama 兜底时跑的是 qwen 系模板，两条 system 直接 HTTP 500
+    （"System message must be at the beginning"）；DeepSeek 能忍，所以这个错只在
+    断网/没钱切本机时才炸。日期和待办那份 note 并进 _SYSTEM，不再单开一条。
+    """
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.store = Store(Path(self.tmp.name) / "sys.sqlite3")
+
+    def test_only_one_system_message_and_it_comes_first(self) -> None:
+        messages = _messages(self.store, [{"role": "user", "content": "上一句"}], "这一句", "")
+        roles = [m["role"] for m in messages]
+        self.assertEqual(roles.count("system"), 1)
+        self.assertEqual(roles[0], "system")
+        self.assertEqual(roles[-1], "user")
+        self.assertEqual(messages[-1]["content"], "这一句")
+        # 待办与日期那份 note 还在，只是折进了同一条 system。
+        self.assertIn("今天是", messages[0]["content"])
+        self.assertIn(_SYSTEM.strip()[:20], messages[0]["content"])
+
+    def test_pending_note_also_folds_into_the_single_system(self) -> None:
+        messages = _messages(self.store, [], "好", "删除 3 号待办")
+        self.assertEqual([m["role"] for m in messages], ["system", "user"])
+        self.assertIn("删除 3 号待办", messages[0]["content"])
+
+
+class RoutineToolTest(unittest.TestCase):
+    """routine：常做事项只能落在 campus_routines.json；认不出地点一个字都不写。
+
+    用户 11-23 在 8901 上说「加一件常做的事情：食堂买饭」，得到的是「没有这个能力」+
+    一件挂着「通知」标签的普通待办。这里锁三件事：常做事项真的写进去、认不出地点就拒绝、
+    agent 新建的待办标签是「待办」不是「通知」。
+    """
+
+    def setUp(self) -> None:
+        reset_sessions()
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.store = Store(Path(self.tmp.name) / "routine.sqlite3")
+        self.settings = _Settings(dashscope_api_key="sk-test")
+        self.settings.data_dir = self.tmp.name
+
+    def _turn(self, session, message, calls):
+        def poster(messages):
+            if messages[-1]["content"].startswith("工具结果："):
+                return _reply("")
+            return _reply("", calls)
+
+        return chat_turn(self.store, self.settings, session, message, poster=poster)
+
+    def _call(self, result):
+        return [row for row in result["trace"] if row["kind"] == "call"][0]
+
+    def test_add_writes_the_routine_file(self) -> None:
+        """加一条常做事项：文件里有这条、地点认成楼名，待办表里一件都不许多。"""
+        result = self._turn(
+            "sessroutine1", "加一件常做的事：食堂买饭",
+            [dict(name="routine", action="add", title="食堂买饭", place="第一餐厅")],
+        )
+        call = self._call(result)
+        self.assertEqual(call["tool"], "routine")
+        self.assertTrue(call["ok"], call["detail"])
+        self.assertIn("食堂买饭", call["detail"])
+        self.assertIn("第一餐厅", call["detail"])
+        self.assertTrue(result["changed"])
+        routines = load_routines(self.tmp.name)
+        self.assertEqual([item["title"] for item in routines], ["食堂买饭"])
+        self.assertEqual(routines[0]["place"], "第一餐厅")
+        # 常做事项不是待办：不许在待办表里留下任何一行。
+        self.assertEqual(self.store.list_tasks(), [])
+
+    def test_minutes_come_from_the_user_words_when_the_model_omits_them(self) -> None:
+        """模型漏填 minutes 时按原话里的「30 分钟」算：漏填会退回默认 10 分钟，行程就排短了。"""
+        result = self._turn(
+            "sessroutine8", "记一件常做的事：第一餐厅吃饭，30 分钟",
+            [dict(name="routine", action="add", title="第一餐厅吃饭，30 分钟", place="第一餐厅")],
+        )
+        self.assertTrue(self._call(result)["ok"], self._call(result)["detail"])
+        routines = load_routines(self.tmp.name)
+        self.assertEqual([item["minutes"] for item in routines], [30])
+
+    def test_adding_the_same_thing_twice_keeps_one(self) -> None:
+        """同一栋楼的同一件事加第二遍：库里只有一条，这一次是拒绝，不许报「已加进」。
+
+        11-23 实机就是这样攒出三条第一餐厅的常做事项，行程里同一栋楼三站、待了 90 分钟。
+        """
+        first = self._turn(
+            "sessroutine_dup", "记一件常做的事：第一餐厅吃饭，30 分钟",
+            [dict(name="routine", action="add", title="第一餐厅 吃饭", place="第一餐厅", minutes=30)],
+        )
+        self.assertTrue(self._call(first)["ok"], self._call(first)["detail"])
+        # 空白不同、全角半角不同都算同一件事。
+        second = self._turn(
+            "sessroutine_dup", "再把第一餐厅吃饭记成常做事项",
+            [dict(name="routine", action="add", title="第一餐厅吃饭", place="第一餐厅")],
+        )
+        call = self._call(second)
+        self.assertFalse(call["ok"], call["detail"])
+        self.assertIn("已经在常做事项里了", call["detail"])
+        self.assertFalse(second["changed"])
+        self.assertEqual([item["title"] for item in load_routines(self.tmp.name)], ["第一餐厅 吃饭"])
+        # 时长不一样也不许悄悄加第二条：说清现在记的是多少，给一条能走的路（先删再加）。
+        third = self._turn(
+            "sessroutine_dup", "第一餐厅吃饭改成 20 分钟",
+            [dict(name="routine", action="add", title="第一餐厅吃饭", place="第一餐厅", minutes=20)],
+        )
+        call = self._call(third)
+        self.assertFalse(call["ok"])
+        self.assertIn("30 分钟", call["detail"])
+        self.assertIn("先删掉再加", call["detail"])
+        self.assertEqual(len(load_routines(self.tmp.name)), 1)
+
+    def test_unknown_place_refuses_and_leaves_the_file_alone(self) -> None:
+        """地点认不出：交回能选的地点，文件不生成，库里一个字节都不动。"""
+        result = self._turn(
+            "sessroutine2", "加一件常做的事：去火星取快递",
+            [dict(name="routine", action="add", title="去火星取快递", place="火星")],
+        )
+        call = self._call(result)
+        self.assertEqual(call["tool"], "routine")
+        self.assertFalse(call["ok"])
+        self.assertIn("还差地点", call["detail"])
+        self.assertIn("第一餐厅", call["detail"])
+        self.assertIn("第二餐厅", call["detail"])
+        self.assertFalse(result["changed"])
+        self.assertEqual(load_routines(self.tmp.name), [])
+        self.assertFalse((Path(self.tmp.name) / "campus_routines.json").exists())
+
+    def test_missing_place_offers_the_canteens(self) -> None:
+        """用户只说「食堂买饭」、模型没给 place：报出两家餐厅让人追问，不许静默失败。
+
+        11-23 实机原话「帮我记一件常做的事：中午去食堂买饭，大概 20 分钟」就是这么卡住的：
+        「食堂」本身不是任何一处的别名（campus.py:58/59 只有一食堂/第一食堂），
+        所以必须把候选说出来，模型才有东西可追问。
+        """
+        result = self._turn(
+            "sessroutine4", "帮我记一件常做的事：中午去食堂买饭，大概 20 分钟",
+            [dict(name="routine", action="add", title="中午去食堂买饭，大概 20 分钟")],
+        )
+        call = self._call(result)
+        self.assertFalse(call["ok"])
+        self.assertIn("还差地点", call["detail"])
+        self.assertIn("第一餐厅", call["detail"])
+        self.assertIn("第二餐厅", call["detail"])
+        self.assertFalse(result["changed"])
+        self.assertEqual(load_routines(self.tmp.name), [])
+
+    def test_title_carries_the_place_when_nobody_names_it(self) -> None:
+        """没人给 place、但标题里就有楼名：照样写进去，不许多问一句。"""
+        result = self._turn(
+            "sessroutine5", "加一件常做的事：去图书馆还书",
+            [dict(name="routine", action="add", title="去图书馆还书")],
+        )
+        call = self._call(result)
+        self.assertTrue(call["ok"], call["detail"])
+        routines = load_routines(self.tmp.name)
+        self.assertEqual([item["title"] for item in routines], ["去图书馆还书"])
+        self.assertEqual(routines[0]["place"], "图书馆")
+
+    def test_model_asks_back_instead_of_echoing_the_tool_error(self) -> None:
+        """模型看见候选后自己追问一句：气泡留的是那句问话，不是「还差地点…」原文。
+
+        11-23 实机的毛病就是这里——工具一拒绝，模型的句子被 detail 顶掉，
+        用户只看到「没认出地点」，既没办成也没人问他去哪家。
+        """
+        def poster(messages):
+            if messages[-1]["content"].startswith("工具结果："):
+                return _reply("去第一餐厅还是第二餐厅？")
+            return _reply("", [dict(name="routine", action="add", title="中午去食堂买饭")])
+
+        result = chat_turn(
+            self.store, self.settings, "sessroutine6",
+            "帮我记一件常做的事：中午去食堂买饭，大概 20 分钟", poster=poster,
+        )
+        self.assertEqual(result["say"], "去第一餐厅还是第二餐厅？")
+        self.assertFalse(result["changed"])
+        calls = [row for row in result["trace"] if row["kind"] == "call"]
+        self.assertEqual(len(calls), 1)
+        self.assertFalse(calls[0]["ok"])
+        self.assertIn("还差地点", calls[0]["detail"])
+        self.assertEqual(load_routines(self.tmp.name), [])
+
+    def test_create_refuses_a_title_that_is_already_a_routine(self) -> None:
+        """拿 create 冒充 routine：同名常做事项已经在，就不许再建一条待办。
+
+        11-23 演示库里「第一餐厅 吃饭」既在 campus_routines.json、又建了一条待办，
+        行程里就是同一栋楼两行（task 10 分钟 + routine 30 分钟）。
+        """
+        added = self._turn(
+            "sessroutine7", "加一件常做的事项：第一餐厅 吃饭",
+            [dict(name="routine", action="add", title="第一餐厅 吃饭", minutes=30)],
+        )
+        self.assertTrue(self._call(added)["ok"], self._call(added)["detail"])
+        result = self._turn("sessroutine8", "第一餐厅 吃饭", [dict(name="create", summary="第一餐厅  吃饭")])
+        call = self._call(result)
+        self.assertFalse(call["ok"])
+        self.assertIn("已经是常做事项", call["detail"])
+        self.assertFalse(result["changed"])
+        self.assertEqual(self.store.list_tasks(), [])
+
+    def test_agent_create_lands_as_a_todo_not_a_notice(self) -> None:
+        """agent 新建的待办挂「待办」，不是「通知」——用户刚口述的事不是群通知。"""
+        result = self._turn("sessroutine3", "交实验报告", [dict(name="create", summary="交实验报告")])
+        call = self._call(result)
+        self.assertTrue(call["ok"], call["detail"])
+        tasks = self.store.list_tasks()
+        self.assertEqual([task["summary"] for task in tasks], ["交实验报告"])
+        self.assertEqual(tasks[0]["category"], "action")
+        self.assertEqual(CATEGORY_LABELS[tasks[0]["category"]], "待办")
+        self.assertEqual(tasks[0]["source"], "manual")
+
+
 class AgentChatStreamTest(unittest.TestCase):
     """边跑边发：过程一条一条出去，done 与旧端点返回值一字不差。
 
@@ -1624,6 +1965,13 @@ class DayPlanPartTest(unittest.TestCase):
         self.assertEqual(step['result']['trips'][0]['start_at'], '08:00')
         self.assertIn('没认出「傍晚」是上午还是下午，这一轮按上午算', step['detail'],
                       '认不出的时段不许静默当默认值')
+
+    def test_noon_starts_before_noon_instead_of_at_eight(self) -> None:
+        """「中午」以前认不出、落成按上午 08:00 排：饭点的事必须排在饭点。"""
+        self._task('one', '去图书馆还书')
+        step = self._turn('今天中午把要办的事排一下', {'name': 'day_plan', 'part': '中午'})
+        self.assertNotIn('没认出', step['detail'], '「中午」不该再落成「按上午算」')
+        self.assertEqual(step['result']['windows'][0]['start'], '11:30')
 
     def test_tasks_pushed_out_of_the_afternoon_are_named_not_dropped(self) -> None:
         # 截止在中午的事，从 13:30 起排就一定赶不上：必须点名说排不进，不许悄悄消失。
@@ -2299,4 +2647,167 @@ class PlanLineLabelTest(unittest.TestCase):
         self.assertNotEqual(plan[0], long_say, "过程行不许逐字等于回答")
         self.assertNotIn(plan[0], long_say, "过程行不许是回答的一段")
         self.assertEqual(result["say"], long_say, "回答本身不许被过程行改掉")
+
+
+class VoiceAndMemoryTest(unittest.TestCase):
+    """语气人设与跨会话记忆：只往唯一那条 system 后面加，空设置一个字不加。"""
+
+    def setUp(self) -> None:
+        reset_sessions()
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.db_path = Path(self.tmp.name) / "voice.sqlite3"
+        self.store = Store(self.db_path)
+        self.settings = _Settings(dashscope_api_key="sk-test")
+        self.settings.data_dir = self.tmp.name
+
+    def _system(self, settings=None) -> str:
+        return _messages(self.store, [], "好", "", settings=settings)[0]["content"]
+
+    def test_tone_persona_address_render_into_the_single_system(self) -> None:
+        """三项都设了：渲进同一条 system，不新开第二条（Ollama 会 500）。"""
+        mine = _Settings(dashscope_api_key="sk-test")
+        mine.agent_tone = "简洁"
+        mine.agent_persona = "像个学长，说话直接"
+        mine.agent_address = "老板"
+        messages = _messages(self.store, [], "好", "", settings=mine)
+        self.assertEqual([row["role"] for row in messages].count("system"), 1)
+        content = messages[0]["content"]
+        self.assertIn("语气：简洁", content)
+        self.assertIn("人设：像个学长，说话直接", content)
+        self.assertIn("称呼用户：老板", content)
+
+    def test_empty_voice_changes_nothing(self) -> None:
+        """全空：和不传设置时逐字相同。"""
+        self.assertEqual(self._system(), self._system(_Settings(dashscope_api_key="sk-test")))
+
+    def test_overlong_voice_is_cut_at_300_characters(self) -> None:
+        """自由文本不原样塞：整段进提示词的部分硬截到 300 字。"""
+        mine = _Settings(dashscope_api_key="sk-test")
+        mine.agent_persona = "啰" * 600
+        base = self._system()
+        content = self._system(mine)
+        self.assertTrue(content.startswith(base))
+        self.assertLessEqual(len(content[len(base):].strip("\n")), 300)
+        self.assertNotIn("啰" * 600, content)
+
+    def test_remember_survives_a_new_store_instance(self) -> None:
+        """remember 真写库：另开一个 Store 实例仍读得到，不是进程内字典。"""
+
+        def poster(messages):
+            if messages[-1]["content"].startswith("工具结果："):
+                return _reply("")
+            return _reply("", [dict(name="remember", text="周三下午有实验课")])
+
+        result = chat_turn(
+            self.store, self.settings, "sessmem1", "记住：周三下午有实验课", poster=poster,
+        )
+        self.assertTrue(result["changed"])
+        reopened = Store(self.db_path)
+        self.assertEqual([row["text"] for row in reopened.memories(20)], ["周三下午有实验课"])
+
+    def test_memory_injection_is_capped_at_20_items_and_800_chars(self) -> None:
+        """注入上限：最多 20 条、合计 ≤800 字。"""
+        for index in range(25):
+            self.store.remember("第%02d件事：%s" % (index, "话" * 60))
+        block = self._system().split("你记得用户的事：", 1)[1]
+        lines = [line for line in block.splitlines() if line.startswith("- ")]
+        self.assertLessEqual(len(lines), 20)
+        self.assertLessEqual(sum(len(line) for line in lines), 800)
+
+    def test_forget_takes_it_out_of_the_injection(self) -> None:
+        """forget 之后注入里不再出现，也不许说「忘了」却还在。"""
+        self.store.remember("我周三下午有实验课")
+        self.assertIn("我周三下午有实验课", self._system())
+
+        def poster(messages):
+            if messages[-1]["content"].startswith("工具结果："):
+                return _reply("")
+            return _reply("", [dict(name="forget", text="我周三下午有实验课")])
+
+        result = chat_turn(
+            self.store, self.settings, "sessmem2", "忘了我周三有实验课", poster=poster,
+        )
+        self.assertTrue(result["changed"])
+        self.assertNotIn("我周三下午有实验课", self._system())
+
+    def test_context_trimming_still_keeps_twelve_rounds(self) -> None:
+        """12 轮裁剪口径不变：14 轮之后模型只看到最近 24 条历史。"""
+        self.assertEqual(_HISTORY, 12)
+        seen = []
+
+        def poster(messages):
+            seen.append(messages)
+            return _reply("好")
+
+        for index in range(14):
+            chat_turn(self.store, self.settings, "sesshist", "第%d句" % index, poster=poster)
+        self.assertEqual(len(seen[-1][1:-1]), 24)
+
+
+class RememberByWordsTest(unittest.TestCase):
+    """实机模型只回「请说具体事项」也不许把记忆吞掉：这一轮没写库、原话是命令就由本地落一条。"""
+
+    def setUp(self) -> None:
+        reset_sessions()
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.store = Store(Path(self.tmp.name) / "words.sqlite3")
+        self.settings = _Settings(dashscope_api_key="sk-test")
+        self.settings.data_dir = self.tmp.name
+
+    def _turn(self, session, message, say="好的，请说具体事项。"):
+        def poster(messages):
+            if messages[-1]["content"].startswith("工具结果："):
+                return _reply("")
+            return _reply(say)
+
+        return chat_turn(self.store, self.settings, session, message, poster=poster)
+
+    def test_a_remember_sentence_is_stored_even_when_the_model_calls_no_tool(self) -> None:
+        """模型一个工具都不调，只回「请说具体事项」：这句仍要进记忆，且不许顺手建一条待办。"""
+        before = self.store.list_tasks()
+        result = self._turn("sesswords1", "记住：我每周三下午三点有组会，别给我排别的事")
+        self.assertTrue(result["changed"])
+        self.assertIn("记下了", result["say"])
+        self.assertEqual(
+            [row["text"] for row in self.store.memories(20)],
+            ["我每周三下午三点有组会，别给我排别的事"],
+        )
+        self.assertEqual(len(self.store.list_tasks()), len(before), "认成记忆的那句不许再落一条待办")
+        calls = [row for row in result["trace"] if row["kind"] == "call"]
+        self.assertEqual(calls[-1]["tool"], "remember")
+
+    def test_saying_the_same_thing_twice_keeps_one_memory(self) -> None:
+        """同一句再说一次只刷新，不新增第二条。"""
+        self._turn("sesswords2", "记住：周三下午三点组会")
+        second = self._turn("sesswords2", "记住:周三下午三点组会")
+        self.assertTrue(second["changed"])
+        self.assertEqual(len(self.store.memories(20)), 1)
+
+    def test_chat_that_is_not_an_instruction_stores_nothing(self) -> None:
+        """没有祈使词的闲聊、问句都不许被塞进记忆。"""
+        self.assertFalse(self._turn("sesswords3", "今天天气怎么样")["changed"])
+        self.assertFalse(self._turn("sesswords3", "以后怎么办？")["changed"])
+        self.assertEqual(self.store.memories(20), [])
+
+    def test_claiming_a_memory_without_calling_remember_still_stores_it(self) -> None:
+        """模型只说「记住了」、一个工具都没调：库里必须有这条，trace 里看得见 remember。"""
+        sentence = "我每周三下午三点有组会"
+        result = self._turn("sesswords4", sentence, say="记住了，每周三下午三点有组会。")
+        self.assertTrue(result["changed"])
+        self.assertEqual([row["text"] for row in self.store.memories(20)], [sentence])
+        self.assertEqual([row["text"] for row in memory_payload(self.store)["memories"]], [sentence])
+        calls = [row for row in result["trace"] if row["kind"] == "call"]
+        self.assertEqual([(row["tool"], row["ok"]) for row in calls], [("remember", True)])
+        self.assertEqual(self.store.list_tasks(), [], "补写记忆不许顺手建待办")
+
+    def test_a_failed_remember_write_does_not_keep_the_claim(self) -> None:
+        """补写失败时那句「记住了」必须收回：不能说做成了其实没做成。"""
+        with patch.object(self.store, "remember", side_effect=ValueError("这条太长")):
+            result = self._turn("sesswords5", "我每周三下午三点有组会", say="记住了，每周三下午三点有组会。")
+        self.assertNotIn("记住", result["say"])
+        self.assertIn("没存下来", result["say"])
+        self.assertFalse(result["changed"])
+        self.assertEqual(self.store.memories(20), [])
 

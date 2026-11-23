@@ -151,7 +151,7 @@ class PlanDayTest(unittest.TestCase):
         self.assertIn('2026-11-17', plan['unscheduled'][0]['reason'])
         self.assertIn('不排入今天', plan['unscheduled'][0]['reason'])
 
-    def test_demo_seed_keeps_two_trips_six_stops_1070_metres(self) -> None:
+    def test_demo_seed_keeps_two_trips_six_stops_1754_metres(self) -> None:
         from demo.seed import TASKS, LESSONS
         from noticehub.application.agent_plan import parse_schedule_text
 
@@ -161,9 +161,10 @@ class PlanDayTest(unittest.TestCase):
                         lessons=lessons, routines=[{'title': '一食堂 吃饭', 'place': '一食堂', 'minutes': 30}],
                         today=DAY, now=dt.datetime(2026, 11, 16, 12))
         # counts 现在还带 unscheduled 明细（按 reason_code 分组的真实总数），本用例全排进去了故为空。
+        # 距离走校园路网折线（和地图画的是同一条线），不是直线：同一个种子直算是 1070 米。
         self.assertEqual(
             plan['counts'],
-            {'trips': 2, 'stops': 6, 'distance_m': 1070, 'unscheduled': {}},
+            {'trips': 2, 'stops': 6, 'distance_m': 1754, 'unscheduled': {}},
         )
         self.assertEqual(plan['unscheduled'], [])
         self.assertEqual(plan['overflow'], [])
@@ -362,6 +363,29 @@ class LegRoadTest(unittest.TestCase):
         self.assertGreaterEqual(len(routed), 1)
         for stop in routed:
             self.assertGreaterEqual(len(stop["road"]["path"]), 2)
+
+    def test_panel_distance_matches_the_route_tool_for_the_same_legs(self) -> None:
+        """同一串楼，行程面板和路线工具必须是同一个数——面板说 295 米、聊天说 534 米就是 bug。"""
+        from noticehub.application.route_tools import plan_route
+
+        plan = plan_day(
+            [_task(1, "去图书馆还书"), _task(2, "去第一餐厅买饭")],
+            pois=POIS,
+            lessons=[_lesson("07:00", "07:50", "立德楼 302")],
+            today=DAY,
+            now=dt.datetime(2026, 11, 16, 8, 0),
+        )
+        trip = plan["trips"][0]
+        self.assertIsNotNone(trip["from_place"], "这趟得有起点，否则等于没有腿")
+        order = [stop["place_id"] for stop in trip["stops"]]
+        route = plan_route(order, trip["from_place"], pois=POIS)
+        # 先确认这条路线真的接上了可通行路径，否则下面两边都按直线，比了也白比。
+        # 「可通行路径」而不是「路网」：这一段是格子避让建筑与水面走出来的，路层里没有登记道路。
+        self.assertIn("可通行路径", route["basis"])
+        self.assertLessEqual(abs(trip["distance_m"] - route["distance_m"]), 1.0)
+        for leg, stop in zip(route["legs"], trip["stops"]):
+            self.assertFalse(stop["road"]["degraded"], "%s→%s 应当沿可通行路径走" % (leg["start"], leg["end"]))
+            self.assertEqual(stop["road"]["via"], leg["via"])
 
     def test_cross_zone_leg_crossing_obstacle_is_straight(self) -> None:
         # 跨楼穿障碍、路网又确实走不通的腿：road_line 只出两点且直线穿楼 → degraded=True，

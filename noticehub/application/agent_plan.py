@@ -23,6 +23,7 @@ from noticehub.application.campus import (
     OVERRIDE_FILE,
     POI_FILE,
     SCHEDULE_FILE,
+    geo_projection,
     load_pois,
     load_schedule,
     match_place,
@@ -52,6 +53,34 @@ _TIME_RE = re.compile(
 )
 # 楼名后面跟的房号：「立德楼302」「武进楼 B203」。房号得跟着楼走，不能留在课名里。
 _ROOM_RE = re.compile(r"\s*([A-Za-z]?\d{1,4}[A-Za-z]?)(?![A-Za-z0-9])")
+# 常做事项的比对键：只比字。空白、标点、大小写都不算差异——「一食堂 吃饭」和
+# 「一食堂吃饭」得算同一件事，否则同一个待办每轮都被当成新的再问一遍。
+_ROUTINE_NOISE_RE = re.compile(
+    "[\\s\u3000·•,，、.。;；:：!！?？\"'“”‘’()（）\\[\\]【】<>《》/\\\\|\\-_—~～]+"
+)
+
+
+def routine_key(text: Any) -> str:
+    """待办标题 / 常做事项归一成同一个键。"""
+    return _ROUTINE_NOISE_RE.sub("", str(text or "")).lower()
+
+
+def _dedupe_routines(items: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], int]:
+    """同一件事存了两条（只差空格标点）：留下第一条，返回剩下的条数差。
+
+    历史数据里 `第一餐厅 吃饭` 和 `第一餐厅吃饭` 会各排一站，同一栋楼连排三站、
+    待一个半小时；这里按 routine_key 收一次，丢了几条交给 plan["warnings"] 说出来。
+    """
+    kept: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for item in items:
+        key = routine_key(item.get("title"))
+        if key and key in seen:
+            continue
+        if key:
+            seen.add(key)
+        kept.append(item)
+    return kept, len(items) - len(kept)
 
 
 def optional_get(path: str) -> tuple[str, bool] | None:
@@ -59,6 +88,8 @@ def optional_get(path: str) -> tuple[str, bool] | None:
         return None
     if path in (PLAN_PATH, SCHEDULE_PATH, ROUTINES_PATH, MAP_CONFIG_PATH):
         return ("_route_get_api_agent_plan", False)
+    if path == POI_PATH:
+        return ("_route_get_api_agent_poi", False)
     return None
 
 
@@ -133,11 +164,12 @@ def today_plan(
         here = load_here(data_dir, now.date(), fallback=None if same_day else real_today)
     except ValueError as error:
         order_warning = str(error)
+    routines, duplicate_routines = _dedupe_routines(load_routines(data_dir))
     plan = plan_day(
         tasks,
         pois=pois,
         lessons=lessons,
-        routines=[item for item in load_routines(data_dir)],
+        routines=routines,
         order=order,
         groups=groups,
         # 存的是 id，排程要坐标：从地点表里取回完整那条；自由位置不在表里，
@@ -156,6 +188,8 @@ def today_plan(
             "，今天按远近排" if same_day else "，%s 按远近排" % now.date().isoformat()
         ))
     plan["lesson_count"] = len(lessons)
+    if duplicate_routines:
+        plan["warnings"].append("跳过 %d 条重复的常做事项" % duplicate_routines)
     plan["poi_count"] = len(pois)
     plan["path"] = str(data_dir / POI_FILE)
     # 地图要画哪栋楼、画在哪：坐标跟着行程一起回给页面，省得前端再猜一遍。
@@ -367,6 +401,22 @@ def schedule_payload(settings: Any) -> dict[str, Any]:
     }
 
 
+def poi_payload(settings: Any) -> dict[str, Any]:
+    """地点表：内置 + 自己点的，附平面坐标到经纬度的换算。
+
+    只读：加/删/改名走 POST（`save_poi`），这里一个字节都不写。带着 projection，
+    外部按这份表就能把「图文信息楼」这类名字换成地图上的像素点，不用另配一套。
+    """
+    pois = load_pois(_data_dir(settings))
+    return {
+        "ok": True,
+        "count": len(pois),
+        "custom": sum(1 for poi in pois if str(poi.get("src") or "") == "custom"),
+        "pois": pois,
+        "projection": geo_projection(),
+    }
+
+
 def _routines_path(data_dir: Path) -> Path:
     return data_dir / ROUTINE_FILE
 
@@ -415,6 +465,14 @@ def save_routines(settings: Any, payload: dict[str, Any]) -> dict[str, Any]:
             raise ValueError("先写一句要办的事")
         if len(title) > 60:
             raise ValueError("标题请控制在 60 字以内")
+        key = routine_key(title)
+        for item in items:
+            # 同一件事加第二遍：拦在写库这一处，对话与 HTTP 两条路都不会攒出两条。
+            if routine_key(item.get("title")) == key:
+                raise ValueError(
+                    "「%s」已经在常做事项里了：现在记的是 %d 分钟，先删掉再加"
+                    % (item["title"], int(item.get("minutes") or 10))
+                )
         place_text = str(payload.get("place") or "") or title
         poi = match_place(place_text, pois)
         if poi is None:
@@ -1029,6 +1087,33 @@ def _hidden_pois(data_dir: Path) -> list[dict[str, Any]]:
     return out
 
 
+# 自建点能落的三个片区，和内置 27 条用的是同一套（campus.py DEFAULT_POIS）。
+# 不填就单开一趟「自定义」，填了不认识的值直接拒——悄悄改成别的片区会让人以为存错了地方。
+_POI_ZONES = ("教学区", "生活区", "文体区")
+
+# 自建点的 id 既可能由前端指定（设置页、外部 Agent 调接口），也可能由这里发号。
+# 指定的一律过一遍字符集，免得写进 json 后在同一条 URL 里带不上。
+_POI_ID_LIMIT = 40
+_POI_ID_CHARS = re.compile(r"[A-Za-z0-9_-]+")
+
+
+def _poi_in_file(items: list[dict[str, Any]], poi_id: str) -> bool:
+    """这个 id 是不是自己加的点（在 campus_poi.json 里）。
+
+    以前用 startswith("custom_") 判断，前端自带 id 之后就不成立了。
+    """
+    return any(str(item.get("id") or "") == poi_id for item in items)
+
+
+def _valid_poi_id(raw: Any) -> str:
+    poi_id = " ".join(str(raw or "").split())
+    if not poi_id:
+        return ""
+    if not _POI_ID_CHARS.fullmatch(poi_id) or len(poi_id) > _POI_ID_LIMIT:
+        raise ValueError("id 只能用字母、数字、下划线或短横线，最多 %d 个字符" % _POI_ID_LIMIT)
+    return poi_id
+
+
 def save_poi(settings: Any, payload: dict[str, Any]) -> dict[str, Any]:
     """在地图上自己维护地点：加/改名/挪位置/隐藏/取消隐藏/删除。
 
@@ -1044,30 +1129,31 @@ def save_poi(settings: Any, payload: dict[str, Any]) -> dict[str, Any]:
     pois = load_pois(data_dir)
 
     if action == "remove":
-        poi_id = str(payload.get("id") or "")
-        if str(poi_id).startswith("custom_"):
+        poi_id = _valid_poi_id(payload.get("id"))
+        if not poi_id:
+            raise ValueError("没找到这个地点")
+        if _poi_in_file(items, poi_id):
             remaining = [item for item in items if str(item.get("id") or "") != poi_id]
-            if len(remaining) == len(items):
-                raise ValueError("没有这一处地点")
             _write_pois(data_dir, remaining)
             return {"ok": True, "removed": poi_id, "poi": {"id": poi_id, "removed": True},
-                    "count": len(remaining)}
+                    "count": len(load_pois(data_dir))}
         target = next((p for p in pois if str(p["id"]) == poi_id), None)
-        shown = target["name"] if target else poi_id
-        raise ValueError("「%s」是内置地点，不能删，改成隐藏就不在地图和行程里出现了" % shown)
+        if target is None:
+            raise ValueError("没找到这个地点")
+        raise ValueError("「%s」是内置地点，不能删，改成隐藏就不在地图和行程里出现了" % target["name"])
 
     if action in ("hide", "unhide"):
-        poi_id = str(payload.get("id") or "")
+        poi_id = _valid_poi_id(payload.get("id"))
         if not poi_id:
-            raise ValueError("没有这一处地点")
-        if str(poi_id).startswith("custom_"):
+            raise ValueError("没找到这个地点")
+        if _poi_in_file(items, poi_id):
             kept = False
             for item in items:
                 if str(item.get("id") or "") == poi_id:
                     item["hidden"] = action == "hide"
                     kept = True
             if not kept:
-                raise ValueError("没有这一处地点")
+                raise ValueError("没找到这个地点")
             _write_pois(data_dir, items)
         else:
             _require_poi_id(pois, poi_id)
@@ -1088,14 +1174,14 @@ def save_poi(settings: Any, payload: dict[str, Any]) -> dict[str, Any]:
         name = _valid_name(" ".join(str(payload.get("name") or "").split()))
         poi_id = str(payload.get("id") or "")
         _reject_duplicate_name(pois, name, keep_id=poi_id)
-        if str(poi_id).startswith("custom_"):
+        if _poi_in_file(items, poi_id):
             kept = False
             for item in items:
                 if str(item.get("id") or "") == poi_id:
                     item["name"] = name
                     kept = True
             if not kept:
-                raise ValueError("没有这一处地点")
+                raise ValueError("没找到这个地点")
             _write_pois(data_dir, items)
         else:
             _require_poi_id(pois, poi_id)
@@ -1109,7 +1195,7 @@ def save_poi(settings: Any, payload: dict[str, Any]) -> dict[str, Any]:
     if action == "move":
         x, y = _valid_xy(payload)
         poi_id = str(payload.get("id") or "")
-        if str(poi_id).startswith("custom_"):
+        if _poi_in_file(items, poi_id):
             kept = False
             for item in items:
                 if str(item.get("id") or "") == poi_id:
@@ -1117,7 +1203,7 @@ def save_poi(settings: Any, payload: dict[str, Any]) -> dict[str, Any]:
                     item["y"] = round(y, 1)
                     kept = True
             if not kept:
-                raise ValueError("没有这一处地点")
+                raise ValueError("没找到这个地点")
             _write_pois(data_dir, items)
         else:
             _require_poi_id(pois, poi_id)
@@ -1129,22 +1215,33 @@ def save_poi(settings: Any, payload: dict[str, Any]) -> dict[str, Any]:
             _write_override(data_dir, overrides)
         return {"ok": True, "poi": {"id": poi_id, "x": round(x, 1), "y": round(y, 1)}}
 
-    # add：名字、位置、重名（可见的）都过一遍，再发一个 custom_N 编号。
+    # add：名字、位置、片区、重名（可见的）都过一遍，再定 id。
+    # id 可以是前端给的（设置页记着上次的编号、外部 Agent 调接口），没给才发 custom_N。
     name = _valid_name(" ".join(str(payload.get("name") or "").split()))
     x, y = _valid_xy(payload)
+    zone = " ".join(str(payload.get("zone") or "").split()) or "自定义"
+    if zone != "自定义" and zone not in _POI_ZONES:
+        raise ValueError("片区只能是：%s（不填就落「自定义」）" % "、".join(_POI_ZONES))
     _reject_duplicate_name(pois, name)
-    numbers = [
-        int(str(item.get("id"))[7:])
-        for item in items
-        if str(item.get("id") or "").startswith("custom_")
-        and str(item.get("id"))[7:].isdigit()
-    ]
-    poi_id = "custom_%d" % ((max(numbers) if numbers else 0) + 1)
+    poi_id = _valid_poi_id(payload.get("id"))
+    if poi_id:
+        if _poi_in_file(items, poi_id):
+            raise ValueError("已经有一处 id 是「%s」的自定义地点了，要改它请用 action=edit" % poi_id)
+        if any(str(p.get("id") or "") == poi_id for p in pois):
+            raise ValueError("「%s」是内置地点的编号，换一个 id" % poi_id)
+    else:
+        numbers = [
+            int(str(item.get("id"))[7:])
+            for item in items
+            if str(item.get("id") or "").startswith("custom_")
+            and str(item.get("id"))[7:].isdigit()
+        ]
+        poi_id = "custom_%d" % ((max(numbers) if numbers else 0) + 1)
     record = {
         "id": poi_id,
         "name": name,
         "aliases": [str(a) for a in (payload.get("aliases") or []) if str(a).strip()],
-        "zone": "自定义",
+        "zone": zone,
         "x": round(x, 1),
         "y": round(y, 1),
         "kind": str(payload.get("kind") or "other"),
