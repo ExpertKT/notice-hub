@@ -1313,17 +1313,18 @@ class DashboardThemeTest(unittest.TestCase):
         self.assertIn("html[data-motion=paused]", css)
 
     def test_agent_trace_contract(self) -> None:
-        # 对话每条回复下面要能展开「它做了什么」：读了什么、选哪个工具、参数、结果
+        # 对话每条回复下面直接列过程：读了什么、选哪个工具、参数、结果。
+        # 用户 11-22 定：「它做了什么 · N 步」那行标题去掉，过程照旧摊开。
         css = self._current_stylesheet()
-        self.assertIn(".agent-trace-head{", css)
         self.assertIn(".agent-trace-list{", css)
+        self.assertNotIn(".agent-trace-head{", css, "那行标题已经去掉，样式也不该留")
         start = PAGE_SOURCE.index("function agentTrace(steps)")
         end = PAGE_SOURCE.index("function agentGather()", start)
         block = PAGE_SOURCE[start:end]
-        self.assertIn("aria-expanded", block)
-        self.assertIn("list.hidden = open", block, "展开/收起必须真的切 hidden，不能只改样式")
-        self.assertIn("head.setAttribute('aria-expanded', 'true')", block, "默认摊开：过程是这个版本的卖点")
-        self.assertIn("list.hidden = false", block)
+        self.assertNotIn("它做了什么", block, "标题那行字不许再出现")
+        self.assertNotIn("aria-expanded", block, "没有可折叠的标题，就不该有展开态")
+        self.assertNotIn("list.hidden", block, "步骤列表始终可见，不参与折叠")
+        self.assertIn("box.appendChild(list)", block, "列表要直接挂到对话里")
         self.assertIn("agentArgText(key, value)", block, "参数键要翻成人话，不能把 summary= 直接甩给用户")
         self.assertIn("function agentHumanWhen(value)", PAGE_SOURCE, "截止时间要说成「11 月 18 日」，不能把 ISO 原文甩出来")
         arg_fn = PAGE_SOURCE.split("function agentArgText(key, value)", 1)[1].split("function agentHumanWhen", 1)[0]
@@ -1494,7 +1495,10 @@ class DashboardThemeTest(unittest.TestCase):
         条目里也只有「标题 空格 地点」。现在原因归到抬头（换成一句下一步），条目右侧报它自己的日子。"""
         page = PAGE_DIR.joinpath("js", "trip.js").read_text(encoding="utf-8")
         self.assertIn("var REST_NOTES = {", page, "每一档要有一句人话的下一步，别再贴机器原因")
-        self.assertIn("no_place: '补个地点就能排进今天的路线'", page)
+        # 「地点未知」抬头已经把话说完了，别再补一句「补个地点就能排进今天的路线」（用户 11-22 定的）。
+        self.assertIn("['no_place', '地点未知']", page)
+        self.assertIn("var note = code === 'no_place' ? '' : (REST_NOTES[code] || uniform);", page)
+        self.assertNotIn("补个地点就能排进今天的路线", page)
         self.assertIn("future_deadline: '到那天再排进路线'", page)
         self.assertIn("function humanDay(iso, todayIso) {", page, "ISO 日期要变成「明天 18:00」")
         self.assertIn("if (diff === 1) head = '明天';", page)
@@ -1630,12 +1634,15 @@ class DashboardThemeTest(unittest.TestCase):
         self.assertIn("groups: groups", page, "POST body 里要带上趟边界")
         self.assertIn("// groups 是趟边界：只发扁平站序的话，拖到别的趟里的站会被区域重新拆回去。", page)
 
-    def test_tapping_a_routine_already_at_the_end_says_so(self) -> None:
-        """轻点已经在末尾的常做事项，页面不该报「已经挪好」——那一次什么都没变。"""
+    def test_tapping_a_routine_already_at_the_end_stays_silent(self) -> None:
+        """轻点已经在末尾的常做事项：那一次什么都没变，页面不许再冒一行小字。
+
+        用户 11-23 把「蚊子提示」点名要删；顺序没变，页面自己看得出，加一句是噪音。
+        """
         page = PAGE_DIR.joinpath("js", "trip.js").read_text(encoding="utf-8")
         self.assertIn("function planTitles(plan)", page)
         self.assertIn("if (planTitles(state.plan) === before) {", page)
-        self.assertIn("已经在那一趟的最后了，没动。", page)
+        self.assertNotIn("已经在那一趟的最后了", page, "那行 9px 小字是用户点名要删的蚊子提示")
 
     def test_map_note_names_the_real_source(self) -> None:
         """底图说明条原先写「楼体位置据校园平面图量取」，坐标早改成 OSM 投影了：说明得跟着数据来源走。"""
@@ -2291,8 +2298,11 @@ class DashboardThemeTest(unittest.TestCase):
         self.assertIn("transition:height 260ms var(--ease-drawer)", PAGE_SOURCE)
         self.assertIn(".agent-log{transform:none!important;transition:opacity 150ms linear!important}", PAGE_SOURCE)
         self.assertIn('id="agent-collapse"', PAGE_SOURCE)
+        self.assertNotIn('id="agent-head"', PAGE_SOURCE,
+                         "「对话」那行抬头已经去掉，收起挪到「待办 N 件」同一排（用户 11-22）")
+        self.assertIn('class="agent-topline"', PAGE_SOURCE)
+        self.assertIn(".agent-dock[data-state=idle] .agent-collapse{display:none}", PAGE_SOURCE)
         self.assertIn("dock.dataset.state = 'idle'", wake)
-        self.assertIn(".agent-dock[data-state=idle] .agent-head{display:none}", PAGE_SOURCE)
         self.assertIn("e.key === 'Escape'", PAGE_SOURCE)
         # 只有真的显示着的模态框才该拦 Esc：#onboarding 内层的 [aria-modal] 节点自身没有 hidden，
         # 父级 hidden 时 `:not([hidden])` 照样命中，对话面板就永远收不起来（旧守卫的坑）。
@@ -2604,7 +2614,9 @@ class DashboardThemeTest(unittest.TestCase):
         # 待机时收成 120px 贴住栏底，展开时高度跟内容走（align-self:end + height:100%），
         # 地图与面板的底边不动——stretch 那版会把待机条拉满整行。
         self.assertIn("main>#agent-dock{grid-area:3 / 1;align-self:end;position:relative;width:100%;max-width:none;height:100%;margin:0;min-height:0;overflow:hidden;z-index:5}", PAGE_SOURCE)
-        self.assertIn("main>#agent-dock[data-state=idle]{height:calc(120px * var(--ui-scale));max-height:100%}", PAGE_SOURCE)
+        # 待机条是三行内容（计数、常做事项、输入框）撑出来的，高度跟内容走、120 只是下限；
+        # 写死 120 的时候字号放大一档就把输入框裁掉了（用户 11-22 要把标签放在输入框上面）。
+        self.assertIn("main>#agent-dock[data-state=idle]{height:auto;min-height:calc(120px * var(--ui-scale));max-height:100%}", PAGE_SOURCE)
         self.assertNotIn("grid-area:3 / 1 / 4 / 3", PAGE_SOURCE)
         # 「待办 N」是绝对定位压在对话条上的，两栏里正好盖住输入提示，待机时藏掉。
         self.assertNotIn("main>#agent-dock[data-state=idle] .agent-count{display:none}", PAGE_SOURCE)
@@ -3205,6 +3217,61 @@ class TaskApiTest(unittest.TestCase):
         self.assertEqual(api_caught.exception.code, 401)
         self.assertIn("application/json", api_caught.exception.headers.get("Content-Type", ""))
         self.assertFalse(json.loads(api_caught.exception.read().decode("utf-8"))["ok"])
+
+    def test_unauthorized_page_speaks_to_phones_instead_of_desktop_steps(self) -> None:
+        """手机上既没有 exe 也没有托盘：同一路径按 UA 给两份文案，否则手机用户照着做恢复不了。"""
+        def fetch(user_agent: str) -> tuple[int, str]:
+            request = urllib.request.Request(
+                self.base + "/",
+                headers={"Accept": "text/html,application/xhtml+xml", "User-Agent": user_agent},
+            )
+            with self.assertRaises(urllib.error.HTTPError) as caught:
+                urllib.request.urlopen(request, timeout=5)
+            return caught.exception.code, caught.exception.read().decode("utf-8")
+
+        phone_code, phone_body = fetch(
+            "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) "
+            "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1"
+        )
+        desktop_code, desktop_body = fetch(
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+            "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+        )
+
+        self.assertEqual(phone_code, 401)
+        self.assertEqual(desktop_code, 401)
+        self.assertNotEqual(phone_body, desktop_body)
+        # 手机上既没有 exe 也没有托盘：这两句一旦漏进来，用户照着做就恢复不了。
+        self.assertNotIn("QQ-Notice-Hub.exe", phone_body)
+        self.assertNotIn("托盘", phone_body)
+        self.assertIn("token", phone_body)
+        self.assertIn("复制", phone_body)
+        # 真实场景里链接多半是别人发来的：只留「去电脑上复制」这一步会把人卡死。
+        self.assertIn("再发一次", phone_body)
+        self.assertNotIn("双击安装目录", phone_body)
+        self.assertIn("双击安装目录", desktop_body)
+        self.assertIn("QQ-Notice-Hub.exe", desktop_body)
+        self.assertIn("托盘图标", desktop_body)
+
+    def test_unauthorized_page_mobile_branch_also_matches_android(self) -> None:
+        """安卓 Chrome 的 UA 里没有 Mobi，别只认 iPhone 那一条。"""
+        request = urllib.request.Request(
+            self.base + "/",
+            headers={
+                "Accept": "text/html",
+                "User-Agent": "Mozilla/5.0 (Linux; Android 14; Pixel 8) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36",
+            },
+        )
+        with self.assertRaises(urllib.error.HTTPError) as caught:
+            urllib.request.urlopen(request, timeout=5)
+        self.assertEqual(caught.exception.code, 401)
+        body = caught.exception.read().decode("utf-8")
+        self.assertNotIn("双击安装目录", body)
+        self.assertNotIn("QQ-Notice-Hub.exe", body)
+        self.assertNotIn("托盘", body)
+        self.assertIn("token", body)
+        self.assertIn("复制", body)
 
     def test_task_groups_are_shown_as_group_names_not_group_ids(self) -> None:
         """待办里存的是群号；界面上要显示群名（用户 2026-10-09 报的「显示的是群号」）。"""
@@ -8844,6 +8911,130 @@ class TaskApiTest(unittest.TestCase):
                 self.assertEqual(response.status, 200)
                 self.assertEqual(response.read(), png)
 
+    @staticmethod
+    def _sse_frames(raw: bytes) -> list[dict]:
+        frames = []
+        for block in raw.decode("utf-8", "replace").split("\n\n"):
+            for line in block.splitlines():
+                if line.startswith("data: "):
+                    frames.append(json.loads(line[len("data: "):]))
+        return frames
+
+    def test_stream_route_rejects_empty_text_before_opening_the_stream(self) -> None:
+        """参数错必须回普通 JSON 400：开了流再报错，客户端只能看到一条断掉的流。"""
+        with mock.patch.dict(os.environ, {"NOTICEHUB_AGENT_SHELL": "1"}):
+            status, headers, raw = self._raw_request(
+                "/api/agent/chat/stream", method="POST", payload={"text": "   "}
+            )
+        self.assertEqual(status, 400)
+        self.assertIn("application/json", str(headers.get("Content-Type", "")))
+        self.assertFalse(json.loads(raw)["ok"])
+        self.assertNotIn(b"data:", raw, "400 不许开流，一帧都不该发")
+
+    def test_stream_route_sends_each_step_then_the_same_done_payload(self) -> None:
+        """过程一条一条出去，最后一帧 done 与旧端点返回值同结构，且 step 序列等于 done.trace。"""
+        reply = json.dumps(
+            {"say": "记一条", "calls": [{"name": "create", "summary": "交实验报告"}]},
+            ensure_ascii=False,
+        )
+
+        def fake_post(settings, messages, **kwargs):
+            if messages[-1]["content"].startswith("工具结果："):
+                return json.dumps({"say": "", "calls": []})
+            return reply
+
+        self.settings.llm_enabled = True
+        self.settings.dashscope_api_key = "sk-test"
+        with mock.patch.dict(os.environ, {"NOTICEHUB_AGENT_SHELL": "1"}), mock.patch(
+            "noticehub.application.agent_chat._post", side_effect=fake_post
+        ):
+            status, headers, raw = self._raw_request(
+                "/api/agent/chat/stream",
+                method="POST",
+                payload={"text": "交实验报告", "session_id": "streamroute1"},
+            )
+        self.assertEqual(status, 200)
+        self.assertIn("text/event-stream", str(headers.get("Content-Type", "")))
+        self.assertEqual(headers.get("X-Accel-Buffering"), "no")
+        self.assertIsNone(headers.get("Content-Length"), "SSE 不能带 Content-Length")
+        frames = self._sse_frames(raw)
+        self.assertEqual(frames[0]["type"], "start")
+        self.assertTrue(frames[0]["session_id"])
+        self.assertEqual(frames[-1]["type"], "done")
+        done = frames[-1]
+        self.assertEqual(
+            {"ok", "fallback", "say", "changed", "session_id", "trace"}, set(done) - {"type"}
+        )
+        steps = [frame["step"] for frame in frames if frame["type"] == "step"]
+        # plan 那条可能被事后改写（这一轮改了待办，气泡换成工具那句），过程区按序号打补丁，
+        # 所以比较前要先把 step_fix 应用上——这就是前端要做的事，done.trace 才是权威全量。
+        for frame in frames:
+            if frame["type"] == "step_fix":
+                steps[frame["index"]] = frame["step"]
+        self.assertGreaterEqual(len(steps), 2, "至少要有读一条、工具一条")
+        self.assertEqual(steps, done["trace"])
+        self.assertIn("call", [step["kind"] for step in steps])
+        self.assertTrue(done["changed"])
+        self.assertEqual([frame["type"] for frame in frames if frame["type"] in ("think", "delta")], [],
+                         "上游没给流式就不许发 think/delta")
+
+    def test_stream_route_keeps_the_change_after_the_client_hangs_up(self) -> None:
+        """用户关掉页面不等于撤回这句话：连接断了，这一轮的改动照常落库。"""
+        reply = json.dumps(
+            {"say": "记一条", "calls": [{"name": "create", "summary": "交实验报告"}]},
+            ensure_ascii=False,
+        )
+        asked = []
+
+        def fake_post(settings, messages, **kwargs):
+            asked.append(kwargs.get("stream"))
+            if messages[-1].get("content", "").startswith("工具结果："):
+                return json.dumps({"say": "", "calls": []})
+            return reply
+
+        self.settings.llm_enabled = True
+        self.settings.dashscope_api_key = "sk-test"
+        parsed = urllib.parse.urlparse(self.base)
+        body = json.dumps({"text": "交实验报告", "session_id": "streamroute2"}).encode("utf-8")
+        with mock.patch.dict(os.environ, {"NOTICEHUB_AGENT_SHELL": "1"}), mock.patch(
+            "noticehub.application.agent_chat._post", side_effect=fake_post
+        ):
+            sock = socket.create_connection((parsed.hostname, parsed.port), timeout=10)
+            buf = b""
+            try:
+                sock.sendall(
+                    b"POST /api/agent/chat/stream HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Token: secret\r\n"
+                    b"Content-Type: application/json\r\nConnection: close\r\n"
+                    b"Content-Length: " + str(len(body)).encode("ascii") + b"\r\n\r\n" + body
+                )
+                sock.settimeout(0.5)
+                deadline = time.time() + 10
+                # 读到「读了几件待办」那一条就走人：那时工具还没跑，用户等于提前关了页面。
+                while time.time() < deadline:
+                    try:
+                        chunk = sock.recv(4096)
+                    except socket.timeout:
+                        continue
+                    if not chunk:
+                        break
+                    buf += chunk
+                    if b'"kind": "read"' in buf:
+                        break
+            finally:
+                sock.close()
+            self.assertIn(b"text/event-stream", buf)
+            self.assertIn(b'"type": "start"', buf)
+            found = False
+            deadline = time.time() + 20
+            while time.time() < deadline:
+                if any("交实验报告" in str(task.get("summary")) for task in self.store.list_tasks()):
+                    found = True
+                    break
+                time.sleep(0.05)
+        self.assertTrue(asked, "这条路径必须真走模型分支（打桩的那次），不是本地兜底")
+        self.assertTrue(found, "客户端断开后这一轮该落的改动必须落库")
+
+
 class LanHostLookupTest(unittest.TestCase):
     """回归：hostname 解析卡住时 _lan_hosts() 不能跟着卡（macOS CI 上曾让请求 5 秒超时）。"""
 
@@ -11215,7 +11406,8 @@ async function scenarioRoutineChipDropReordersStops() {
     }
     return '';
   }
-  const parts = ['chipPressKind', 'routineSlotAt', 'moveRoutineStop', 'appendRoutineStop'].map(function (name) {
+  const parts = ['sameTripLine', 'rowGapSegment', 'chipPressKind', 'routineSlotAt',
+    'moveRoutineStop', 'appendRoutineStop'].map(function (name) {
     const src = sliceFn(page, name);
     if (!src) problems.push('trip.js 里找不到 ' + name);
     return src || '';
@@ -11231,15 +11423,28 @@ async function scenarioRoutineChipDropReordersStops() {
   if (lib.chipPressKind(3, 0) !== 'tap') problems.push('3px 的抖动被当成拖动了（短按会变拖）');
   if (lib.chipPressKind(0, 8) !== 'drag') problems.push('8px 的移动没被当成拖动');
 
-  // 落点：三行各 40px 高，比中线决定「插这一行前面还是后面」。
+  // 竖排（.trip-rows 换成 flex-direction:column 时的形态）：三行各 40px 高，比中线决定插它前面还是后面。
+  // 行要长得像 DOM 行：routineSlotAt 靠 data-stop 认出「拖着的那一站」并把它摘掉再数位次，
+  // 只会画框的替身会让它抛 TypeError（getAttribute is not a function），场景整个崩掉。
+  function fakeRow(box, stop) {
+    return {stop: stop, getAttribute(name) {
+      return name === 'data-stop' ? this.stop : null;
+    }, getBoundingClientRect() {
+      return box;
+    }};
+  }
   const rows = [0, 1, 2].map(function (i) {
-    return {getBoundingClientRect() { return {top: i * 40, bottom: i * 40 + 40, height: 40, left: 0, right: 200}; }};
+    return fakeRow(
+      {top: i * 40, bottom: i * 40 + 40, height: 40, width: 200, left: 0, right: 200},
+      'ABC'[i]);
   });
   const fakeDoc = {getElementById(id) {
     if (id !== 'trip-list') return null;
     return {querySelectorAll(sel) {
       if (sel !== '.trip-card') return [];
-      return [{querySelectorAll(inner) { return inner === '.trip-row' ? rows : []; }}];
+      return [{getBoundingClientRect() {
+        return {top: 0, bottom: 120, height: 120, width: 200, left: 0, right: 200};
+      }, querySelectorAll(inner) { return inner === '.trip-row' ? rows : []; }}];
     }};
   }};
   const first = lib.routineSlotAt(fakeDoc, 100, 15);
@@ -11248,7 +11453,49 @@ async function scenarioRoutineChipDropReordersStops() {
   }
   const second = lib.routineSlotAt(fakeDoc, 100, 72);
   if (!second || second.index !== 2) problems.push('指针在第二行下半时落点不是 index=2');
+  // 竖排时两行之间的缝是横线：y 压在中点、x 覆盖这一行的宽度。
+  if (!second || second.seg.y1 !== second.seg.y2) problems.push('竖排的缝画成了竖线（该是两行之间那条横线）');
   if (lib.routineSlotAt(fakeDoc, 900, 72) !== null) problems.push('指针在卡片外（地图那边）也算出落点了，会凭空插一条');
+
+  // 横排（page.html:732 .trip-rows 默认是 flex-wrap 的横排，真机上就是这个形态）：
+  // 三站并排，top 都一样。以前按 y 比中线，横排上每行中线是同一个 y，序号永远退化成第一行，
+  // 用户报的「横线位置不对」就是这里。横排要按 x 判前后，缝是竖线。
+  const across = [0, 1, 2].map(function (i) {
+    return fakeRow(
+      {top: 0, bottom: 40, height: 40, width: 100, left: i * 100, right: i * 100 + 100},
+      'ABC'[i]);
+  });
+  const acrossDoc = {getElementById(id) {
+    if (id !== 'trip-list') return null;
+    return {querySelectorAll(sel) {
+      if (sel !== '.trip-card') return [];
+      return [{getBoundingClientRect() {
+        return {top: 0, bottom: 40, height: 40, width: 300, left: 0, right: 300};
+      }, querySelectorAll(inner) { return inner === '.trip-row' ? across : []; }}];
+    }};
+  }};
+  const ahead = lib.routineSlotAt(acrossDoc, 10, 20);
+  if (!ahead || ahead.index !== 0) {
+    problems.push('横排时指在第一站左半边，落点不是最前面（' + JSON.stringify(ahead && ahead.index) + '）');
+  }
+  const between = lib.routineSlotAt(acrossDoc, 160, 20);
+  if (!between || between.index !== 2) {
+    problems.push('横排时指在第二站右半边，落点不是 index=2（' + JSON.stringify(between && between.index) + '）');
+  }
+  if (!between || between.seg.x1 !== between.seg.x2) problems.push('横排的缝画成了横线（该是两站之间那条竖线）');
+  if (!between || Math.abs(between.seg.x1 - 200) > 0.5) {
+    problems.push('横排的缝没落在第二、三站中间（x=' + (between && between.seg.x1) + '，该是 200）');
+  }
+  if (!between || between.seg.y1 !== 0 || between.seg.y2 !== 40) problems.push('横排的竖线没跟这一排一样高');
+  if (lib.routineSlotAt(acrossDoc, 160, 200) !== null) problems.push('横排时指针在竖直方向跑出这一排还算出落点');
+  // 拖着的那一站不许再数进位次：以前把 B 自己也留在候选里，指针在 B 右半边就算出 index 2，
+  // 而松手时 moveRoutineStop 先摘掉 B 再插，实际落在 1 —— 落点线画在下一格上，差的就是 B 这一格宽。
+  // 现在摘掉以后只剩 A、C，指针 180 落在「A 之后」这一格，该是 index 1。
+  const dragging = lib.routineSlotAt(acrossDoc, 180, 20, 'B');
+  if (!dragging || dragging.index !== 1) {
+    problems.push('把 B 拖到 B 自己的右半边时落点不是「摘掉 B 后的 index 1」，是 ' +
+      JSON.stringify(dragging && dragging.index) + '（差一格就是横线画错位置）');
+  }
 
   // 真顺序：A,B,C 三站，把 B 拖到第一位 → 必须变成 B,A,C，而且不多出一条。
   const plan = {trips: [{stops: [{title: 'A'}, {title: 'B'}, {title: 'C'}]}]};
@@ -11333,9 +11580,8 @@ async function scenarioRoutineChipDropSavesOrder() {
     problems.push('请求里的顺序不是用户排的 B,A,C，是 ' + JSON.stringify(payload.order));
   }
   if (ok.rendered() !== serverPlan) problems.push('存成功后没按服务端重算的 plan 重画（页面在自己猜存成什么样）');
-  if (!ok.notes().some(function (t) { return t.indexOf('存下来') >= 0; })) {
-    problems.push('存成功后没告诉用户顺序已经存下');
-  }
+  // 存上了不吭声（用户 11-22 定：顺序变了页面上看得见，再报一句「已经挪好」是废话）。
+  if (ok.notes().filter(function (t) { return t; }).length !== 0) problems.push('存成功后又弹了一句提示：' + JSON.stringify(ok.notes()));
 
   // 存失败：页面上的顺序不许回滚（回滚等于「什么都没发生」），但要说清这次没存上。
   const bad = build(function () { return Promise.reject(new Error('服务没开')); });
@@ -11349,9 +11595,8 @@ async function scenarioRoutineChipDropSavesOrder() {
   const same = build(function () { return Promise.resolve({ok: true, plan: serverPlan}); });
   await same.drop('C', null);
   if (same.calls().length !== 0) problems.push('明明没动，还是发了一次保存请求');
-  if (!same.notes().some(function (t) { return t.indexOf('没动') >= 0; })) {
-    problems.push('没挪动的时候没说清「没动」，看着像真的挪了');
-  }
+  // 没挪动同样不吭声：顺序没变，页面上什么都看不出，再挂一行字就是用户说的「蚊子提示」。
+  if (same.notes().filter(function (t) { return t; }).length !== 0) problems.push('没挪动时弹了提示：' + JSON.stringify(same.notes()));
   return {
     pass: problems.length === 0,
     detail: problems.join('; ') || '松手后 POST action=order（带当天日期与用户排的顺序），成功按服务端 plan 重画、失败保留页面顺序并明说没存上'
@@ -12365,3 +12610,119 @@ class PageTemplateReloadTest(unittest.TestCase):
             self.assertIn("v1", before)
             self.assertIn("v1", after, "没开开发模式时不重读：生产上每个请求读一遍页面没意义")
 
+
+
+class AgentChatStreamRouteTest(unittest.TestCase):
+    """真端口上的「一帧一帧到」：start 与 trace 必须在整轮跑完之前就到客户端。
+
+    参数错 400 不开流、断开后照常落库那两条在 TaskApiTest（`_raw_request` 读整段），这里不重复。
+    """
+
+    def _start(self):
+        from noticehub.config import Settings
+        from noticehub.infrastructure.sqlite.store import Store
+        from noticehub.webapp import TaskWebServer
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        store = Store(Path(tmp.name) / "stream.sqlite3")
+        settings = Settings(web_host="127.0.0.1", web_token="secret", web_port=0, data_dir=Path(tmp.name))
+        settings.llm_enabled = True
+        settings.llm_backend = "auto"
+        settings.dashscope_api_key = "unit-key"
+        server = TaskWebServer(settings, store)
+        self.assertTrue(server.start())
+        self.addCleanup(server.stop)
+        return "http://127.0.0.1:%s" % server.server.server_address[1], store
+
+    @staticmethod
+    def _request(base, text):
+        return urllib.request.Request(
+            base + "/api/agent/chat/stream",
+            data=json.dumps({"text": text, "session_id": "stream1234"}).encode("utf-8"),
+            headers={"Content-Type": "application/json", "X-Token": "secret"},
+            method="POST",
+        )
+
+    @staticmethod
+    def _read_frame(response):
+        while True:
+            line = response.readline()
+            if not line:
+                raise AssertionError("流被对端提前收掉了，没等到下一帧")
+            text = line.decode("utf-8").strip()
+            if text.startswith("data:"):
+                return json.loads(text[len("data:"):].strip())
+
+    def test_empty_text_is_refused_before_the_stream_opens(self) -> None:
+        # 开了流再报错，客户端只能看到一条断掉的流，什么也修不了。
+        with mock.patch.dict(os.environ, {"NOTICEHUB_AGENT_SHELL": "1"}):
+            base, _ = self._start()
+            with self.assertRaises(urllib.error.HTTPError) as caught:
+                urllib.request.urlopen(self._request(base, "   "), timeout=5)
+            error = caught.exception
+            self.assertEqual(error.code, 400)
+            self.assertNotIn(
+                "event-stream", str(error.headers.get("Content-Type") or ""),
+                "参数错必须走普通 JSON 400，不许先开流",
+            )
+            body = json.loads(error.read().decode("utf-8"))
+            error.close()
+            self.assertFalse(body["ok"])
+            self.assertIn("一句话", body["error"])
+
+    def test_frames_arrive_while_the_turn_is_still_running(self) -> None:
+        release = threading.Event()
+        calls = {"count": 0}
+
+        def fake_post(settings, messages, **kwargs):
+            calls["count"] += 1
+            if calls["count"] == 1:
+                release.wait(5)
+                return json.dumps(
+                    {"say": "先查一下今天的行程", "calls": [{"name": "day_plan"}]}, ensure_ascii=False
+                )
+            return json.dumps({"say": "", "calls": []}, ensure_ascii=False)
+
+        with mock.patch.dict(os.environ, {"NOTICEHUB_AGENT_SHELL": "1"}), mock.patch(
+            "noticehub.application.agent_chat._post", side_effect=fake_post
+        ):
+            base, _ = self._start()
+            response = urllib.request.urlopen(self._request(base, "今天怎么安排"), timeout=10)
+            self.addCleanup(response.close)
+            self.assertEqual(response.headers.get("Content-Type"), "text/event-stream; charset=utf-8")
+            self.assertIsNone(response.headers.get("Content-Length"), "SSE 不许发 Content-Length")
+
+            start_frame = self._read_frame(response)
+            self.assertEqual(start_frame["type"], "start")
+            self.assertFalse(release.is_set(), "这一轮还没跑完，start 就已经到了")
+
+            first_step = self._read_frame(response)
+            self.assertEqual(first_step["type"], "step")
+            self.assertEqual(first_step["step"]["kind"], "read")
+            self.assertFalse(release.is_set(), "过程行要在整轮结束前就到，不能等到 done 一起塞过来")
+
+            release.set()
+            frames = [start_frame, first_step]
+            while True:
+                frame = self._read_frame(response)
+                frames.append(frame)
+                if frame["type"] in ("done", "error"):
+                    break
+            done = frames[-1]
+            self.assertEqual(done["type"], "done", "正常收尾必须是 done，不是断流")
+            self.assertEqual([frame["type"] for frame in frames].count("done"), 1)
+
+            steps = []
+            for frame in frames:
+                if frame["type"] == "step":
+                    steps.append(frame["step"])
+                elif frame["type"] == "step_fix":
+                    steps[frame["index"]] = frame["step"]
+            self.assertEqual(steps, done["trace"], "过程区打完补丁与 done.trace 一致")
+            plan = [step["text"] for step in steps if step["kind"] == "plan"]
+            self.assertTrue(plan, "这一轮调了工具，过程里要有一条计划行")
+            # 过程行写「这一跳在做什么」，回答只进气泡：同一句不许被画两遍
+            # （11-23 用户报「再排明天下午明天下午从博雅居出发」就是抄了同一句）。
+            self.assertNotEqual(plan[-1], done["say"], "过程行不许逐字复述气泡")
+            self.assertNotIn(plan[-1], done["say"], "过程行不许是气泡的一部分")

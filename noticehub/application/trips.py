@@ -79,13 +79,17 @@ def _xy(place: dict[str, Any] | None) -> tuple[float, float] | tuple[()]:
     return (float(place["x"]), float(place["y"]))
 
 
-def free_windows(lessons: Sequence[dict[str, Any]], day_end: str = DAY_END) -> list[dict[str, Any]]:
+def free_windows(
+    lessons: Sequence[dict[str, Any]], day_end: str = DAY_END, start: str = DAY_START
+) -> list[dict[str, Any]]:
     """今天的可用时间窗：把课表挖掉之后剩下的整段空隙。
 
     没有课表就等于整天可用——排程会退化成「不撞课」而不是报错。
+    `start` 是这一天的起点（默认 08:00）：用户说「下午」就从 13:30 起算，
+    上午那份空隙不再算数，否则排出来的第一趟还是早上。
     返回 [{"start": "09:40", "end": "12:00", "minutes": 140}, ...]
     """
-    cursor = _clock_minutes(DAY_START)
+    cursor = _clock_minutes(start)
     limit = _clock_minutes(day_end)
     windows: list[dict[str, Any]] = []
     for lesson in sorted(lessons, key=lambda item: item["start"]):
@@ -409,17 +413,20 @@ def plan_day(
     today: dt.date | None = None,
     now: dt.datetime | None = None,
     day_end: str = DAY_END,
+    day_start: str = DAY_START,
     speed: float = WALK_M_PER_MIN,
 ) -> dict[str, Any]:
     """排今天的行程。纯函数：同样的输入永远同样的输出。
 
     `here` 是用户自己标的「我现在在哪」：标了就从这儿出发，比按课表猜准。
+    `day_start` 是这一天几点开始排（默认 08:00）：用户说「下午」就传 13:30，
+    上午那份空隙不再算，排出来的第一趟才真是下午。
     """
     today = today or (now or dt.datetime.now()).date()
     now = now or dt.datetime.now()
     weekday = today.isoweekday()
     today_lessons = [item for item in lessons if int(item.get("weekday") or 0) == weekday]
-    windows = free_windows(today_lessons, day_end=day_end)
+    windows = free_windows(today_lessons, day_end=day_end, start=day_start)
     origin = here or last_lesson_place(today_lessons, pois)
 
     usable, unscheduled, unscheduled_counts, unscheduled_total = _collect_candidates(
@@ -506,7 +513,7 @@ def plan_day(
                     }
                 )
 
-    checks = _checks(trips, today_lessons, origin, windows, today, here)
+    checks = _checks(today_lessons, origin, windows, here, start=day_start)
     return {
         "date": today.isoformat(),
         "weekday": weekday,
@@ -533,19 +540,21 @@ def plan_day(
 
 
 def _checks(
-    trips: list[dict[str, Any]],
     lessons: Sequence[dict[str, Any]],
     origin: dict[str, Any] | None,
     windows: list[dict[str, Any]],
-    day: dt.date,
     here: dict[str, Any] | None = None,
+    start: str = DAY_START,
 ) -> list[str]:
     lines: list[str] = []
     if lessons:
         lines.append("今天的课：%d 节，最晚一节 %s 下课" % (
             len(lessons), sorted(lessons, key=lambda item: item["end"])[-1]["end"]))
-    else:
+    elif start == DAY_START:
         lines.append("今天没课，整天可用")
+    if start != DAY_START:
+        # 只说「整天可用」是说谎：上午那段根本没用来排。
+        lines.append("%s 才开始排，上午的空隙不算" % start)
     if here is not None:
         lines.append("起点是你标的「%s」，路线从这儿算" % here["name"])
     elif origin is not None:
@@ -554,7 +563,6 @@ def _checks(
         lines.append("还没说你人在哪：说一句「我在图书馆」，路线就按你在的位置重排")
     if not windows:
         lines.append("今天没有够长的时间窗，可能排不出行程")
-    for trip in trips:
-        lines.append("这一趟 %d 件、走路 %d 分钟，%s 出发" % (
-            len(trip["stops"]), trip["walk_minutes"], trip["start_at"]))
+    # 每趟「几件、走路几分钟、几点出发」不在这里重复：这些数每趟抬头里都有
+    # （trip.start_at + walk_minutes + stops），说两遍只会把页脚堆成一大坨字。
     return lines

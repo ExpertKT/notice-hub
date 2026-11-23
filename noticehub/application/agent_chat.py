@@ -25,12 +25,14 @@ from noticehub.application.tasks import (
     set_task_pinned,
     set_task_urgent,
 )
+from noticehub.application import trips
 from noticehub.application.trips import WALK_M_PER_MIN
 from noticehub.domain.time import parse_iso
 from noticehub.doctor import sanitize
 from noticehub.timeutil import now_local
 
 AGENT_CHAT_PATH = "/api/agent/chat"
+AGENT_CHAT_STREAM_PATH = "/api/agent/chat/stream"
 LOGGER = logging.getLogger(__name__)
 # 模型通道失败时对用户说的话：厂商原文（HTTP 401、Incorrect API key、帮助链接）只进日志。
 _DOWN_WRITE = "模型这边连不上，我先按看到的记："
@@ -58,7 +60,8 @@ _SYSTEM = (
     "用户问路线、却没说自己在哪时，先问一句「你现在在哪栋楼」，别拿课表的地点当他在的地方。"
     "问路线、距离、顺路时也必须回复上述 JSON，先调用工具，不能自行编造里程或节省距离。"
     "问今天怎么安排、先办哪件、顺不顺路、要不要跑两趟时，先调用 day_plan，再回答。"
-    "day_plan 无必填参数，读取今天的课表、已有待办和常做的事；返回的站序、时刻、米数就是能说的数，不许另算。"
+    "day_plan 的 date 可选，写 YYYY-MM-DD；用户说哪天就传哪天（「明天」「后天」「周三」这类原话直接放进 date），没说才留空按今天，不许把「明天」当成今天。读取那天的课表、已有待办和常做的事；返回的站序、时刻、米数就是能说的数，不许另算。"
+    "day_plan 的 part 可选，用户说「上午」「下午」「晚上」就传这个词（也收 08:00 这种时刻）；说了时段就必须传，不许按早上排完在回答里道歉。"
     "用户只是问行程、没让新建待办时，不要调用 create。"
     "这一轮改动过任何待办（新建、改期、删除、置顶等），不要在回复里报行程数字；要报就先全部改完，再调一次 day_plan，只用它的新返回值。没改任何待办时，可以直接用 day_plan 的结果。"
     "plan_route 用 points（楼名或 POI 编号数组），可选 start；未填 start 时固定首点起步，不返回起点。"
@@ -89,6 +92,11 @@ _MISSED = ("只管群", "不在我的待办", "不在待办范围", "记下了",
 _PLAN = ("要去", "要见", "记得", "提醒我", "帮我记", "帮我加", "新建", "加一条", "记一下", "记上")
 # 句尾已经收过尾的字符；再接一句时不再补句号，否则就是「？。」。
 _TERMINATORS = "。！？!?…"
+# 会改数据的那几个工具：只有它们没落库时，模型的句子才作废、改用工具结果或失败说明。
+# day_plan / plan_route / poi_near 是只读查询，它们算出来的答案就是答案，不许被一行 detail 顶掉。
+_WRITE_TOOLS = frozenset({
+    "act", "create", "rename", "pin", "urgent", "reschedule", "clear_finished", "set_place",
+})
 
 
 def optional_get(path: str) -> tuple[str, bool] | None:
@@ -100,6 +108,8 @@ def optional_get(path: str) -> tuple[str, bool] | None:
 def optional_post(path: str) -> tuple[str, bool] | None:
     if path == AGENT_CHAT_PATH and agent_shell_enabled():
         return ("_route_post_api_agent_chat", False)
+    if path == AGENT_CHAT_STREAM_PATH and agent_shell_enabled():
+        return ("_route_post_api_agent_chat_stream", False)
     return None
 
 
@@ -113,6 +123,19 @@ def chat_ready(settings: Any) -> bool:
     return bool(getattr(settings, "dashscope_api_key", ""))
 
 
+def normalize_text(text: Any) -> str:
+    """这一句话的规范形与长度校验。
+
+    流式接口要在**开流之前**就能回 400，所以这段单独放出来给它用，别在路由里抄一遍。
+    """
+    raw = " ".join(str(text or "").split())
+    if not raw:
+        raise ValueError("请先写一句话")
+    if len(raw) > 500:
+        raise ValueError("一句话请控制在 500 字以内")
+    return raw
+
+
 def chat_turn(
     store: Any,
     settings: Any,
@@ -120,18 +143,30 @@ def chat_turn(
     text: str,
     *,
     poster: Callable[[list[dict[str, str]]], str] | None = None,
+    emit: Callable[[dict[str, Any]], None] | None = None,
+    on_delta: Callable[[str], None] | None = None,
+    on_think: Callable[[str], None] | None = None,
 ) -> dict[str, Any]:
-    raw = " ".join(str(text or "").split())
-    if not raw:
-        raise ValueError("请先写一句话")
-    if len(raw) > 500:
-        raise ValueError("一句话请控制在 500 字以内")
+    raw = normalize_text(text)
     sid = _session_id(session_id)
+    silent = [False]
+
+    def _emit(event: dict[str, Any]) -> None:
+        # 过程发不出去（客户端关了页面）只停止发事件；这一轮该落库的改动照常落库。
+        if emit is None or silent[0]:
+            return
+        try:
+            emit(event)
+        except Exception:  # noqa: BLE001 - 断开不该把执行到一半的一轮对话打断
+            silent[0] = True
+
+    _emit({"type": "start", "session_id": sid})
     if not chat_ready(settings):
         with _LOCK:
             session = _SESSIONS.setdefault(sid, {"history": [], "pending": ""})
             history = list(session["history"])
-        return _no_model_turn(store, settings, sid, raw, history)
+        # 过程在 _no_model_turn 里生成一条发一条；这里不再补发，否则同一步会出去两次。
+        return _no_model_turn(store, settings, sid, raw, history, emit=_emit)
     with _LOCK:
         session = _SESSIONS.setdefault(sid, {"history": [], "pending": ""})
         history = list(session["history"])
@@ -142,7 +177,18 @@ def chat_turn(
         [{"id": p["id"], "name": p["name"], "aliases": p.get("aliases", [])} for p in pois], ensure_ascii=False,
     )
     rows = _snapshot_rows(store)
-    trace: list[dict[str, Any]] = [
+    trace: list[dict[str, Any]] = []
+
+    def _add_step(step: dict[str, Any]) -> int:
+        """trace 怎么追加，过程事件就怎么发：一处追加一处 emit，两边不许各写一套。
+
+        返回这条在过程里的序号（前端按序号替换用；后端不再发 step_fix）。
+        """
+        trace.append(step)
+        _emit({"type": "step", "step": step})
+        return len(trace) - 1
+
+    _add_step(
         {
             "kind": "read",
             "text": "读了 %d 件待办%s%s" % (
@@ -151,17 +197,27 @@ def chat_turn(
                 "，和刚才 %d 轮对话" % (len(history) // 2) if history else "",
             ),
         }
-    ]
+    )
     changed = False
+    write_missed = False
     say = ""
     content = ""
     had_calls = False
     post_tool_say = ""
-    plan_step: dict[str, Any] | None = None
     last_outcomes: list[dict[str, Any]] = []
     local = {"pending": pending, "kept": False}
     before_ids = {str(task.get("id")) for task in store.list_tasks()}
-    send = poster or (lambda batch: _post(settings, batch))
+    gate = _prose_gate(on_delta) if on_delta else None
+
+    def _default_send(batch: list[dict[str, str]]) -> str:
+        if gate or on_think:
+            if gate is not None:
+                # 每一跳正文各算一份：上一跳的 say 已经收尾，这一跳得从头的 `{` 重新认。
+                gate.reset()
+            return _post(settings, batch, stream=True, on_delta=gate, on_think=on_think)
+        return _post(settings, batch)
+
+    send = poster or _default_send
     done: set[str] = set()
     degraded = False
 
@@ -189,15 +245,20 @@ def chat_turn(
             # 模型把上一跳那件事又说了一遍：再执行一次就是重复建单、重复改期
             break
         done.update(_call_key(call) for call in calls)
-        if say:
-            plan_step = {"kind": "plan", "text": say}
-            trace.append(plan_step)
+        # 过程区这条只说「这一跳要干什么」。原来是直接抄这一跳的 say —— 同一句就被画两遍
+        # （过程行一遍、气泡一遍），用户看到「再排明天下午明天下午从博雅居出发」。
+        plan_at = _add_step({"kind": "plan", "text": _hop_label(calls)})
         last_outcomes = [
             _run_call(store, settings, local, call, allow_confirm=bool(pending), user_text=raw)
             for call in calls
         ]
-        trace.extend(_call_trace(call, outcome) for call, outcome in zip(calls, last_outcomes))
+        for call, outcome in zip(calls, last_outcomes):
+            _add_step(_call_trace(call, outcome))
+        _fix_plan_facts(trace, plan_at, _hop_label(calls, last_outcomes), _emit)
         changed = changed or any(item.get("changed") for item in last_outcomes)
+        if any(str(call.get("name") or "") in _WRITE_TOOLS and not outcome.get("changed")
+               for call, outcome in zip(calls, last_outcomes)):
+            write_missed = True
         messages.append({"role": "assistant", "content": content})
         messages.append({"role": "user", "content": "工具结果：" + json.dumps(last_outcomes, ensure_ascii=False)})
         say = say or _say_from(last_outcomes)
@@ -221,26 +282,31 @@ def chat_turn(
                         _run_call(store, settings, local, call, allow_confirm=bool(pending), user_text=raw)
                         for call in calls
                     ]
-                    trace.extend(
-                        _call_trace(call, outcome) for call, outcome in zip(calls, last_outcomes)
-                    )
+                    for call, outcome in zip(calls, last_outcomes):
+                        _add_step(_call_trace(call, outcome))
                     changed = changed or any(item.get("changed") for item in last_outcomes)
+                    if any(str(call.get("name") or "") in _WRITE_TOOLS and not outcome.get("changed")
+                           for call, outcome in zip(calls, last_outcomes)):
+                        write_missed = True
                     say = say or _say_from(last_outcomes)
     if degraded:
         # 模型通道不通：走本地规则，真提的事真落库，查的事报本地数；厂商原文只进日志。
         outcome = _local_fallback(store, settings, raw, already_changed=changed, outcomes=last_outcomes)
-        trace.extend(outcome["trace"])
+        for step in outcome["trace"]:
+            _add_step(step)
         say, changed = outcome["say"], outcome["changed"]
     else:
         if not say:
-            say = post_tool_say or _say_from(last_outcomes) or "没说上，再说一次。"
-        if not changed and (last_outcomes or _missed_write(say)):
-            # 事实规则：这一轮没改到任何待办，模型的句子就不算数，一律用工具结果或失败说明。
-            # 关键词（_MISSED）只补「一句话都没调工具却说记下了」这条，不当唯一防线。
+            detail_say = "" if post_tool_say else _say_from(last_outcomes)
+            say = post_tool_say or detail_say or "没说上，再说一次。"
+        if not changed and (write_missed or _missed_write(say)):
+            # 事实规则只在这两种情况下顶替模型的句子：这一轮动过写类工具却没落库，
+            # 或者一句话都没调工具却说「记下了」。只读查询（day_plan / plan_route / poi_near）
+            # 跑完之后那句是它真算出来的答案，不许被一行 detail 盖掉——「顺路吗」那种
+            # 长回答原来是整段被丢掉，只剩「排了今天的行程：2 趟、5 站、1094 米」。
             say = _say_from(last_outcomes) or "还没写进待办。直接说要记的标题和时间。"
-            # 过程那条也要跟着改：气泡说没记下来、过程里却写着「已记」，用户没法判断信哪句。
-            if plan_step is not None:
-                plan_step["text"] = say
+            # 过程区那条不用跟着改：它写的是「这一跳要做什么」（记一条待办），
+            # 气泡写的是结果（没记成），两者本来就不是一句话。
     if changed:
         created = [str(task.get("id")) for task in store.list_tasks() if str(task.get("id")) not in before_ids]
         if created:
@@ -249,7 +315,7 @@ def chat_turn(
             except Exception as error:  # noqa: BLE001 - 排程出错不该把这一轮对话弄挂
                 LOGGER.warning("排程建议算不出来：%s", error)
             else:
-                trace.append(step)
+                _add_step(step)
                 say = _with_advice(say, advice)
     if pending and not local.get("kept") and not changed:
         local["pending"] = ""
@@ -361,6 +427,61 @@ def _parse(content: str) -> dict[str, Any]:
     return {"say": text, "calls": []}
 
 
+# 「明天」这类相对词由后端解析，不交给模型换算：查表加减天数而已，确定性的活不该赌模型；
+# 模型只负责把听到的那句原话塞进 date。
+_PLAN_DAY_WORDS = {"今天": 0, "今日": 0, "明天": 1, "明日": 1, "后天": 2}
+_PLAN_WEEKDAYS = {"一": 1, "二": 2, "三": 3, "四": 4, "五": 5, "六": 6, "日": 7, "天": 7}
+# 「下午」这类时段同样是查表：起点时刻是排程的输入，不该让模型自己换算。
+_PLAN_PARTS = {"上午": "08:00", "早上": "08:00", "下午": "13:30", "晚上": "18:30"}
+
+
+def _plan_date(raw: Any) -> tuple[dt.date, str]:
+    """day_plan 的 date：说出哪天就排哪天，认不出按今天并明说，绝不静默错天。"""
+    today = now_local().date()
+    text = str(raw or "").strip()
+    if not text:
+        return today, ""
+    offset = _PLAN_DAY_WORDS.get(text)
+    if offset is not None:
+        return today + dt.timedelta(days=offset), ""
+    if text.startswith(("周", "星期", "礼拜")):
+        weekday = _PLAN_WEEKDAYS.get(text[-1])
+        if weekday:
+            # 「周一」说在周三就是下周一、说在周一就是当天：往后找最近的那一天。
+            return today + dt.timedelta(days=(weekday - today.isoweekday()) % 7), ""
+    try:
+        return dt.date.fromisoformat(text), ""
+    except ValueError:
+        return today, "没认出「%s」是哪天，这一轮按今天算" % text
+
+
+def _plan_part(raw: Any) -> tuple[str, str]:
+    """day_plan 的 part：用户说「下午」就下午排，认不出就按整天并明说。
+
+    返回 (起点 "HH:MM", 说给用户听的词)。上午/下午/晚上查表，`08:00` 这种直接时刻照收；
+    认不出的不猜——按早上 08:00 排，并在 detail 里说清「没认出「X」，这一轮按上午算」。
+    """
+    text = str(raw or "").strip()
+    if not text:
+        return "", ""
+    start = _PLAN_PARTS.get(text)
+    if start:
+        return start, text
+    if len(text) == 5 and text[2] == ":" and text[:2].isdigit() and text[3:].isdigit():
+        if 0 <= int(text[:2]) < 24 and 0 <= int(text[3:]) < 60:
+            return text, text
+    return "", "没认出「%s」是上午还是下午，这一轮按上午算" % text
+
+
+def _plan_day_label(day: dt.date) -> str:
+    """说给用户听的那一天：今天不加日期（跟原来的说法一致），其余说清是哪天。"""
+    offset = (day - now_local().date()).days
+    if offset == 0:
+        return "今天"
+    name = {1: "明天", 2: "后天"}.get(offset)
+    return "%s（%s）" % (name, day.isoformat()) if name else day.isoformat()
+
+
 def _run_call(
     store: Any,
     settings: Any,
@@ -373,13 +494,40 @@ def _run_call(
     name = str(call.get("name") or "")
     try:
         if name == "day_plan":
-            result = today_plan(store, settings)
+            day, note = _plan_date(call.get("date"))
+            day_start, part = _plan_part(call.get("part"))
+            result = today_plan(store, settings, date=day, day_start=day_start or None)
             counts = result["counts"]
-            detail = "排了今天的行程：%s 趟、%s 站、%s 米" % (
-                counts["trips"], counts["stops"], counts["distance_m"],
+            when = _plan_day_label(day)
+            # 「下午」进到「排了明天下午的行程」里；直接给时刻的（13:30）挂在旁边说。
+            slot = part if part in _PLAN_PARTS else ""
+            detail = "排了%s%s的行程：%s 趟、%s 站、%s 米" % (
+                when, slot, counts["trips"], counts["stops"], counts["distance_m"],
             )
             if not result["trips"]:
-                detail += "；今天没有可排的行程，请查看未排事项和检查说明"
+                detail += "；%s%s没有可排的行程，请查看未排事项和检查说明" % (when, slot)
+            besides = []
+            if day_start and day_start != trips.DAY_START:
+                besides.append("%s 出发" % day_start)
+            borrowed = (result.get("here") or {})
+            if borrowed.get("borrowed_from") and borrowed.get("name"):
+                # 起点是沿用最近标的：说出来，别让用户以为那天标过、也别让他再说一遍。
+                besides.append("起点沿用你 %s 标的%s" % (
+                    str(borrowed["borrowed_from"])[5:], borrowed["name"],
+                ))
+            if besides:
+                detail += "（%s）" % "，".join(besides)
+            overflow = result.get("overflow") or []
+            if overflow:
+                # 起点推后挤掉的事不许悄悄消失：一件一件点名，用户才知道下午排不下什么。
+                detail += "；这几件排不进%s：%s" % (
+                    slot or when, "、".join(str(item.get("title") or "") for item in overflow),
+                )
+            if note:
+                detail += "；" + note
+            if part.startswith("没认出"):
+                # 认不出的时段不装成认得：照 08:00 排了，就得说清是按早上算的。
+                detail += "；" + part
             return {"ok": True, "changed": False, "detail": detail, "result": result}
         if name == "here":
             place = str(call.get("place") or call.get("summary") or "").strip()
@@ -395,7 +543,9 @@ def _run_call(
             return {
                 "ok": True,
                 "changed": False,
-                "detail": "起点改成「%s」；今天 %s 趟、%s 站、%s 米" % (
+                # 这里的数是今天重排之后的（today_plan 不带 date），必须写明是哪一天：
+                # 实测踩过，用户问「明天」时这一行和紧跟的 day_plan 行并排看像两个矛盾的数。
+                "detail": "起点改成「%s」（今天从这走：%s 趟、%s 站、%s 米）" % (
                     here["name"], counts["trips"], counts["stops"], counts["distance_m"],
                 ),
                 "result": plan,
@@ -771,12 +921,27 @@ def _match_task(rows: list[dict[str, Any]], fragment: str) -> tuple[dict[str, An
     return None, "本地规则对上 %d 条「%s」，说清是哪一件" % (len(hits), frag)
 
 
-def _no_model_turn(store: Any, settings: Any, sid: str, raw: str, history: list[dict[str, str]]) -> dict[str, Any]:
+def _no_model_turn(
+    store: Any,
+    settings: Any,
+    sid: str,
+    raw: str,
+    history: list[dict[str, str]],
+    emit: Callable[[dict[str, Any]], None] | None = None,
+) -> dict[str, Any]:
     """没有模型（没钥匙、或关掉了）时的窄口径本地规则：只认查、提、改三类。
 
     trace 和 say 都自报「本地规则」，不许把这句算成模型的决定。
+    这条路径自己造 trace 直接 return，不经过 chat_turn 后面那些追加点，所以过程事件得自己发。
     """
-    trace: list[dict[str, Any]] = [{"kind": "rule", "text": _RULE_STEP}]
+    trace: list[dict[str, Any]] = []
+
+    def _add(step: dict[str, Any]) -> None:
+        trace.append(step)
+        if emit is not None:
+            emit({"type": "step", "step": step})
+
+    _add({"kind": "rule", "text": _RULE_STEP})
     local: dict[str, Any] = {"pending": "", "kept": True}
     rows = _snapshot_rows(store)
     say, changed = "", False
@@ -800,7 +965,7 @@ def _no_model_turn(store: Any, settings: Any, sid: str, raw: str, history: list[
                 {"name": "reschedule", "task_id": task.get("id"), "deadline": deadline},
                 allow_confirm=False, user_text=raw,
             )
-            trace.append(_call_trace({"name": "reschedule"}, outcome))
+            _add(_call_trace({"name": "reschedule"}, outcome))
             say, changed = str(outcome.get("detail") or ""), bool(outcome.get("changed"))
     elif finished:
         task, error = _match_task(rows, finished.group(1))
@@ -812,7 +977,7 @@ def _no_model_turn(store: Any, settings: Any, sid: str, raw: str, history: list[
                 {"name": "act", "task_id": task.get("id"), "action": "done"},
                 allow_confirm=False, user_text=raw,
             )
-            trace.append(_call_trace({"name": "act"}, outcome))
+            _add(_call_trace({"name": "act"}, outcome))
             say, changed = str(outcome.get("detail") or ""), bool(outcome.get("changed"))
     elif head:
         title = raw[len(head):].lstrip("：:,， ")
@@ -824,7 +989,7 @@ def _no_model_turn(store: Any, settings: Any, sid: str, raw: str, history: list[
         if parse_iso(deadline) is not None:
             call["deadline"] = deadline
         outcome = _run_call(store, settings, local, call, allow_confirm=False, user_text=raw)
-        trace.append(_call_trace(call, outcome))
+        _add(_call_trace(call, outcome))
         say, changed = str(outcome.get("detail") or ""), bool(outcome.get("changed"))
         if changed:
             try:
@@ -832,7 +997,7 @@ def _no_model_turn(store: Any, settings: Any, sid: str, raw: str, history: list[
             except Exception as error:  # noqa: BLE001 - 排程出错不该把这一轮对话弄挂
                 LOGGER.warning("排程建议算不出来：%s", error)
             else:
-                trace.append(step)
+                _add(step)
                 say = _with_advice(say, advice)
     elif near is not None:
         place = near.group(1).strip()
@@ -841,7 +1006,7 @@ def _no_model_turn(store: Any, settings: Any, sid: str, raw: str, history: list[
             {"name": "poi_near", "place": place, "radius_m": 500},
             allow_confirm=False, user_text=raw,
         )
-        trace.append(_call_trace({"name": "poi_near"}, outcome))
+        _add(_call_trace({"name": "poi_near"}, outcome))
         say = str(outcome.get("detail") or "")
         places = (outcome.get("result") or {}).get("places") or []
         if places:
@@ -850,7 +1015,7 @@ def _no_model_turn(store: Any, settings: Any, sid: str, raw: str, history: list[
             )
     elif trip_ask:
         outcome = _run_call(store, settings, local, {"name": "day_plan"}, allow_confirm=False, user_text=raw)
-        trace.append(_call_trace({"name": "day_plan"}, outcome))
+        _add(_call_trace({"name": "day_plan"}, outcome))
         say = str(outcome.get("detail") or "")
         trips = (outcome.get("result") or {}).get("trips") or []
         if trips:
@@ -868,7 +1033,7 @@ def _no_model_turn(store: Any, settings: Any, sid: str, raw: str, history: list[
             say += "，最近一件「%s」%s 截止" % (nearest.get("summary"), nearest.get("deadline"))
         elif open_rows:
             say += "，都没填截止时间"
-        trace.append({"kind": "read", "text": "本地规则读了 %d 件待办" % len(rows)})
+        _add({"kind": "read", "text": "本地规则读了 %d 件待办" % len(rows)})
     if not say:
         say = _RULE_DUNNO
     with _LOCK:
@@ -924,6 +1089,112 @@ def _route_advice(store: Any, settings: Any, created: list[str]) -> tuple[str, d
     return "今天排不进去了：这件没有可排的地点。", {"kind": "plan", "text": "排程：这件没进今天的行程"}
 
 
+_HOP_LABELS = (
+    ("day_plan", "排一下行程"),
+    ("plan_route", "算一下顺路"),
+    ("poi_near", "看附近有什么"),
+    ("here", "记下你在哪"),
+    ("set_place", "给待办标地点"),
+    ("create", "记一条待办"),
+    ("rename", "改个标题"),
+    ("reschedule", "换个时间"),
+    ("clear_finished", "清掉做完的"),
+    ("pin", "调一下置顶"),
+    ("urgent", "标一下紧急"),
+    ("act", "改待办"),
+)
+
+
+_HOP_PARTS = {"08:00": "上午", "13:30": "下午", "18:30": "晚上"}
+
+
+def _short_day(said: str) -> str:
+    """过程行里的日子收窄成标签塞得下的写法：ISO 缩成 MM-DD，相对词与周X 原样，认不出的干脆不写。
+
+    以前是拿 `[:12]` 硬截，只要模型多给一个字就会把词切一半（「排2026-11-24下的行程」）。
+    """
+    text = str(said or "").strip()
+    if not text:
+        return ""
+    try:
+        return dt.date.fromisoformat(text).strftime("%m-%d")
+    except ValueError:
+        pass
+    if text in _PLAN_DAY_WORDS or text.startswith(("周", "星期", "礼拜")):
+        return text
+    return ""
+
+
+def _plan_hop_word(call: dict[str, Any], outcome: dict[str, Any] | None = None) -> str:
+    """排行程那一行的词：工具真排出来是哪天、从几点起，就这么写。
+
+    模型说「tomorrow」时 `_plan_date` 认不出、按今天排并在 detail 里说明；
+    标签要是照抄参数就会写「排tomorrow的行程」，跟气泡的「排了今天的行程」两处对不上。
+    参数里没提哪天/哪半天就只说「排一下行程」，别替用户补一个他没说的事实。
+    """
+    said_day = str(call.get("date") or "").strip()
+    if said_day in {"今天", "今日"}:
+        said_day = ""
+    said_part = str(call.get("part") or "").strip()
+    if not said_day and not said_part:
+        return "排一下行程"
+    result = (outcome or {}).get("result") or {}
+    when = ""
+    day = str(result.get("date") or "")
+    if day:
+        try:
+            target = dt.date.fromisoformat(day)
+        except ValueError:
+            target = None
+        if target is not None:
+            offset = (target - now_local().date()).days
+            when = {0: "今天", 1: "明天", 2: "后天"}.get(offset) or target.strftime("%m-%d")
+    part = ""
+    if said_part:
+        windows = result.get("windows") or []
+        start = str((windows[0] or {}).get("start") or "") if windows else ""
+        # 空档被课表推后时（13:30 → 14:00）第一个空档不再对得上整点，
+        # 这时仍用模型说的那个半天：它说的是「下午」，没有说错。
+        part = _HOP_PARTS.get(start, "") or (said_part if said_part in _PLAN_PARTS else "")
+    text = (when or _short_day(said_day)) + part
+    return "排%s的行程" % text if text else "排一下行程"
+
+
+def _fix_plan_facts(
+    trace: list[dict[str, Any]], at: int, text: str, emit: Callable[[dict[str, Any]], None]
+) -> None:
+    """工具跑完了：过程行说的那天/那个时段要是跟真排出来的不一样，就地改对。
+
+    只改事实，不改措辞——把整段回答盖上去就成了第二份气泡（11-22 那条口径是
+    「事实一致」，不是「逐字复制」）。
+    """
+    if at >= len(trace) or trace[at].get("text") == text:
+        return
+    trace[at]["text"] = text
+    emit({"type": "step_fix", "index": at, "step": trace[at]})
+
+
+def _hop_label(calls: list[dict[str, Any]], outcomes: list[dict[str, Any]] | None = None) -> str:
+    """过程区那一行：这一跳要做什么，用工具名拼一句短的，不抄模型的回答。
+
+    抄回答会让同一句在屏幕上出现两遍（过程行一遍、气泡一遍），
+    用户看到的就是「再排明天下午明天下午从博雅居出发」。
+    """
+    words: list[str] = []
+    for index, call in enumerate(calls):
+        name = str(call.get("name") or "")
+        word = next((label for key, label in _HOP_LABELS if key == name), "") or name or "做一步"
+        place = str(call.get("place") or "").strip()
+        if place and name in {"here", "set_place"}:
+            word = "%s：%s" % (word, place)
+        if name == "day_plan":
+            word = _plan_hop_word(call, outcomes[index] if outcomes and index < len(outcomes) else None)
+        if word not in words:
+            words.append(word)
+    # 过程行是标签不是句子：超过 24 字就截断，否则它又变回一句「回答」。
+    return ("，再".join(words) or "做一步")[:24]
+
+
 def _call_key(call: dict[str, Any]) -> str:
     """同一个工具、同一组参数 = 同一件事，一轮里只做一次。"""
     args = {k: v for k, v in call.items() if k != "name"}
@@ -976,11 +1247,206 @@ def _payload(settings: Any, messages: list[dict[str, str]]) -> dict[str, Any]:
     return payload
 
 
-def _post(settings: Any, messages: list[dict[str, Any]], *, timeout: int | None = None) -> str:
+_UNESCAPE = {'"': '"', "\\": "\\", "/": "/", "b": "\b", "f": "\f", "n": "\n", "r": "\r", "t": "\t"}
+
+
+class _SayStream:
+    """正文是 JSON 时，把 `say` 那个字符串边收边吐出去。
+
+    要调工具的一跳，正文整段是 `{"say":…,"calls":[…]}`：整段推给气泡等于给用户看协议，
+    整段扣着不给又让「最后给出回答」这一步在页面上看不见。所以只把 `say` 提前显示：
+    用什么工具、改没改成，仍以整段正文的 _parse 为准，这里一个业务判断都不做。
+    认不出 JSON 结构（没有 say、say 不是字符串、转义坏了）就一个字都不发，由退路负责。
+    """
+
+    _KEY = '"say"'
+
+    def __init__(self, emit_delta: Callable[[str], None]) -> None:
+        self.emit = emit_delta
+        self.buf = ""
+        self.pos = 0
+        self.stage = "key"  # key → colon → open → body → done
+        self.esc = ""  # "" / "e"（见到反斜杠）/ "u"（攒 \uXXXX）
+        self.hex = ""
+        self.high = ""  # 代理对的高半，等下一个 \u 拼起来
+        self.out: list[str] = []
+
+    def push(self, chunk: str) -> None:
+        text = str(chunk or "")
+        if not text or self.stage == "done":
+            return
+        self.buf += text
+        self.out = []
+        self._scan()
+        if self.out:
+            # 一个上游 chunk 攒成一条 delta：不按字符发，帧数不跟着字数涨。
+            piece = "".join(self.out)
+            self.out = []
+            self.emit(piece)
+
+    def _scan(self) -> None:
+        buf, n = self.buf, len(self.buf)
+        while self.pos < n and self.stage != "done":
+            ch = buf[self.pos]
+            if self.stage == "key":
+                hit = buf.find(self._KEY, self.pos)
+                if hit < 0:
+                    # key 可能被切在两个 chunk 中间：留住能拼上的尾巴，前面的丢掉。
+                    self.pos = max(self.pos, n - len(self._KEY) + 1)
+                    return
+                self.pos = hit + len(self._KEY)
+                self.stage = "colon"
+                continue
+            if self.stage == "colon":
+                self.pos += 1
+                if ch.isspace():
+                    continue
+                self.stage = "open" if ch == ":" else "key"
+                continue
+            if self.stage == "open":
+                self.pos += 1
+                if ch.isspace():
+                    continue
+                self.stage = "body" if ch == '"' else "key"
+                continue
+            self._scan_body(buf, n)
+
+    def _scan_body(self, buf: str, n: int) -> None:
+        while self.pos < n:
+            ch = buf[self.pos]
+            self.pos += 1
+            if self.esc == "e":
+                if ch == "u":
+                    self.esc, self.hex = "u", ""
+                else:
+                    self.esc = ""
+                    self._put(_UNESCAPE.get(ch, ch))
+                continue
+            if self.esc == "u":
+                if ch not in "0123456789abcdefABCDEF" or len(self.hex) >= 4:
+                    self.stage = "done"  # 认不出的转义不猜：这一跳剩下的不发
+                    return
+                self.hex += ch
+                if len(self.hex) == 4:
+                    self.esc = ""
+                    self._put(chr(int(self.hex, 16)))
+                continue
+            if ch == "\\":
+                self.esc = "e"
+            elif ch == '"':
+                self.stage = "done"
+                return
+            else:
+                self._put(ch)
+
+    def _put(self, ch: str) -> None:
+        code = ord(ch)
+        if self.high:
+            if 0xDC00 <= code <= 0xDFFF:
+                self.out.append(chr(0x10000 + ((ord(self.high) - 0xD800) << 10) + (code - 0xDC00)))
+                self.high = ""
+                return
+            self.high = ""  # 高半后面不是低半：这半对不成立
+        if 0xD800 <= code <= 0xDBFF:
+            self.high = ch
+            return
+        self.out.append(ch)
+
+
+def _prose_gate(emit_delta: Callable[[str], None]) -> Callable[[str], None]:
+    """把正文增量过滤一道，只让「人话」出去。
+
+    先看首个非空白字符：散文照旧逐字发；JSON 报文（`{"say":…,"calls":[…]}`）整段不推，
+    只把 `say` 里的字符串交给 _SayStream 提前显示。判断按每一跳正文各算一次，
+    由 reset() 开头，多轮工具调用里每一跳的 say 都能流出来。
+    """
+    state = {"head": "", "mode": "", "say": _SayStream(emit_delta)}
+
+    def reset() -> None:
+        state["head"] = ""
+        state["mode"] = ""
+        state["say"] = _SayStream(emit_delta)
+
+    def push(chunk: str) -> None:
+        text = str(chunk or "")
+        if not text:
+            return
+        if state["mode"] == "json":
+            state["say"].push(text)
+            return
+        if state["mode"] == "prose":
+            emit_delta(text)
+            return
+        state["head"] += text
+        head = state["head"].lstrip()
+        if not head:
+            return
+        if head.startswith(("{", "[")):
+            state["mode"] = "json"
+            buffered = state["head"]
+            state["head"] = ""
+            state["say"].push(buffered)  # 开头这段里可能已经带着 `"say":"…` 的前半
+            return
+        state["mode"] = "prose"
+        emit_delta(state["head"])
+        state["head"] = ""
+
+    push.reset = reset  # type: ignore[attr-defined] - 每跳正文开头由 chat_turn 调用
+    return push
+
+
+def _read_sse(
+    response: Any,
+    *,
+    on_delta: Callable[[str], None] | None = None,
+    on_think: Callable[[str], None] | None = None,
+) -> str:
+    """读 OpenAI 兼容的 SSE，返回整段 content；reasoning 增量只进 on_think。"""
+    pieces: list[str] = []
+    for raw in response:
+        line = raw.decode("utf-8", "replace").strip()
+        if not line.startswith("data:"):
+            continue
+        body = line[len("data:") :].strip()
+        if body == "[DONE]":
+            break
+        if not body:
+            continue
+        try:
+            chunk = json.loads(body)
+        except json.JSONDecodeError:
+            continue
+        choices = chunk.get("choices") if isinstance(chunk, dict) else None
+        if not choices:
+            continue
+        delta = choices[0].get("delta") or {}
+        think = delta.get("reasoning_content")
+        if isinstance(think, str) and think and on_think is not None:
+            on_think(think)
+        piece = delta.get("content")
+        if isinstance(piece, str) and piece:
+            pieces.append(piece)
+            if on_delta is not None:
+                on_delta(piece)
+    return "".join(pieces)
+
+
+def _post(
+    settings: Any,
+    messages: list[dict[str, Any]],
+    *,
+    timeout: int | None = None,
+    stream: bool = False,
+    on_delta: Callable[[str], None] | None = None,
+    on_think: Callable[[str], None] | None = None,
+) -> str:
     endpoint = str(getattr(settings, "dashscope_endpoint", "") or "")
     if str(getattr(settings, "llm_backend", "") or "").strip().lower() == "ollama" and not endpoint:
         endpoint = "http://127.0.0.1:11434/v1/chat/completions"
-    data = json.dumps(_payload(settings, messages), ensure_ascii=False).encode("utf-8")
+    payload = _payload(settings, messages)
+    if stream:
+        payload["stream"] = True
+    data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
     headers = {"Content-Type": "application/json"}
     key = str(getattr(settings, "dashscope_api_key", "") or "")
     if key:
@@ -997,6 +1463,10 @@ def _post(settings: Any, messages: list[dict[str, Any]], *, timeout: int | None 
         budget = max(15, int(timeout))
     try:
         with urllib.request.urlopen(request, timeout=budget) as response:  # noqa: S310
+            # 上游不支持流式时（有些兼容网关直接忽略 stream），返回的是普通 JSON：
+            # 照旧读整段，不发 think/delta。这条退路必须留着。
+            if stream and "event-stream" in str(response.headers.get("Content-Type") or ""):
+                return _read_sse(response, on_delta=on_delta, on_think=on_think)
             parsed = json.loads(response.read().decode("utf-8", "replace"))
         return str(parsed["choices"][0]["message"]["content"])
     except (KeyError, IndexError, TypeError, json.JSONDecodeError) as error:

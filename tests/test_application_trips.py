@@ -127,6 +127,13 @@ class FreeWindowsTest(unittest.TestCase):
         windows = free_windows([_lesson("09:00", "10:00"), _lesson("10:10", "11:00")])
         self.assertNotIn("10:00", [w["start"] for w in windows])
 
+    def test_start_moves_the_first_window_to_the_afternoon(self) -> None:
+        """「下午」是排程输入：上午那段空隙不算，第一趟才真在下午。"""
+        self.assertEqual(free_windows([], start="13:30")[0]["start"], "13:30")
+        windows = free_windows([_lesson("14:00", "15:40")], start="13:30")
+        self.assertEqual(windows[0]["start"], "13:30")
+        self.assertEqual(windows[0]["end"], "14:00", "说下午还是把上午那半天算进去了")
+
 
 class PlanDayTest(unittest.TestCase):
     def test_future_deadline_is_unscheduled_with_reason(self) -> None:

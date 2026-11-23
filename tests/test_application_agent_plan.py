@@ -379,6 +379,46 @@ class HereTest(unittest.TestCase):
                 plan = today_plan(_Store(self.TASK), settings)
         self.assertIn("你的位置文件坏了", " ".join(plan["warnings"]))
 
+    def test_here_carries_over_to_tomorrow_and_says_which_day(self) -> None:
+        """位置说的是「我现在在哪」：排明天时沿用今天标的，并且把来源那天写进 plan。
+
+        用户实测那一轮：说了「我在博雅居」、排明天，起点却被当成没标，转头让用户再说一遍。
+        """
+        tomorrow = self.NOW.date() + dt.timedelta(days=1)
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = SimpleNamespace(data_dir=Path(tmp))
+            with patch("noticehub.application.agent_plan.now_local", return_value=self.NOW):
+                save_here(settings, {"place": "第一餐厅"})
+                plan = today_plan(_Store(self.TASK), settings, date=tomorrow)
+        self.assertIsNotNone(plan["here"], "今天标的点排明天时不该消失")
+        self.assertEqual(plan["here"]["borrowed_from"], self.NOW.date().isoformat())
+        self.assertEqual(plan["origin"]["id"], "canteen1")
+        self.assertEqual(plan["trips"][0]["from_place"], "canteen1",
+                         "行程起点必须真是那栋楼，不是默认位置")
+
+    def test_here_carries_over_to_the_day_after_tomorrow_too(self) -> None:
+        """不是只对「明天」写死的分支：后天同样沿用。"""
+        later = self.NOW.date() + dt.timedelta(days=2)
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = SimpleNamespace(data_dir=Path(tmp))
+            with patch("noticehub.application.agent_plan.now_local", return_value=self.NOW):
+                save_here(settings, {"place": "第一餐厅"})
+                plan = today_plan(_Store(self.TASK), settings, date=later)
+        self.assertEqual(plan["here"]["borrowed_from"], self.NOW.date().isoformat())
+        self.assertEqual(plan["origin"]["id"], "canteen1")
+        self.assertEqual(plan["trips"][0]["from_place"], "canteen1")
+
+    def test_no_here_never_invents_a_start_point_for_tomorrow(self) -> None:
+        """从没标过位置：排明天也只能没有起点，不许凭空造一个、更不许写 borrowed_from。"""
+        tomorrow = self.NOW.date() + dt.timedelta(days=1)
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = SimpleNamespace(data_dir=Path(tmp))
+            with patch("noticehub.application.agent_plan.now_local", return_value=self.NOW):
+                plan = today_plan(_Store(self.TASK), settings, date=tomorrow)
+        self.assertIsNone(plan["here"])
+        self.assertIsNone(plan["origin"])
+        self.assertIn("还没说你人在哪", " ".join(plan["checks"]))
+
 
 class PlanOrderTest(unittest.TestCase):
     """拖出来的站序：按天存、按天读，不串日；空 order 等于把这一天的手排清掉。"""

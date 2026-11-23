@@ -67,9 +67,12 @@
   --space-5:calc(20px * var(--ui-scale));--space-6:calc(24px * var(--ui-scale));
   --space-8:calc(32px * var(--ui-scale));--space-10:calc(40px * var(--ui-scale));
   --space-12:calc(48px * var(--ui-scale));
-  /* 圆角：只有 6 / 10 / 14 / 999（+ 正圆）。原型 --r-xl:20px 定义了却没用，这里不加。
-     4px 只留给 16px 见方的复选框（--r-1），不参与卡片/控件分档。 */
-  --r-1:4px;--r-2:6px;--r-3:10px;--r-5:14px;--r-full:999px;--r-circle:50%;
+  /* 圆角四档，全站只认这四个 token（参考 Apple 的连续圆角梯度）：
+     --r-1 8px 微型控件与悬停高亮；--r-2 10px 小按钮/输入/标签；
+     --r-3 14px 按钮/卡片/面板；--r-5 20px dock/弹层/大浮层。
+     嵌套时内圆角 = 外圆角 − 内边距（见 .map-tools 与 .settings-group>summary），
+     整宽的列表行要么裁在容器里（overflow:hidden），要么自己取 --r-1。 */
+  --r-1:8px;--r-2:10px;--r-3:14px;--r-5:20px;--r-full:999px;--r-circle:50%;
   /* 层级 */
   --z-sticky:900;--z-panel:1180;--z-overlay:1300;--z-grain:60;
   /* 动效 */
@@ -184,8 +187,12 @@ summary::-webkit-details-marker{display:none}
   body{padding-top:var(--space-4)}
   .top-shell .masthead-row{position:sticky;top:var(--sticky-top);left:auto;transform:none;width:max-content;margin-inline:auto}
   /* 宽屏这条吸顶是普通流里的元素，原来直接贴着下面的概览卡（实测底边 66 = 概览顶边 66）。
-     下沿间距与页内主分隔同一档（24）：一排导航挤在概览卡上不叫紧凑，叫没留空。 */
-  .top-shell .masthead-row{margin-bottom:var(--space-5)}
+     下沿间距与页内主分隔同一档（--space-6 = 24）：一排导航挤在概览卡上不叫紧凑，叫没留空。
+     曾经写的是 --space-5（20），跟注释里的 24 差一档，看着就是「贴上去了」。
+     但只改 margin-bottom 没用：这条是 sticky，滚不动的 #stage 把它钉在 stage 顶 +16，
+     布局盒却还留在原位，于是量出来的间距总比看到的大 16（写 24 只剩 8）。
+     margin-top 补的正是这一档——让布局盒落在它实际出现的位置，看到的间距才等于 24。 */
+  .top-shell .masthead-row{margin-top:var(--space-4);margin-bottom:var(--space-6)}
 }
 .masthead-row{
   position:fixed;top:var(--space-4);left:50%;transform:translateX(-50%);
@@ -260,12 +267,12 @@ html[data-theme=dark] .tabs button:hover{background:var(--paper-sink);color:var(
 }
 .announce-bell-badge[hidden]{display:none}
 .local-badge{display:inline-flex;align-items:center;gap:var(--space-1);color:var(--faint);font-size:var(--fs-2)}
-.local-badge i{width:6px;height:6px;border-radius:50%;background:var(--ok)}
+.local-badge i{width:6px;height:6px;border-radius:var(--r-circle);background:var(--ok)}
 .host-state{
   display:inline-flex;align-items:center;gap:var(--space-1);min-height:30px;padding:0 var(--space-3);
   border:1px solid var(--line);border-radius:var(--r-2);color:var(--dim);font-size:var(--fs-2);
 }
-.host-state i{width:6px;height:6px;border-radius:50%;background:var(--faint)}
+.host-state i{width:6px;height:6px;border-radius:var(--r-circle);background:var(--faint)}
 .host-state[data-state=active] i{background:var(--ok)}
 .host-state[data-state=idle] i{background:var(--warn)}
 .host-state[data-state=offline] i{background:var(--bad)}
@@ -375,7 +382,7 @@ body:not([data-tab]) .workspace,body[data-tab=tasks] .workspace{display:none}
 .sp-title{font-size:var(--fs-3);line-height:1.45;color:var(--ink)}
 .sp-meta{display:flex;flex-wrap:wrap;gap:var(--space-2);font-size:var(--fs-2);color:var(--dim)}
 .sp-dots{display:flex;justify-content:center;gap:6px;margin-top:var(--space-2)}
-.sp-dot{width:6px;height:6px;border-radius:999px;background:var(--line-strong)}
+.sp-dot{width:6px;height:6px;border-radius:var(--r-full);background:var(--line-strong)}
 .sp-dot.is-on{background:var(--teal);width:14px}
 /* 点完跳过去的那张闪一下：手机上滚了一屏多，不给个落点标记根本找不着是哪张。
    1.6 秒看第二遍就烦，压到 400ms（页面动效上限），描边亮到一半就开始收。 */
@@ -385,15 +392,15 @@ body:not([data-tab]) .workspace,body[data-tab=tasks] .workspace{display:none}
 .agent-dock{isolation:isolate;background:transparent;border-color:transparent}
 .agent-dock::before{content:"";position:absolute;inset:-1px;z-index:-1;border:1px solid var(--line);border-radius:inherit;background:var(--paper-raise);transform-origin:top left;pointer-events:none}
 .agent-dock[data-state=idle]{justify-content:center;align-items:center}
-/* 对话态顶上留一条抬头，右边一颗「收起」把对话折回待机态——没有它就只能刷新页面才回得去地图。 */
-.agent-head{flex:none;display:grid;grid-template-columns:1fr auto 1fr;align-items:center;gap:var(--space-2);padding:var(--space-1) var(--space-4);border-bottom:1px solid var(--line)}
-.agent-head-title{font-size:var(--fs-3);color:var(--dim)}
-.agent-collapse{grid-column:2;display:grid;place-items:center;min-height:44px;min-width:44px;padding:0;border:0;border-radius:var(--r-full);background:transparent;color:var(--ink);cursor:pointer;transition:transform 120ms var(--ease-out),background 120ms var(--ease-out)}
+/* 对话态顶上一行只放「待办 N 件」和右边那颗「收起」（用户 11-22：不要单独的「对话」抬头，
+   收起挪到计数同一排）。没有收起就只能刷新页面才回得去地图。 */
+.agent-topline{flex:none;display:flex;align-items:center;justify-content:space-between;gap:var(--space-1);padding-right:var(--space-1)}
+.agent-collapse{display:grid;place-items:center;min-height:44px;min-width:44px;padding:0;border:0;border-radius:var(--r-full);background:transparent;color:var(--ink);cursor:pointer;transition:transform 120ms var(--ease-out),background 120ms var(--ease-out)}
 .agent-collapse svg{width:20px;height:20px;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
 .agent-collapse:hover{background:var(--paper-sink)}
 .agent-collapse:active{transform:scale(.97)}
-.agent-dock[data-state=idle] .agent-head{display:none}
-.agent-count{flex:none;margin:0;padding:var(--space-4) var(--space-5) 0 calc(var(--space-5) + var(--space-3));border-left:2px solid transparent;color:var(--text);font-size:var(--fs-3);line-height:1.55}
+.agent-dock[data-state=idle] .agent-collapse{display:none}
+.agent-count{flex:1 1 auto;min-width:0;margin:0;padding:var(--space-4) 0 0 calc(var(--space-5) + var(--space-3));border-left:2px solid transparent;color:var(--text);font-size:var(--fs-3);line-height:1.55}
 .agent-count:empty{display:none}
 .agent-count:not(:empty){border-left-color:var(--teal)}
 /* 这行「待办 N 件」在待机态是横跨整栏的绝对定位说明文字，盒子会盖住右边居中的输入框，
@@ -405,12 +412,12 @@ body:not([data-tab]) .workspace,body[data-tab=tasks] .workspace{display:none}
 .agent-log{opacity:1;transform:translateY(0);transition:opacity 180ms var(--ease-out),transform 180ms var(--ease-out);flex:1;min-height:0;overflow:auto;padding:var(--space-4) var(--space-5);display:flex;flex-direction:column;gap:var(--space-3);scroll-padding-bottom:var(--space-4)}
 .agent-log>*{flex-shrink:0}
 /* 待机↔对话的收起/展开：只动 transform+opacity，不碰 height/flex（避免布局抖动）。
-   过渡时长按「目标态」取：收成待机（→idle）用 140ms，展成对话（→awake）用 200ms。
+   过渡时长按「目标态」取：收成待机（→idle）用 140ms，展成对话（→awake）用 220ms。
    prefers-reduced-motion 与 html[data-motion=paused] 由文件末尾的全局规则统一关掉。 */
 .agent-dock[data-state=idle] .agent-log{transition:opacity 140ms var(--ease-out),transform 140ms var(--ease-out)}
-.agent-dock[data-state=awake] .agent-log{transition:opacity 200ms var(--ease-out),transform 200ms var(--ease-out)}
-.agent-dock[data-state=idle] .agent-head,.agent-dock[data-state=idle] #agent-send{transition:opacity 140ms var(--ease-out),transform 140ms var(--ease-out)}
-.agent-dock[data-state=awake] .agent-head,.agent-dock[data-state=awake] #agent-send{transition:opacity 200ms var(--ease-out),transform 200ms var(--ease-out)}
+.agent-dock[data-state=awake] .agent-log{transition:opacity 220ms var(--ease-out),transform 220ms var(--ease-out)}
+.agent-dock[data-state=idle] .agent-collapse,.agent-dock[data-state=idle] #agent-send{transition:opacity 140ms var(--ease-out),transform 140ms var(--ease-out)}
+.agent-dock[data-state=awake] .agent-collapse,.agent-dock[data-state=awake] #agent-send{transition:opacity 220ms var(--ease-out),transform 220ms var(--ease-out)}
 .agent-empty{margin:auto 0;align-self:center;max-width:34ch;text-align:center;color:var(--ink-2);font-size:var(--fs-2);line-height:var(--lh-2)}
 .agent-log:has(.agent-line) .agent-empty{display:none}
 .agent-line{position:relative;margin:0;min-width:0;max-width:min(68ch,calc(100% - var(--space-8)));font-size:var(--fs-4);line-height:1.65;overflow-wrap:anywhere}
@@ -432,8 +439,13 @@ body:not([data-tab]) .workspace,body[data-tab=tasks] .workspace{display:none}
 .agent-form .btn,#agent-send{flex:none;white-space:nowrap}
 #agent-send{height:40px;min-height:40px;padding:0 var(--space-4);max-width:120px;overflow:hidden;transition:opacity 180ms var(--ease-out),transform 240ms var(--ease-drawer)}
 .agent-voice{flex:none;display:grid;place-items:center;width:44px;height:44px;min-width:44px;min-height:44px;padding:0;border:1px solid var(--line-strong);border-radius:var(--r-full);background:transparent;color:var(--ink)}
-.agent-routines{flex:none;padding:var(--space-2) var(--space-4) 0;max-height:104px;overflow:auto}
-.agent-routines h3{margin:0 0 var(--space-2);font-size:var(--fs-3);font-weight:500;color:var(--dim)}
+.agent-routines{flex:none;padding:0 var(--space-4);max-height:none;overflow:visible}
+#agent-dock .trip-routine-chips{flex-wrap:nowrap;overflow-x:auto;overflow-y:hidden;margin:0;max-width:100%;padding:var(--space-1) 0;scrollbar-width:none}
+#agent-dock .trip-routine-chips::-webkit-scrollbar{display:none}
+/* 常做事项在 dock 里比行程栏里小一号：一行横排、横向滚，宽度跟着输入框，不撑破卡片。
+   行程栏里那颗 40px 的按钮是为拖拽留的手掌，dock 里只用来点，32 够点。 */
+#agent-dock .trip-chip{flex:none;font-size:var(--fs-2);padding:0 2px 0 var(--space-2)}
+#agent-dock .trip-chip button{min-width:32px;min-height:32px;font-size:var(--fs-2)}
 #agent-routines-slot:empty{display:none}
 .agent-selected{flex:1 0 100%;display:flex;flex-wrap:wrap;gap:var(--space-2);min-width:0}
 .agent-chip{display:inline-flex;align-items:center;gap:var(--space-1);max-width:100%;padding:0 var(--space-2) 0 var(--space-3);border:1px solid var(--line-strong);border-radius:var(--r-full);background:var(--teal-soft);color:var(--ink);font-size:var(--fs-3);overflow-wrap:anywhere}
@@ -442,13 +454,71 @@ body:not([data-tab]) .workspace,body[data-tab=tasks] .workspace{display:none}
 .agent-voice svg{width:18px;height:18px;display:block}
 .agent-voice:disabled{color:var(--faint);border-color:var(--line)}
 .agent-trace{align-self:flex-start;max-width:68ch;font-size:var(--fs-2);line-height:1.5}
-.agent-trace-head{min-height:40px;min-width:40px;display:inline-flex;align-items:center;gap:var(--space-2);padding:0;color:var(--dim);font-size:var(--fs-2);text-decoration:underline;text-decoration-color:var(--line-strong);text-underline-offset:3px}
-.agent-trace-head:hover,.agent-trace-head:focus-visible{color:var(--ink)}
-.agent-trace-count{color:var(--faint);font-variant-numeric:tabular-nums}
 .agent-trace-list{margin:var(--space-2) 0 0;padding:0 0 0 var(--space-5);list-style:none;display:grid;gap:var(--space-2);border-left:1px solid var(--line)}
 .agent-trace-list li{color:var(--muted);overflow-wrap:anywhere}
 .agent-trace-list b{display:inline-block;min-width:1.6em;margin-right:var(--space-2);color:var(--teal);font-weight:600}
 .agent-trace-bad{color:var(--red)}
+/* 过程行一条条出现：step 帧到了就多一行，不等人做完。
+   只动 opacity/transform，不碰高度；「减少动态」与页面动效开关由文件末尾的全局规则一刀关掉。 */
+@keyframes agent-step-in{from{opacity:0;transform:translateY(2px)}to{opacity:1;transform:none}}
+.agent-trace-list li{animation:agent-step-in 160ms var(--ease-out) both}
+/* 调工具那行做成一张小卡：中文名当胶囊，参数与结果各占一行，别糊成一长句。 */
+.agent-step-tool{display:inline-block;padding:0 var(--space-2);border:1px solid var(--line-strong);border-radius:var(--r-full);background:var(--paper-sink);color:var(--ink);font-weight:600}
+.agent-step-args,.agent-step-out{display:block;margin-left:calc(1.6em + var(--space-2))}
+.agent-step-args{color:var(--dim)}
+.agent-step-out{color:var(--muted)}
+.agent-trace-list li.agent-trace-bad{border-left:2px solid var(--red);margin-left:calc(-1 * var(--space-2));padding-left:var(--space-3)}
+.agent-trace-bad .agent-step-tool{background:var(--paper);border-color:var(--red);color:var(--red)}
+.agent-trace-bad .agent-step-out{color:var(--red)}
+/* 过程行三态：还在跑的那一行先暗着，下一帧到了才算落定；改了口的留一条虚线；
+   失败/断在它上面标红。只在过程区，气泡一个字不动。 */
+.agent-trace-list li[data-state=running]{color:var(--faint)}
+.agent-trace-list li[data-state=running] .agent-step-tool{opacity:.6}
+.agent-trace-list li[data-state=error]{color:var(--red)}
+/* 还在跑的那一行给个呼吸点：只靠淡色分不出「在跑」和「写字浅」。
+   「减少动态」与页面动效开关由文件末尾的全局 animation:none 一刀关掉。 */
+@keyframes agent-dot{0%,100%{opacity:.25;transform:scale(.8)}50%{opacity:1;transform:none}}
+.agent-trace-list li[data-state=running] .agent-step-tool::after{content:"";display:inline-block;width:6px;height:6px;margin-left:var(--space-2);border-radius:var(--r-circle);background:var(--teal);vertical-align:middle;animation:agent-dot 1s var(--ease-out) infinite}
+/* 长返回才收进折叠：短结果照旧摊开（材料里「做了什么不藏在折叠里」说的是它），
+   只有几十个字以上的原始返回默认收着，点开看全文。 */
+.agent-step-out-fold{display:block;margin-left:calc(1.6em + var(--space-2))}
+.agent-step-out-fold>summary{display:flex;align-items:center;min-height:28px;cursor:pointer;color:var(--muted)}
+/* summary 一旦 display:flex 就没有自带的小三角，得自己画一个，否则看不出这行能点开。 */
+.agent-step-out-fold>summary::before{content:"▸";flex:none;margin-right:var(--space-2);color:var(--muted)}
+.agent-step-out-fold[open]>summary::before{content:"▾"}
+.agent-step-out-fold>.agent-step-out{margin-left:0}
+.agent-trace-bad .agent-step-out-fold>summary{color:var(--red)}
+/* 激活前：输入框上方三句能直接点的话（照 CopilotKit 的起始提示）。
+   句子不编：都是浏览器用例里真跑过的原话。收起态不显示，唤醒且还没说话时才在。 */
+.agent-samples{flex:none;display:flex;flex-wrap:wrap;gap:var(--space-2);padding:0 var(--space-4) var(--space-2)}
+.agent-samples[hidden]{display:none}
+#agent-dock[data-state=idle] .agent-samples{display:none}
+.agent-sample{min-height:36px;max-width:100%;padding:0 var(--space-3);border:1px solid var(--line);border-radius:var(--r-full);background:var(--paper-sink);color:var(--muted);font:inherit;font-size:var(--fs-2);text-align:left;cursor:pointer}
+.agent-sample:hover{border-color:var(--line-strong);color:var(--ink)}
+@media(max-width:720px){.agent-sample{min-height:44px}}
+.agent-trace-list li[data-fix]{border-left:2px dashed var(--line-strong);margin-left:calc(-1 * var(--space-2));padding-left:var(--space-3)}
+/* 长回合里参数与返回不该把对话顶走：上面三行摘要照旧摊开，
+   多出来的字段（后端加的新键）才收进这一块，默认关着。 */
+.agent-step-more{margin:var(--space-1) 0 0 calc(1.6em + var(--space-2))}
+.agent-step-more summary{display:flex;align-items:center;min-height:28px;cursor:pointer;color:var(--dim);font-size:var(--fs-2)}
+.agent-step-more pre{margin:var(--space-1) 0 0;white-space:pre-wrap;overflow-wrap:anywhere;color:var(--muted);font-size:var(--fs-1);line-height:1.5}
+/* 正在写：气泡行尾闪一个方块，done 或断流时把 data-streaming 摘掉就没了。
+   「减少动态」和页面动效开关由文件末尾的全局 animation:none 一刀关掉，这里不另写。 */
+@keyframes agent-caret-blink{0%,49%{opacity:1}50%,100%{opacity:0}}
+.agent-line-bot[data-streaming]:not([data-time])::after{content:"▍";margin-left:2px;color:var(--teal);animation:agent-caret-blink 1s steps(1,end) infinite}
+/* 思考区：模型的推理增量往这里写，淡色小字，跟机器自己的旁白一个调子。 */
+.agent-think{align-self:flex-start;max-width:68ch;margin:var(--space-2) 0 0 var(--space-8);color:var(--dim);font-size:var(--fs-2);line-height:1.6;white-space:pre-wrap;overflow-wrap:anywhere}
+/* 过程与答案分家：封口旁白（没有 data-stage 的那种，见 agentSealReply）与上面那几行步骤之间
+   留一条极淡的线，再接气泡里的答案。只加间距和一根 1px 线，不动任何文字与节点。 */
+.agent-think:not([data-stage]){margin-top:var(--space-3);padding-top:var(--space-2);border-top:1px solid var(--line)}
+/* 过程块与它下面的答案气泡之间也留出空档：现在两者都是 0 间距，读起来像同一段。 */
+.agent-trace+.agent-line-bot{margin-top:var(--space-4)}
+/* 每跳思考单独一块，块首一行标签说清这是哪一段。
+   标签走 ::before 而不是塞一个节点：正文仍是一段纯文本，读屏和文本断言都不用改。 */
+.agent-think[data-stage]::before{content:attr(data-stage);display:block;margin-bottom:var(--space-1);color:var(--faint);font-weight:600}
+/* 封口后标签带用时：data-stage 仍只是「想 / 接着想」，用时单放 data-elapsed 再拼出来，
+   这样标签的语义没变（用例与读屏读到的还是那两个字），多的只是「· 4 秒」。 */
+.agent-think[data-elapsed]::before{content:attr(data-stage) " · " attr(data-elapsed)}
 /* ── 今天几趟：校园地图 + 行程 ──────────────────────────────────────
    常态并排；唤醒对话后行程让位，地图收成一条窄带（见 main:has 那几条）。
    颜色走 --map-*，SVG 是 JS 画的，取色从 CSS 变量读，明暗两套都跟着变。 */
@@ -472,7 +542,7 @@ body:not([data-tab]) .workspace,body[data-tab=tasks] .workspace{display:none}
 .trip-head h2{margin:0;font-size:var(--fs-5);font-weight:600;letter-spacing:.01em}
 .trip-meta{margin-left:auto;font-size:var(--fs-3);color:var(--muted)}
 body[data-tab]:not([data-tab=tasks]) .trip-stage{display:none}
-.trip-map-wrap{display:flex;flex-direction:column;grid-column:1;grid-row:2;position:relative;min-height:0;border:1px solid var(--line);border-radius:6px;background:var(--paper-raise);overflow:hidden;transition:height 260ms var(--ease-drawer)}
+.trip-map-wrap{display:flex;flex-direction:column;grid-column:1;grid-row:2;position:relative;min-height:0;border:1px solid var(--line);border-radius:var(--r-3);background:var(--paper-raise);overflow:hidden;transition:height 260ms var(--ease-drawer)}
 .trip-map{position:relative;flex:1;min-height:0;touch-action:pan-y;cursor:grab;user-select:none;-webkit-user-select:none}
 .trip-map.is-dragging{cursor:grabbing}
 .trip-map svg{display:block;width:100%;height:100%}
@@ -482,10 +552,10 @@ body[data-tab]:not([data-tab=tasks]) .trip-stage{display:none}
 .map3d-label.is-live{font-weight:600}
 /* 手机宽度：字缩到 11px 就打底了，再小读不出；光晕减到一半，否则十几个字连成一片黑。 */
 @media(max-width:420px){.map3d-label{text-shadow:0 0 1.5px var(--map-ground)}}
-.map3d-pin{display:inline-flex;align-items:center;justify-content:center;width:19px;height:19px;border-radius:50%;font-size:11px;font-weight:600;color:var(--on-accent);font-variant-numeric:tabular-nums;text-shadow:none}
+.map3d-pin{display:inline-flex;align-items:center;justify-content:center;width:19px;height:19px;border-radius:var(--r-circle);font-size:11px;font-weight:600;color:var(--on-accent);font-variant-numeric:tabular-nums;text-shadow:none}
 .map3d-pin.is-a{background:var(--map-road1)}
 .map3d-pin.is-b{background:var(--map-road2)}
-.map3d-pin.is-start{width:auto;min-width:19px;padding:0 4px;border-radius:10px;font-size:10px;background:transparent;color:var(--map-road1);border:1px solid var(--map-road1)}
+.map3d-pin.is-start{width:auto;min-width:19px;padding:0 4px;border-radius:var(--r-full);font-size:10px;background:transparent;color:var(--map-road1);border:1px solid var(--map-road1)}
 /* 缩放的 +/− 挂在 .trip-map-wrap 上（#trip-map 每轮重画会清空自己）。
    现在它排在画布上方那条工具栏里（跟底图开关、＋地点 同一行），不再浮在画布右上角——
    1280 的图只有 399×275，三个 40px 的键浮上去就吃掉半张图。 */
@@ -494,7 +564,7 @@ body[data-tab]:not([data-tab=tasks]) .trip-stage{display:none}
 .map3d-zoom button{width:28px;height:28px;padding:0;display:flex;align-items:center;justify-content:center;
   font-size:15px;line-height:1;font-family:inherit;color:var(--map-label);cursor:pointer;
   background:color-mix(in srgb, var(--paper-raise) 88%, transparent);border:1px solid var(--line);
-  border-radius:5px;transition:background .15s ease,border-color .15s ease}
+  border-radius:var(--r-1);transition:background .15s ease,border-color .15s ease}
 .map3d-zoom button:hover{background:var(--paper-raise);border-color:var(--line-strong)}
 .map3d-zoom button:focus-visible{outline:2px solid var(--accent);outline-offset:1px}
 @media(max-width:720px){.map3d-zoom button{width:44px;height:44px}}
@@ -508,7 +578,7 @@ body[data-tab]:not([data-tab=tasks]) .trip-stage{display:none}
 /* 内边距 4px 而不是 7px：四档全放出来后这条要装 4 + 2 个开关、一个下拉、一个 ＋地点，
    右栏只有 398 宽，多 3px 就顶成第二排，把画布从 243 压到 211（3D 那层差点掉进扁带档）。 */
 .map-modes button{min-height:30px;padding:0 4px;font-family:inherit;font-size:var(--fs-1);line-height:1;
-  color:var(--map-label);background:transparent;border:0;border-radius:4px;cursor:pointer;transition:background .15s ease,color .15s ease}
+  color:var(--map-label);background:transparent;border:0;border-radius:var(--r-2);cursor:pointer;transition:background .15s ease,color .15s ease}
 .map-modes button:hover{background:color-mix(in srgb, var(--line) 55%, transparent)}
 .map-modes button[aria-pressed=true]{background:var(--accent);color:var(--on-accent)}
 .map-modes button.is-off{color:var(--dim);cursor:not-allowed}
@@ -520,7 +590,7 @@ body[data-tab]:not([data-tab=tasks]) .trip-stage{display:none}
 @media(max-width:720px){.map-modes button{min-height:44px;padding:0 8px;font-size:var(--fs-2)}}
 /* 「我在哪」跟上面两排一样是开关，只是它得能弹出地点名单。 */
 .map-here-select{min-height:30px;max-width:72px;padding:0 4px;font-family:inherit;font-size:var(--fs-1);
-  color:var(--map-label);background:transparent;border:1px solid var(--line);border-radius:4px;cursor:pointer}
+  color:var(--map-label);background:transparent;border:1px solid var(--line);border-radius:var(--r-2);cursor:pointer}
 .map-here-select:focus-visible{outline:2px solid var(--accent);outline-offset:1px}
 @media(max-width:720px){.map-here-select{min-height:44px;max-width:96px;font-size:var(--fs-2)}}
 /* 可拖动的「我」标记：一枚 44px 的按钮钉在 wrap 里（不是 host，host 每次画图都被清空）。
@@ -531,24 +601,24 @@ body[data-tab]:not([data-tab=tasks]) .trip-stage{display:none}
   display:flex;align-items:flex-start;justify-content:center;border:0;background:transparent;cursor:grab;
   touch-action:none;font-family:inherit;outline-offset:2px}
 .map-here-marker:active{cursor:grabbing}
-.map-here-marker:focus-visible{outline:2px solid var(--accent);border-radius:10px}
+.map-here-marker:focus-visible{outline:2px solid var(--accent);border-radius:var(--r-2)}
 .map-here-marker[hidden]{display:none}
-.map-here-marker .map-here-dot{width:22px;height:22px;border-radius:50%;
+.map-here-marker .map-here-dot{width:22px;height:22px;border-radius:var(--r-circle);
   background:var(--accent);border:3px solid var(--paper);box-shadow:0 2px 6px rgba(0,0,0,.35)}
 .map-here-marker .map-here-tip{width:0;height:0;margin-top:-2px;
   border-left:7px solid transparent;border-right:7px solid transparent;border-top:14px solid var(--accent)}
 .map-here-marker .map-here-hint{position:absolute;left:50%;bottom:calc(100% + 2px);transform:translateX(-50%);
-  white-space:nowrap;font-size:var(--fs-1);line-height:1.3;padding:3px 7px;border-radius:5px;
+  white-space:nowrap;font-size:var(--fs-1);line-height:1.3;padding:3px 7px;border-radius:var(--r-1);
   color:var(--on-accent);background:color-mix(in srgb, var(--ink) 82%, transparent);pointer-events:none}
 /* 底图署名是「校园示意…」那一段里的行内一段（trip.js 把它塞进 .trip-map-note）：
    以前它是 absolute、锚在 wrap 的底边，跟右侧图例抢同一块地方，1280/1100/390 都把图例压成糊字。 */
 .map-credit{font-size:10px;line-height:1.2;color:inherit;opacity:.8;pointer-events:none;white-space:nowrap}
 .map-credit::before{content:' · ';opacity:.6}
-.map-note{position:absolute;left:10px;right:10px;bottom:8px;z-index:4;margin:0;padding:4px 8px;border-radius:4px;
+.map-note{position:absolute;left:10px;right:10px;bottom:8px;z-index:4;margin:0;padding:4px 8px;border-radius:var(--r-2);
   font-size:var(--fs-1);line-height:1.35;color:var(--on-accent);background:color-mix(in srgb, var(--ink) 78%, transparent)}
 /* 加地点也进工具栏：原来贴右边缘浮着，「校园示意…」说明和底图署名都没有它抢地方。 */
 .map-add{flex:none;min-height:30px;padding:0 7px;font-family:inherit;
-  font-size:var(--fs-3);line-height:1;color:var(--map-label);cursor:pointer;border-radius:5px;
+  font-size:var(--fs-3);line-height:1;color:var(--map-label);cursor:pointer;border-radius:var(--r-1);
   background:color-mix(in srgb, var(--paper-raise) 88%, transparent);border:1px solid var(--line);transition:background .15s ease,border-color .15s ease}
 .map-add:hover{background:var(--paper-raise);border-color:var(--line-strong)}
 .map-add.is-on{background:var(--accent);color:var(--on-accent);border-color:var(--accent)}
@@ -569,45 +639,45 @@ body[data-tab]:not([data-tab=tasks]) .trip-stage{display:none}
 .map-line-tools svg{width:20px;height:20px}
 .map-line-label{display:block;font-size:11px;line-height:14px}
 .map-modes{position:absolute;left:8px;top:8px;right:auto;bottom:auto;z-index:6;display:flex;flex-direction:column;align-items:stretch;gap:6px;padding:0;background:transparent;border:0;max-height:calc(100% - 44px);overflow-y:auto;scrollbar-width:none}
-.map-views,.map-channels,.map-tools,.map-line-tools{display:flex;flex-direction:column;gap:2px;padding:3px;border:1px solid var(--line);border-radius:16px;background:color-mix(in srgb,var(--paper-raise) 84%,transparent);backdrop-filter:blur(12px);box-shadow:0 2px 8px #0000000a}
+.map-views,.map-channels,.map-tools,.map-line-tools{display:flex;flex-direction:column;gap:2px;padding:3px;border:1px solid var(--line);border-radius:var(--r-3);background:color-mix(in srgb,var(--paper-raise) 84%,transparent);backdrop-filter:blur(12px);box-shadow:0 2px 8px #0000000a}
 .map-tools{width:52px;box-sizing:border-box}
 .map-place-tool{position:relative;display:grid;place-items:center;width:44px;height:44px;color:var(--ink)}
 .map-place-tool svg{width:24px;height:24px;fill:none;stroke:currentColor;stroke-width:1.5}
 .map-place-tool .map-here-select{position:absolute;inset:0;width:44px;max-width:44px;height:44px;opacity:0;cursor:pointer}
-.map-place-tool:focus-within{outline:2px solid var(--accent);outline-offset:-2px;border-radius:10px}
-.map-modes button,.map-tools>button{min-width:44px;min-height:44px;padding:0 7px;border:0;border-radius:12px;background:transparent;color:var(--ink);font:inherit;font-size:12px;cursor:pointer;flex:none}
+.map-place-tool:focus-within{outline:2px solid var(--accent);outline-offset:-2px;border-radius:var(--r-2)}
+.map-modes button,.map-tools>button{min-width:44px;min-height:44px;padding:0 7px;border:0;border-radius:var(--r-2);background:transparent;color:var(--ink);font:inherit;font-size:12px;cursor:pointer;flex:none}
 .map-modes button[aria-pressed=true],.map-tools>button[aria-pressed=true]{background:var(--accent);color:var(--on-accent)}
 .map-channels[hidden]{display:none}
 .map-tools{position:absolute;right:8px;top:8px;z-index:6;align-items:center;max-width:94px}
 .map-tools>button{font-size:11px}
 .map-line-tools{display:flex}
-.map-line-tools button{width:44px;height:44px;padding:0;border:0;border-radius:12px;font:inherit;font-size:11px;background:transparent;color:var(--ink);cursor:pointer}
+.map-line-tools button{width:44px;height:44px;padding:0;border:0;border-radius:var(--r-2);font:inherit;font-size:11px;background:transparent;color:var(--ink);cursor:pointer}
 .map-line-tools button[aria-pressed=true]{background:color-mix(in srgb,var(--accent) 16%,transparent);color:var(--ink)}
 .map-plane-zoom{display:flex;flex-direction:column}.map-plane-zoom[hidden]{display:none}
-.map-plane-zoom button{width:44px;height:44px;padding:0;border:0;border-radius:10px;background:transparent;color:var(--ink);font-size:16px;cursor:pointer}
+.map-plane-zoom button{width:44px;height:44px;padding:0;border:0;border-radius:var(--r-2);background:transparent;color:var(--ink);font-size:16px;cursor:pointer}
 .map-cursor-tool svg,.map-line-tools svg{display:block;margin:auto;width:24px;height:24px;fill:none;stroke:currentColor;stroke-width:1.5}
 .map-tools .map-here-select{width:44px;max-width:44px;min-height:44px;font-size:12px;padding:0;border:0;background:transparent;color:var(--ink)}
 .map-tools .map3d-zoom{position:static;display:flex;flex-direction:column;gap:0;margin:0}
 .map-tools .map3d-zoom[hidden]{display:none}
-.map-tools .map3d-zoom button{width:44px;height:44px;border:0;background:transparent;border-radius:10px;color:var(--ink)}
+.map-tools .map3d-zoom button{width:44px;height:44px;border:0;background:transparent;border-radius:var(--r-2);color:var(--ink)}
 .map-tools button:hover,.map-modes button:hover{background:color-mix(in srgb,var(--accent) 12%,transparent)}
 .map-modes button[aria-pressed=true]:hover{background:var(--accent);color:var(--on-accent)}
 .map-tools button:focus-visible{outline:2px solid var(--accent);outline-offset:-2px}
-.map-here-marker{z-index:8;align-items:center;justify-content:center;border:2px solid var(--ink);border-radius:50%;background:var(--paper-raise);color:var(--accent);box-shadow:0 0 0 2px var(--paper),0 2px 8px #0006}
-.map-here-marker .map-here-dot{display:block;width:24px;height:24px;border-radius:50%;background:conic-gradient(var(--accent) 0deg 90deg,var(--paper) 90deg 180deg,var(--accent) 180deg 270deg,var(--paper) 270deg);border:2px solid currentColor;box-shadow:0 0 0 1px var(--paper)}
+.map-here-marker{z-index:8;align-items:center;justify-content:center;border:2px solid var(--ink);border-radius:var(--r-circle);background:var(--paper-raise);color:var(--accent);box-shadow:0 0 0 2px var(--paper),0 2px 8px #0006}
+.map-here-marker .map-here-dot{display:block;width:24px;height:24px;border-radius:var(--r-circle);background:conic-gradient(var(--accent) 0deg 90deg,var(--paper) 90deg 180deg,var(--accent) 180deg 270deg,var(--paper) 270deg);border:2px solid currentColor;box-shadow:0 0 0 1px var(--paper)}
 .map-here-marker .map-here-dot::after{content:'';position:absolute;left:6px;right:6px;top:21px;border-top:1px solid currentColor}
 .map-here-marker .map-here-tip{position:absolute;top:6px;bottom:6px;left:21px;width:0;height:auto;margin:0;border:0;border-left:1px solid currentColor}
 .map-here-marker .map-here-hint{display:none}
-.map-cursor-prompt{position:absolute;z-index:7;left:64px;right:64px;top:8px;margin:0;padding:6px 8px;border:1px solid var(--line);border-radius:12px;pointer-events:none;text-align:center;font-size:12px;line-height:1.5;background:var(--paper-raise);color:var(--ink);opacity:0}
-.map-cursor-lens{position:absolute;z-index:7;top:52px;left:62px;width:144px;height:144px;overflow:hidden;border-radius:50%;pointer-events:none;opacity:0;transform:scale(.94);transition:opacity 180ms ease,transform 180ms cubic-bezier(.23,1,.32,1);background:var(--map-ground);mask-image:radial-gradient(circle closest-side,#000 85%,transparent 100%)}
-.map-cursor-lens::after{content:'';position:absolute;inset:10px;border:1px solid var(--ink);border-radius:50%;box-shadow:inset 0 0 0 1px var(--paper);pointer-events:none}
+.map-cursor-prompt{position:absolute;z-index:7;left:64px;right:64px;top:8px;margin:0;padding:6px 8px;border:1px solid var(--line);border-radius:var(--r-2);pointer-events:none;text-align:center;font-size:12px;line-height:1.5;background:var(--paper-raise);color:var(--ink);opacity:0}
+.map-cursor-lens{position:absolute;z-index:7;top:52px;left:62px;width:144px;height:144px;overflow:hidden;border-radius:var(--r-circle);pointer-events:none;opacity:0;transform:scale(.94);transition:opacity 180ms ease,transform 180ms cubic-bezier(.23,1,.32,1);background:var(--map-ground);mask-image:radial-gradient(circle closest-side,#000 85%,transparent 100%)}
+.map-cursor-lens::after{content:'';position:absolute;inset:10px;border:1px solid var(--ink);border-radius:var(--r-circle);box-shadow:inset 0 0 0 1px var(--paper);pointer-events:none}
 .map-cursor-lens.is-visible{opacity:1;transform:scale(1)}
 .map-cursor-lens svg{display:block;width:100%;height:100%}
-.map-lens-cross{position:absolute;left:calc(50% - 8px);top:calc(50% - 8px);width:16px;height:16px;border:1px solid var(--accent);border-radius:50%}
+.map-lens-cross{position:absolute;left:calc(50% - 8px);top:calc(50% - 8px);width:16px;height:16px;border:1px solid var(--accent);border-radius:var(--r-circle)}
 .map-lens-cross::before,.map-lens-cross::after{content:'';position:absolute;background:var(--accent)}
 .map-lens-cross::before{width:24px;height:1px;left:-5px;top:7px}.map-lens-cross::after{width:1px;height:24px;left:7px;top:-5px}
-.map-lens-scale{position:absolute;bottom:20px;left:50%;transform:translateX(-50%);white-space:nowrap;padding:2px 5px;border-radius:5px;background:var(--paper-raise);color:var(--ink);font-size:12px;line-height:1.4}
-.trip-map-wrap>.trip-map-note{display:block;position:absolute;z-index:3;left:60px;right:8px;bottom:3px;padding:2px 4px;font-size:10px;line-height:1.25;border-radius:5px;pointer-events:none}
+.map-lens-scale{position:absolute;bottom:20px;left:50%;transform:translateX(-50%);white-space:nowrap;padding:2px 5px;border-radius:var(--r-1);background:var(--paper-raise);color:var(--ink);font-size:12px;line-height:1.4}
+.trip-map-wrap>.trip-map-note{display:block;position:absolute;z-index:3;left:60px;right:8px;bottom:3px;padding:2px 4px;font-size:10px;line-height:1.25;border-radius:var(--r-1);pointer-events:none}
 .trip-map-wrap .map-credit{white-space:normal}
 .trip-map-meta{display:none}
 .trip-map-wrap:has(.trip-strip) .map-tools{display:none}
@@ -616,7 +686,7 @@ body[data-tab]:not([data-tab=tasks]) .trip-stage{display:none}
 .trip-routine-chips [data-routine-select]{min-height:44px;padding:0 6px;color:inherit;font:inherit;background:transparent;border:0;cursor:grab;touch-action:none}
 @media(max-width:1099px){
   body main:has(#agent-dock[data-state=awake]) .trip-map-wrap{height:300px;min-height:300px}
-  body main:has(#agent-dock[data-state=awake]) .trip-stage.is-routine-drag .trip-side{display:block;position:fixed;top:80px;left:12px;right:12px;bottom:auto;max-height:38vh;overflow:auto;z-index:45;padding:12px;border:1px solid var(--line);border-radius:12px;background:var(--paper-raise);box-shadow:0 8px 32px #0002}
+  body main:has(#agent-dock[data-state=awake]) .trip-stage.is-routine-drag .trip-side{display:block;position:fixed;top:80px;left:12px;right:12px;bottom:auto;max-height:38vh;overflow:auto;z-index:45;padding:12px;border:1px solid var(--line);border-radius:var(--r-3);background:var(--paper-raise);box-shadow:0 8px 32px #0002}
 }
 /* 在线底图那一层盖在 3D 画布上；我们的点线画在它上面的 canvas 里，不吃鼠标事件。 */
 .map-online{position:absolute;inset:0;z-index:1;background:var(--map-ground)}
@@ -624,11 +694,11 @@ body[data-tab]:not([data-tab=tasks]) .trip-stage{display:none}
 .trip-map-wrap.is-picking .map-online,.trip-map-wrap.is-picking .trip-map{cursor:crosshair}
 /* 起点那行提示现在排在画布下面（工具栏已经不浮在画布上了，不用再往下让 46/56 像素）。 */
 .trip-map-meta{flex:none;margin:0 12px;padding:2px 8px;font-size:var(--fs-1);color:var(--dim);
-  border-radius:999px;background:color-mix(in srgb, var(--paper-raise) 86%, transparent);pointer-events:none}
+  border-radius:var(--r-full);background:color-mix(in srgb, var(--paper-raise) 86%, transparent);pointer-events:none}
 /* 手机上地图只有 200 出头高，这行提示会正好压在楼名上；起点信息行程里已经有了。 */
 @media(max-width:720px){#trip-map-meta{display:none}}
 /* 图例和「校园示意…」说明不再占地图底下那两行。节点留着，失败时仍把图例标成 hidden。 */
-.trip-legend{display:none;flex:none;align-self:flex-end;margin:4px 12px;flex-wrap:wrap;gap:var(--space-3);font-size:var(--fs-1);color:var(--muted);background:color-mix(in srgb, var(--paper) 82%, transparent);padding:2px 8px;border-radius:999px}
+.trip-legend{display:none;flex:none;align-self:flex-end;margin:4px 12px;flex-wrap:wrap;gap:var(--space-3);font-size:var(--fs-1);color:var(--muted);background:color-mix(in srgb, var(--paper) 82%, transparent);padding:2px 8px;border-radius:var(--r-full)}
 .trip-legend[hidden]{display:none}
 .trip-map-note{display:none;flex:none;margin:0;padding:4px 12px 8px;font-size:var(--fs-1);line-height:1.4;color:var(--dim);background:color-mix(in srgb, var(--paper) 82%, transparent)}
 .trip-strip{display:flex;flex-direction:column;gap:6px;height:100%;justify-content:center;padding:0 var(--space-4);overflow-x:auto;overflow-y:hidden}
@@ -638,7 +708,7 @@ body[data-tab]:not([data-tab=tasks]) .trip-stage{display:none}
 .trip-map-wrap:has(.trip-strip) .map-add,
 .trip-map-wrap:has(.trip-strip) .map3d-zoom{display:none}
 .trip-strip-row{display:flex;align-items:center;gap:10px;white-space:nowrap}
-.trip-strip-tag{flex:none;font-size:var(--fs-1);color:var(--muted);border:1px solid var(--line);border-radius:999px;padding:1px 8px}
+.trip-strip-tag{flex:none;font-size:var(--fs-1);color:var(--muted);border:1px solid var(--line);border-radius:var(--r-full);padding:1px 8px}
 .trip-strip-tag[data-trip="1"]{border-color:var(--map-road1);color:var(--map-road1)}
 .trip-strip-tag[data-trip="2"]{border-color:var(--map-road2);color:var(--map-road2)}
 .trip-strip-line{display:flex;align-items:center;gap:8px;font-size:var(--fs-2);color:var(--ink)}
@@ -646,8 +716,8 @@ body[data-tab]:not([data-tab=tasks]) .trip-stage{display:none}
 .trip-strip-arrow{color:var(--faint)}
 .trip-strip-empty{margin:0;padding:0 var(--space-4);font-size:var(--fs-2);color:var(--muted);align-self:center}
 .trip-legend-item{display:inline-flex;align-items:center;gap:6px}
-.trip-legend-item i{width:8px;height:8px;border-radius:50%}
-.trip-side{grid-column:2;grid-row:2;display:flex;flex-direction:column;min-height:0;overflow:hidden;border:1px solid var(--line);border-radius:6px;background:var(--paper-raise);padding:var(--space-3) var(--space-4)}
+.trip-legend-item i{width:8px;height:8px;border-radius:var(--r-circle)}
+.trip-side{grid-column:2;grid-row:2;display:flex;flex-direction:column;min-height:0;overflow:hidden;border:1px solid var(--line);border-radius:var(--r-3);background:var(--paper-raise);padding:var(--space-3) var(--space-4)}
 .trip-scroll{flex:1;min-height:0;overflow-y:auto}
 .trip-list{flex:none;padding-right:2px}
 .trip-card{padding:var(--space-3) 0;border-top:1px solid var(--line)}
@@ -666,7 +736,7 @@ body[data-tab]:not([data-tab=tasks]) .trip-stage{display:none}
 .trip-when{flex:none;font-size:var(--fs-2);color:var(--muted);font-variant-numeric:tabular-nums;line-height:1.3}
 .trip-what b{font-size:var(--fs-3);font-weight:600;line-height:1.45;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:108px}
 /* 站与站之间的连接线：细一条、两端留边距，跟在两站之间。 */
-.trip-link{flex:1 1 12px;height:2px;background:var(--accent);opacity:.35;min-width:10px;margin:18px var(--space-1) 0;border-radius:2px}
+.trip-link{flex:1 1 12px;height:2px;background:var(--accent);opacity:.35;min-width:10px;margin:18px var(--space-1) 0;border-radius:var(--r-full)}
 .trip-sub{display:block;min-width:0;overflow:hidden;white-space:nowrap;text-overflow:ellipsis;font-size:var(--fs-2);line-height:1.35;color:var(--muted)}
 /* 「直线示意」小标：这段路网走不通、只能连直线穿楼时才出现（degraded=true）。
    平铺后各站是一排，标跟着这一站铺满整行、解释落到地点名下面一行；
@@ -679,9 +749,12 @@ body[data-tab]:not([data-tab=tasks]) .trip-stage{display:none}
    （390 实测立德楼后面那截）。窄屏直接不画线，并把每站收成三分之一宽，三站挤回同一行。 */
 @media (max-width:520px){
   .trip-link{display:none}
-  .trip-rows{gap:0 var(--space-2)}
-  .trip-row{max-width:calc((100% - 2 * var(--space-2)) / 3)}
+  /* 窄屏一站一行：三站挤一行的排法会把站名截成「图文信息…」，还让第二行只剩两格、
+     参差成台阶。改成一站占满一行，时间在前、站名完整、地点说明下一行。 */
+  .trip-rows{gap:4px 0;flex-direction:column}
+  .trip-row{flex:0 0 auto;max-width:100%;width:100%;padding:3px 0}
   .trip-what b{max-width:100%}
+  .trip-sub{max-width:100%}
 }
 .trip-empty{margin:var(--space-2) 0;font-size:var(--fs-3);color:var(--muted)}
 .trip-rest{flex:none;margin-top:var(--space-2);font-size:var(--fs-3);color:var(--muted)}
@@ -691,8 +764,8 @@ body[data-tab]:not([data-tab=tasks]) .trip-stage{display:none}
 .trip-rest-head{margin:0 0 2px;font-size:var(--fs-3);font-weight:600;color:var(--ink-2)}
 /* 没排进今天的那几档，各是一张跟行程卡同族的卡：以前是一串灰字直接铺在栏里，
    跟上面的趟次分不清谁是谁，「日子还没到」还被读成「没地点」。 */
-.trip-rest-block{margin:var(--space-2) 0 0;padding:var(--space-2) var(--space-3);
-  border:1px solid var(--line);border-radius:var(--r-2);background:var(--paper-raise)}
+.trip-rest-block{margin:var(--space-3) 0 0;padding:var(--space-3) 0 0;
+  border:0;border-top:1px solid var(--line);border-radius:0;background:none}
 .trip-rest-note{margin:0 0 var(--space-2);font-size:var(--fs-2);color:var(--muted)}
 .trip-rest-list{list-style:none;margin:0;padding:0}
 .trip-rest-list li{display:flex;flex-wrap:wrap;justify-content:space-between;gap:0 var(--space-2);padding:1px 0}
@@ -705,13 +778,15 @@ body[data-tab]:not([data-tab=tasks]) .trip-stage{display:none}
 .trip-rest-list[data-more].is-open li{display:flex}
 .trip-rest-more{margin-top:var(--space-2);padding:6px 12px;border:1px solid var(--line);
   border-radius:var(--r-2);background:var(--paper);color:var(--ink-2);font:inherit;font-size:var(--fs-2)}
-.trip-checks{list-style:none;margin:var(--space-2) 0 0;padding:var(--space-2) 0 0;border-top:1px solid var(--line);color:var(--dim)}
-.trip-checks li{padding:1px 0}
+/* 行程理由（课表、起点为什么这么定）：一行一句的灰字脚注，不加圆点。
+   以前是四条列表，其中每趟的件数与走路时间跟抬头 .trip-leg-meta 重复。 */
+.trip-brief{margin:var(--space-2) 0 0;padding:var(--space-2) 0 0;border-top:1px solid var(--line);
+  color:var(--dim);font-size:var(--fs-3);line-height:1.5}
 .trip-tools{flex:none;display:flex;gap:var(--space-2);margin-top:var(--space-3);background:var(--paper-raise);padding:var(--space-2) 0}
 .trip-routine-box{margin-top:var(--space-2);border-top:1px solid var(--line);padding-top:var(--space-2)}
 .trip-routine-box[hidden]{display:none}
 .trip-routine-chips{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:var(--space-2)}
-.trip-chip{display:inline-flex;align-items:center;gap:4px;font-size:var(--fs-1);color:var(--ink);background:var(--paper-sink);border:1px solid var(--line);border-radius:999px;padding:2px 4px 2px 10px}
+.trip-chip{display:inline-flex;align-items:center;gap:4px;font-size:var(--fs-1);color:var(--ink);background:var(--paper-sink);border:1px solid var(--line);border-radius:var(--r-full);padding:2px 4px 2px 10px}
 .trip-chip button{min-width:40px;min-height:40px;border:0;background:none;color:var(--dim);font-size:var(--fs-3);line-height:1;padding:2px 4px;cursor:pointer}
 .trip-chip button:hover{color:var(--red)}
 .trip-chip-empty{font-size:var(--fs-1);color:var(--dim)}
@@ -720,17 +795,29 @@ body[data-tab]:not([data-tab=tasks]) .trip-stage{display:none}
 .trip-chip[data-routine-id]:active{cursor:grabbing}
 .trip-routine-chips.is-dragging .trip-chip[data-routine-id]{opacity:.55}
 .trip-chip.is-drag-ghost{position:fixed;z-index:60;transform:translate(-50%,-50%);pointer-events:none;background:var(--paper-raise);box-shadow:0 2px 8px rgba(0,0,0,.18)}
-.trip-drop-line{position:fixed;z-index:59;height:3px;border-radius:2px;background:var(--accent-strong);pointer-events:none}
+.trip-drop-line{position:fixed;z-index:59;height:3px;border-radius:var(--r-full);background:var(--accent-strong);pointer-events:none}
 .trip-drop-line[hidden]{display:none}
+/* 按住常做事项拖到行程里时，只虚化「不属于行程」的区块：行程列表、未到期条、常做事项胶囊保持原样。
+   不能用全屏 backdrop-filter —— 它糊的是画在下面的像素，行程列表靠 z-index 抬不起来（和纱不在同一个层叠上下文），
+   结果行程自己被一起糊掉。所以这里点名白名单，一个个加 blur。trip.js 只建这一层纱（ensureVeil，:2825）
+   并切 body.is-chip-drag（:2865），样式全在这里。层级：纱 57 < 插入线 59（:798）< 拖起来的胶囊 60（:797）。 */
+.trip-drag-veil{position:fixed;inset:0;z-index:57;opacity:0;pointer-events:none;background:rgba(0,0,0,.06);transition:opacity .18s ease}
+body.is-chip-drag .trip-drag-veil{opacity:1}
+/* 纱只轻微压暗，不吃指针事件，否则 routineSlotAt 的命中判定全落在纱上。
+   胶囊那行（#agent-routines）故意不在名单里：拖的就是它。 */
+body.is-chip-drag :is(header.top-shell,#overview,.task-spotlight,.task-board-block,.trip-map-wrap,#notice-board,#agent-dock .agent-topline,#agent-dock .agent-log,#agent-dock .agent-form){filter:blur(2px);opacity:.55;transition:filter .16s ease,opacity .16s ease}
+/* 系统设了「减少动态效果」：不淡入、不渐变，虚化照样在（底色不摘）。 */
+@media(prefers-reduced-motion:reduce){.trip-drag-veil{transition:none}
+ body.is-chip-drag :is(header.top-shell,#overview,.task-spotlight,.task-board-block,.trip-map-wrap,#notice-board,#agent-dock .agent-topline,#agent-dock .agent-log,#agent-dock .agent-form){transition:none}}
 .trip-order-note{margin:var(--space-1) 0;font-size:var(--fs-1);color:var(--muted)}
 .trip-order-note[hidden]{display:none}
 .trip-routine-form{display:flex;gap:var(--space-2)}
-.trip-routine-form input{flex:1;min-width:0;height:40px;padding:0 10px;border:1px solid var(--line-strong);border-radius:4px;background:var(--paper);color:var(--ink);font-size:var(--fs-2);font-family:inherit}
-.trip-dialog{border:1px solid var(--line-strong);border-radius:8px;background:var(--paper-raise);color:var(--ink);width:min(560px,92vw);padding:var(--space-4)}
+.trip-routine-form input{flex:1;min-width:0;height:40px;padding:0 10px;border:1px solid var(--line-strong);border-radius:var(--r-2);background:var(--paper);color:var(--ink);font-size:var(--fs-2);font-family:inherit}
+.trip-dialog{border:1px solid var(--line-strong);border-radius:var(--r-5);background:var(--paper-raise);color:var(--ink);width:min(560px,92vw);padding:var(--space-4)}
 .trip-dialog::backdrop{background:rgba(20,20,14,.45)}
 .trip-dialog h2{margin:0 0 var(--space-1);font-size:var(--fs-5)}
 .trip-hint{margin:0 0 var(--space-2);font-size:var(--fs-1);color:var(--dim)}
-.trip-dialog textarea{width:100%;font-family:inherit;font-size:var(--fs-2);line-height:1.7;padding:var(--space-2);border:1px solid var(--line-strong);border-radius:4px;background:var(--paper);color:var(--ink);resize:vertical}
+.trip-dialog textarea{width:100%;font-family:inherit;font-size:var(--fs-2);line-height:1.7;padding:var(--space-2);border:1px solid var(--line-strong);border-radius:var(--r-2);background:var(--paper);color:var(--ink);resize:vertical}
 .trip-dialog-foot{display:flex;flex-wrap:wrap;gap:var(--space-2);justify-content:flex-end;margin-top:var(--space-2)}
 /* 唤醒对话（窄屏）：行程让位，地图收成一条窄带，对话占住剩下的高度。
    宽屏不收起待办和地图：底下五分之二固定是对话区，点输入框只在这一块里展开记录。
@@ -885,7 +972,7 @@ body[data-tab]:not([data-tab=tasks]) .bento{display:none}
   border:1px solid var(--line);border-radius:var(--r-3);background:var(--paper-raise);box-shadow:none;
 }
 .panel-heading{display:flex;align-items:baseline;justify-content:space-between;gap:var(--space-3);margin-bottom:var(--space-3)}
-.panel-heading h2{margin:0;font-family:var(--font-serif);font-weight:600;font-size:var(--fs-3);letter-spacing:.12em;color:var(--dim)}
+.panel-heading h2{margin:0;font-family:var(--font-sans);font-weight:600;font-size:var(--fs-3);letter-spacing:.12em;color:var(--dim)}
 .panel-heading .eyebrow{display:none}
 .panel-index{color:var(--faint);font-size:var(--fs-2)}
 .count-pill{
@@ -927,7 +1014,7 @@ body[data-tab]:not([data-tab=tasks]) .bento{display:none}
 .rail-new-buttons .btn{width:auto}
 .health-list{display:grid;grid-template-columns:1fr 1fr;gap:0 var(--space-4);margin:0;padding:0;list-style:none}
 .health-row{display:flex;align-items:center;gap:var(--space-2);padding:var(--space-1) 0;border:0;border-bottom:1px dashed var(--line);font-size:var(--fs-3);color:var(--dim)}
-.health-dot{width:7px;height:7px;border-radius:50%;background:var(--faint);flex:none;margin:0}
+.health-dot{width:7px;height:7px;border-radius:var(--r-circle);background:var(--faint);flex:none;margin:0}
 .health-row[data-state=ok] .health-dot{background:var(--ok)}
 .health-row[data-state=warn] .health-dot{background:var(--warn)}
 .health-row[data-state=bad] .health-dot{background:var(--bad)}
@@ -1152,8 +1239,10 @@ details.section:not([open])>ul{display:none}
 .kv{display:flex;align-items:baseline;justify-content:space-between;gap:var(--space-3);padding:var(--space-2) 0;border-bottom:1px dashed var(--line);font-size:var(--fs-3)}
 .kv span:first-child{color:var(--dim)}
 .kv span:last-child{color:var(--text);text-align:right}
-.preference-list{display:grid;gap:0;margin:var(--space-3) 0 0;padding:0;border:1px solid var(--line);border-radius:var(--r-2);background:var(--paper)}
-.preference-list legend{padding:0 var(--space-2);color:var(--faint);font-size:var(--fs-2);letter-spacing:.1em}
+/* overflow:hidden 是圆角的一部分：行内 hover 高亮是整宽的方底，不裁就会被卡片圆角吃掉一角 */
+.preference-list{display:grid;gap:0;margin:var(--space-3) 0 0;padding:0;border:1px solid var(--line);border-radius:var(--r-2);background:var(--paper);overflow:hidden}
+.preference-list legend{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap;border:0}
+.preference-list-title{margin:0;padding:var(--space-2) var(--space-3);border-bottom:1px dashed var(--line);color:var(--faint);font-size:var(--fs-2);letter-spacing:.1em}
 .preference{display:flex;flex-wrap:wrap;align-items:center;gap:var(--space-3);min-height:44px;margin:0;padding:var(--space-2) var(--space-3);border:0;border-bottom:1px dashed var(--line);border-radius:0;background:transparent;cursor:pointer}
 .preference:last-child{border-bottom:0}
 .preference:hover{background:var(--teal-soft)}
@@ -1393,7 +1482,7 @@ html[data-feed-width=full]{--feed-measure:none}
 .notice-day h3{margin:0 0 var(--space-2);color:var(--faint);font-size:var(--fs-2);font-weight:600;letter-spacing:.05em}
 .notice-row-wrap{margin:0}
 /* 一条两行：上行 时间 · 类型 · 右侧条数事实，下行标题铺满整宽正常折行（不省略、不 clamp）。 */
-.notice-row{display:grid;gap:var(--space-1);width:100%;margin:0;padding:var(--space-2) var(--space-3);border:0;border-bottom:1px solid var(--line);border-radius:0;background:transparent;color:inherit;font:inherit;text-align:left;cursor:pointer}
+.notice-row{display:grid;gap:var(--space-1);width:100%;margin:0;padding:var(--space-2) var(--space-3);border:0;border-bottom:1px solid var(--line);border-radius:var(--r-1);background:transparent;color:inherit;font:inherit;text-align:left;cursor:pointer}
 .notice-row:hover{background:var(--teal-soft)}
 .notice-row[aria-expanded=true]{background:var(--teal-soft)}
 .notice-row-top{display:flex;align-items:baseline;gap:var(--space-2);min-width:0}
@@ -1504,9 +1593,11 @@ html[data-theme=dark] .settings-subnav button:hover{background:var(--paper-sink)
 #tab-settings .settings-group>summary{
   display:flex;align-items:center;gap:var(--space-2);
   padding:var(--space-3) var(--space-4);cursor:pointer;list-style:none;
+  border-radius:calc(var(--r-3) - 1px) calc(var(--r-3) - 1px) 0 0;
   font-family:var(--font-serif);font-weight:600;font-size:var(--fs-5);letter-spacing:.06em;
 }
 #tab-settings .settings-group>summary::-webkit-details-marker{display:none}
+#tab-settings .settings-group:not([open])>summary{border-radius:calc(var(--r-3) - 1px)}
 #tab-settings .settings-group>summary::before{
   content:'';width:6px;height:6px;flex:none;
   border-right:1.5px solid var(--faint);border-bottom:1.5px solid var(--faint);
@@ -2221,7 +2312,7 @@ html[data-theme=dark] .journey-step[data-state=current]{background:var(--paper-s
   /* 待机输入条是钉在滚动区底部的，390 下底边原本藏到 -16px：输入框落在 808–852，
      而底部 tab 栏从 826 起、层叠更高，下半截被盖住，首屏看不见输入框，只剩半行
      「待办 N 件」从栏缝里露出来。改成固定贴在 tab 栏上方（72px + 安全区），
-     栏本身保持一行：计数在左、输入框吃剩下的宽。 */
+     栏本身竖排：计数贴左上角、常做事项一行、输入框在最下。 */
   body:has(#agent-dock[data-state=idle]) .agent-dock[data-state=idle]{
     position:fixed;left:0;right:0;z-index:6;margin:0;width:auto;max-width:none;
     bottom:calc(72px + env(safe-area-inset-bottom,0px));
@@ -2229,13 +2320,13 @@ html[data-theme=dark] .journey-step[data-state=current]{background:var(--paper-s
   }
   /* 输入条固定之后要多让一段出来，否则滑到底时最后一行被它压住。 */
   body:has(#agent-dock[data-state=idle]) main{
-    padding-bottom:calc(72px + 58px + env(safe-area-inset-bottom,0px));
+    padding-bottom:calc(72px + 120px + env(safe-area-inset-bottom,0px));
   }
-  /* 「待办 N 件」回到输入框左侧同一行：计数自适应宽、表单吃剩余宽，基线对齐。
-     之前在窄屏直接 display:none 是为了把输入条压成一行，现在靠 flex 行布局保住单行。 */
-  body:has(#agent-dock[data-state=idle]) .agent-dock[data-state=idle]{flex-direction:row;align-items:center;gap:var(--space-2)}
-  body:has(#agent-dock[data-state=idle]) .agent-dock[data-state=idle] .agent-count{display:block;flex:none;width:auto;align-self:center;padding:0 0 0 var(--space-4);white-space:nowrap;font-family:var(--font-accent);font-size:var(--fs-3);letter-spacing:.02em;color:var(--muted)}
-  body:has(#agent-dock[data-state=idle]) .agent-dock[data-state=idle] .agent-form{flex:1;min-width:0}
+  /* 待机态竖排三行：「待办 N 件」贴左上角，常做事项一条横向可滚，输入框在底下。
+     行布局时计数只能挤在输入框左边，常做事项没地方放，用户要的是「标签在对话框上面」。 */
+  body:has(#agent-dock[data-state=idle]) .agent-dock[data-state=idle]{flex-direction:column;align-items:stretch;gap:0}
+  body:has(#agent-dock[data-state=idle]) .agent-dock[data-state=idle] .agent-count{display:block;flex:none;width:auto;align-self:flex-start;padding:0 var(--space-4);white-space:nowrap;font-family:var(--font-accent);font-size:var(--fs-3);letter-spacing:.02em;color:var(--muted)}
+  body:has(#agent-dock[data-state=idle]) .agent-dock[data-state=idle] .agent-form{flex:none;min-width:0;padding:0 var(--space-4)}
   /* 光收输入条还不够：署名行原本就落到滚动区底边之外。地图 204px + 署名 37px 要整块在
      输入条之上，概览那份高度就得让 74px 出来（40vh → 32vh）。内容还有时下沿有渐隐。 */
   body:has(#agent-dock[data-state=idle]) .summary{max-height:min(32vh,286px)}
@@ -2368,15 +2459,22 @@ html[data-theme=dark] .journey-step[data-state=current]{background:var(--paper-s
   /* 对话区只占左栏底下那五分之二，左右沿跟上面的待办摘要对齐。
      待机时输入框居中，点一下才把记录区展开、输入框移到底部。 */
   main>#agent-dock{grid-area:3 / 1;align-self:end;position:relative;width:100%;max-width:none;height:100%;margin:0;min-height:0;overflow:hidden;z-index:5}
-  main>#agent-dock[data-state=idle]{height:calc(120px * var(--ui-scale));max-height:100%}
-  /* 第 3 行默认收缩成内容高（待机时就是那条 120px 输入条），左栏棋盘才吃得到第 2 行整行；
-     唤醒对话后才把这一行放开到 40% 上限，让记录区有地方长，又不会把棋盘压没。 */
-  main:has(#agent-dock[data-state=awake]){grid-template-rows:auto minmax(0,1fr) minmax(0,40%)}
-  /* 待机时计数跟输入框排成一行（跟 390 一个路子）：计数当左边的小标签，
-     输入框 flex:1 一路铺到麦克风前，别再让 form 缩到 70%、左半边空着难看。 */
-  main>#agent-dock[data-state=idle]{flex-direction:row;align-items:center;justify-content:flex-start;gap:var(--space-2)}
-  main>#agent-dock[data-state=idle] .agent-count{width:auto;flex:none;align-self:center;padding:0 0 0 var(--space-4);white-space:nowrap}
-  main>#agent-dock[data-state=idle] .agent-form{flex:1 1 auto;width:auto;min-width:0;padding:0 var(--space-4) 0 0}
+  main>#agent-dock[data-state=idle]{height:auto;min-height:calc(120px * var(--ui-scale));max-height:100%}
+  /* 第 3 行默认收缩成内容高（待机时就是那条 120px 输入条），左栏棋盘才吃得到第 2 行整行。
+     唤醒后第 3 行按 dock 内容高走（auto），不再按 40% 封顶：1280×900 实测 40% = 267px，
+     扣掉头部 45、输入栏 68 与间距后记录区只剩 123px，长答案被切成三行不到。
+     棋盘那行是 minmax(0,1fr)，自己会让位并内部滚动，比把答案裁掉划算。 */
+  main:has(#agent-dock[data-state=awake]){grid-template-rows:auto minmax(0,1fr) auto}
+  /* 记录区高度写死 240（同 390 那条 833 的口径），dvh 那半截给矮窗口兜底：
+     1280×900 上 30dvh=270 不生效、就是 240；窗口压到 700 高时缩小到 210，
+     免得第 3 行把 main 顶出去把输入栏裁掉。 */
+  main>#agent-dock[data-state=awake]{height:auto}
+  main>#agent-dock[data-state=awake] .agent-log{flex:none;height:min(240px,30dvh);min-height:0}
+  /* 待机时计数贴左上角、常做事项一条排开、输入框占整行（跟 390 同一套竖排）。
+     行布局那版把计数塞在输入框左边，常做事项就没地方站，才一直藏着。 */
+  main>#agent-dock[data-state=idle]{flex-direction:column;align-items:stretch;justify-content:flex-start;gap:0}
+  main>#agent-dock[data-state=idle] .agent-count{width:auto;flex:none;align-self:flex-start;padding:var(--space-2) var(--space-4) 0;white-space:nowrap}
+  main>#agent-dock[data-state=idle] .agent-form{flex:none;width:auto;min-width:0;padding:0 var(--space-4)}
   /* 右栏跨全部三行，接到页面底：地图定高，行程列表吃掉下面多出来的高度。
      基线给 .trip-stage 写了 width:calc(100% - 2 * var(--gutter)) + margin-inline:auto，
      那是给整页居中的；右栏里再减一次边距，地图只剩 336 宽，右边空出 64 像素。 */
@@ -2513,7 +2611,22 @@ html[data-device="1"] #device-mode{display:none}
 @keyframes sheet-in{from{transform:translateY(100%)}to{transform:none}}
 .surface-in{animation:surface-in 160ms var(--ease-out) both}
 .surface-out{animation:surface-out 110ms var(--ease-in) both}
-.section-title,#tab-settings .section-title,.panel-heading h2,.settings-group-title,#tab-settings .settings-group>summary,.agent-head-title,.agent-count,.agent-routines h3{font-family:var(--font-accent)}
+.section-title,#tab-settings .section-title,.settings-group-title,#tab-settings .settings-group>summary,.agent-count,.agent-routines h3{font-family:var(--font-accent)}
+/* 触屏热区：手指按不到 40px 的小按钮（390 实测最小 32×32，发送键 40 高）。
+   只抬热区与最小边长，字号、间距阶梯一律不动；图标视觉尺寸靠 svg 规则保持不变。
+   放在末尾，靠书写顺序压过前面的具体值，不改结构。 */
+.tabs button,.tabs button[role=tab]{min-width:44px;min-height:44px}
+.announce-bell{width:44px;height:44px;min-width:44px;min-height:44px}
+.trip-chip button{min-width:44px;min-height:44px}
+/* 对话条里的常做事项 chip：448 行是 #agent-dock .trip-chip button（带 id），
+   特异性压过上面这条，所以要照同一层级再写一遍，否则仍是 32。 */
+#agent-dock .trip-chip button{min-width:44px;min-height:44px}
+#agent-dock .trip-chip{min-height:44px}
+#agent-send{height:44px;min-height:44px}
+/* 发送键抬到 44 后输入框还停在 40，同一行会一高一低；一起抬，行高才齐。 */
+.agent-form input{min-height:44px}
+/* 输入区到底部的余量：390 上 formBottom 只比 dock 底高 1px，字一高就被切。留 8px。 */
+main>#agent-dock{padding-bottom:8px}
 </style>
 </head>
 <body>
@@ -2525,7 +2638,7 @@ html[data-device="1"] #device-mode{display:none}
     <div class="panel-heading"><div><span class="eyebrow">首次配置</span><h2 id="platform-setup-title">选择要接入的平台</h2></div></div>
     <p id="platform-setup-intro" class="setting-note">选要配置的平台；也可以稍后再设置，主界面照样能用。</p>
     <div id="platform-setup-step-1" class="platform-setup-step">
-      <fieldset id="platform-setup-choices" class="preference-list"><legend>接入平台（可多选）</legend>
+      <fieldset id="platform-setup-choices" class="preference-list"><legend>接入平台（可多选）</legend><p class="preference-list-title" aria-hidden="true">接入平台（可多选）</p>
         <label class="preference"><input type="checkbox" value="qq"><span><strong>QQ</strong><small>登录并选择要订阅的群</small></span></label>
         <label class="preference"><input type="checkbox" value="wechat"><span><strong>微信</strong><small>从本机微信读取已选择的群</small></span></label>
         <label class="preference"><input type="checkbox" value="dingtalk"><span><strong>钉钉</strong><small>从本机钉钉读取已选择的群</small></span></label>
@@ -2692,13 +2805,17 @@ html[data-device="1"] #device-mode{display:none}
     </div>
   </section>
   <section id="agent-dock" class="agent-dock" data-state="idle" aria-label="智能体">
-    <div id="agent-head" class="agent-head">
-      <span class="agent-head-title">对话</span>
+    <div class="agent-topline">
+      <p id="agent-count" class="agent-count"></p>
       <button id="agent-collapse" class="agent-collapse" type="button" aria-label="收起对话，回到地图" title="收起对话"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg></button>
     </div>
-    <p id="agent-count" class="agent-count"></p>
     <div id="agent-log" class="agent-log" role="log" aria-live="polite"><p class="agent-empty">今天还有什么事？或者：把取快递改到明天</p></div>
-    <section id="agent-routines" class="agent-routines" aria-label="常做的事" hidden><h3>常做的事</h3><div id="agent-routines-slot"><div id="trip-routine-chips" class="trip-routine-chips"></div></div></section>
+    <section id="agent-routines" class="agent-routines" aria-label="常做的事" hidden><div id="agent-routines-slot"><div id="trip-routine-chips" class="trip-routine-chips"></div></div></section>
+    <div id="agent-samples" class="agent-samples" aria-label="试试这样说">
+      <button type="button" class="agent-sample">明天下午帮我排一下事，我在博雅居</button>
+      <button type="button" class="agent-sample">图文信息楼取个快递，顺路吗</button>
+      <button type="button" class="agent-sample">我今天有哪些事</button>
+    </div>
     <form id="agent-form" class="agent-form">
       <div id="agent-selected" class="agent-selected" aria-label="已选常做事项" hidden></div>
       <label class="sr-only" for="agent-input">跟它说</label>
@@ -6198,7 +6315,10 @@ function agentLine(kind, text, stamp) {
   agentStampLine(line, stamp === undefined ? new Date().toISOString() : stamp);
   log.appendChild(line);
   log.scrollTop = log.scrollHeight;
+  // 说过话就把示例提问收起来（恢复出来的历史也走这里）。
+  agentSamplesSync();
   rememberAgentLog();
+  return line;
 }
 // 回复是分几步画上去的（气泡、过程、等待行换成正文），每一步各自滚一次底；
 // 慢机器上最后一步可能落在「已经滚到底」之后，界面就停在半路，读者还得自己往下拨。
@@ -6279,14 +6399,15 @@ function agentWait() {
   line.appendChild(dots);
   log.appendChild(line);
   log.scrollTop = log.scrollHeight;
+  line._label = label;
+  line._state = '思考中';
   var step = 0, started = Date.now(), lastSecond = -1;
   function tick() {
     var seconds = Math.floor((Date.now() - started) / 1000);
     if (seconds !== lastSecond) {
       lastSecond = seconds;
-      // 先「思考中」，过了两秒就当它在调工具：这一步真的在跑意图→工具→回话。
-      label.textContent = (seconds < 2 ? '思考中' : '正在调用工具')
-        + ' · ' + seconds + ' 秒' + (seconds >= 45 ? ' · 还在跑' : '');
+      // 状态词只认真事件：收到 step 帧才说在调工具，这里只负责把秒数补上去。
+      label.textContent = line._state + ' · ' + seconds + ' 秒' + (seconds >= 45 ? ' · 还在跑' : '');
       line.setAttribute('aria-label', label.textContent);
     }
     var marks = dots.querySelectorAll('i');
@@ -6296,6 +6417,13 @@ function agentWait() {
   }
   tick();
   return line;
+}
+// 等待行说什么，由真帧决定：调工具就说「正在调用工具 · 改期」，其余时候还是「思考中」。
+function agentWaitState(line, text, extra) {
+  if (!line || !line._label) return;
+  line._state = extra ? text + ' · ' + extra : text;
+  line._label.textContent = line._state;
+  line.setAttribute('aria-label', line._state);
 }
 function agentWaitDone(line, text) {
   if (!line) return;
@@ -6352,60 +6480,453 @@ function agentHumanWhen(value) {
 }
 function agentTrace(steps) {
   var log = document.getElementById('agent-log');
-  if (!log || !steps || !steps.length) return;
+  if (!log || !steps || !steps.length) return null;
   keepAgentLogPinned(log);
   var box = document.createElement('div');
   box.className = 'agent-trace';
-  var head = document.createElement('button');
-  head.type = 'button';
-  head.className = 'agent-trace-head';
-  // 默认摊开：这一版的卖点就是「看得见它怎么想、调了什么」，
-  // 折叠起来只剩一行「它做了什么」，等于把过程藏了。
-  head.setAttribute('aria-expanded', 'true');
-  head.textContent = '它做了什么';
-  var count = document.createElement('span');
-  count.className = 'agent-trace-count';
-  count.textContent = steps.length + ' 步';
-  head.appendChild(count);
   var list = document.createElement('ol');
   list.className = 'agent-trace-list';
-  list.hidden = false;
-  steps.forEach(function (step) {
-    var row = document.createElement('li');
-    var tag = document.createElement('b');
-    var say = '';
-    // 行首已经有「读」这个标签，正文再以「读了」开头就成了「读读了」
-    if (step.kind === 'read') { tag.textContent = '读'; say = String(step.text || '').replace(/^读了\s*/, ''); }
-    else if (step.kind === 'plan') { tag.textContent = '想'; say = step.text || ''; }
-    // 没有模型时后端按本地规则办，这是一步真判断，不是工具调用：标签写「规」，
-    // 落到下面那个 else 会变成「调：没成」，等于把真结果说成失败。
-    else if (step.kind === 'rule') { tag.textContent = '规'; say = step.text || step.detail || '没有模型，这句按本地规则办的'; }
-    else {
-      tag.textContent = '调';
-      var name = AGENT_TOOL_NAMES[step.tool] || step.tool || '';
-      var args = [];
-      Object.keys(step.args || {}).forEach(function (key) {
-        var value = step.args[key];
-        if (value === '' || value === null || value === undefined) return;
-        args.push(agentArgText(key, value));
-      });
-      say = name + (args.length ? '（' + args.join('，') + '）' : '') + '：' + (step.detail || (step.ok ? '完成' : '没成'));
-    }
-    row.appendChild(tag);
-    row.appendChild(document.createTextNode(say));
-    if (step.kind === 'call' && step.ok === false) row.className = 'agent-trace-bad';
-    list.appendChild(row);
-  });
-  head.addEventListener('click', function () {
-    var open = head.getAttribute('aria-expanded') === 'true';
-    head.setAttribute('aria-expanded', open ? 'false' : 'true');
-    list.hidden = open;
-    log.scrollTop = log.scrollHeight;
-  });
-  box.appendChild(head);
+  steps.forEach(function (step) { list.appendChild(agentTraceRow(step)); });
   box.appendChild(list);
   log.appendChild(box);
   log.scrollTop = log.scrollHeight;
+  return box;
+}
+// 一行一步。调工具那行是张卡：中文名当胶囊，参数与结果各占一行；失败整行标红。
+// 只造这一行、不自己往列表里塞：后到的修正帧要把同一行原地换掉，得先能单独造出一行。
+function agentTraceRow(step) {
+  var row = document.createElement('li');
+  var tag = document.createElement('b');
+  var say = '';
+  // 行首已经有「读」这个标签，正文再以「读了」开头就成了「读读了」
+  if (step.kind === 'read') { tag.textContent = '读'; say = String(step.text || '').replace(/^读了\s*/, ''); }
+  else if (step.kind === 'plan') { tag.textContent = '想'; say = step.text || ''; }
+  // 没有模型时后端按本地规则办，这是一步真判断，不是工具调用：标签写「规」，
+  // 落到下面那个 else 会变成「调：没成」，等于把真结果说成失败。
+  else if (step.kind === 'rule') { tag.textContent = '规'; say = step.text || step.detail || '没有模型，这句按本地规则办的'; }
+  else {
+    tag.textContent = '调';
+    var name = AGENT_TOOL_NAMES[step.tool] || step.tool || '';
+    var args = [];
+    Object.keys(step.args || {}).forEach(function (key) {
+      var value = step.args[key];
+      if (value === '' || value === null || value === undefined) return;
+      args.push(agentArgText(key, value));
+    });
+    var chip = document.createElement('span');
+    chip.className = 'agent-step-tool';
+    chip.textContent = '调用工具 · ' + name;
+    row.appendChild(tag);
+    row.appendChild(chip);
+    if (args.length) {
+      var argLine = document.createElement('span');
+      argLine.className = 'agent-step-args';
+      argLine.textContent = args.join('，');
+      row.appendChild(argLine);
+    }
+    var outLine;
+    var outText = step.detail || (step.ok ? '完成' : '没成');
+    if (String(outText).length > 60) {
+      // 长返回默认收着，标题先给第一句，点开看全文。短结果不走这里，照旧摊开一行。
+      outLine = document.createElement('details');
+      outLine.className = 'agent-step-out-fold';
+      var outSum = document.createElement('summary');
+      outSum.textContent = String(outText).slice(0, 24) + '…';
+      var outFull = document.createElement('span');
+      outFull.className = 'agent-step-out';
+      outFull.textContent = outText;
+      outLine.appendChild(outSum);
+      outLine.appendChild(outFull);
+    } else {
+      outLine = document.createElement('span');
+      outLine.className = 'agent-step-out';
+      outLine.textContent = outText;
+    }
+    row.appendChild(outLine);
+    // 摘要那三行照旧摊开（材料里「它做了什么不藏在折叠里」说的就是它们）；
+    // 原始记录（工具 id、全部入参、后端返回的原始字段）默认收着，长回合不把对话顶走。
+    var more = document.createElement('details');
+    more.className = 'agent-step-more';
+    var moreSum = document.createElement('summary');
+    moreSum.textContent = '原始记录';
+    var morePre = document.createElement('pre');
+    morePre.textContent = JSON.stringify(step, null, 1);
+    more.appendChild(moreSum);
+    more.appendChild(morePre);
+    row.appendChild(more);
+    // 三态只用这三个值：running / ok / error。写成 'fail' 的话上面那三条 CSS 一条都命中不了。
+    row.dataset.state = step.ok === false ? 'error' : 'ok';
+    if (step.ok === false) row.className = 'agent-trace-bad';
+    return row;
+  }
+  row.appendChild(tag);
+  row.appendChild(document.createTextNode(say));
+  row.dataset.state = 'ok';
+  return row;
+}
+// 流式：后到的 step 添进同一块，不重画已经画好的行。
+function agentTraceFill(box, steps) {
+  if (!steps || !steps.length) return box;
+  if (!box) return agentTrace(steps);
+  var list = box.querySelector('.agent-trace-list');
+  if (!list) return box;
+  steps.forEach(function (step) { list.appendChild(agentTraceRow(step)); });
+  var log = document.getElementById('agent-log');
+  if (log) log.scrollTop = log.scrollHeight;
+  return box;
+}
+// 后端事后改了某一步的说法（这一轮没真改到待办时，过程那句得跟气泡一致）：
+// 按序号把那一行原地换掉，不追加重复行。序号越界或过程块还没建就静默跳过——
+// done.trace 仍是权威全量，收尾时会把它补上。
+function agentTraceFix(box, index, step) {
+  if (!box || !step) return false;
+  var list = box.querySelector('.agent-trace-list');
+  if (!list) return false;
+  var at = Number(index);
+  if (!isFinite(at) || at < 0 || at >= list.children.length) return false;
+  list.replaceChild(agentTraceRow(step), list.children[at]);
+  var log = document.getElementById('agent-log');
+  if (log) log.scrollTop = log.scrollHeight;
+  return true;
+}
+// ── 流式对话 ──────────────────────────────────────────────────────
+// 后端一帧一帧发（`data: <一行 JSON>` 加空行结尾）：start / step / think / delta / done / error。
+// EventSource 只能 GET，所以自己读 response.body：按空行切帧，半个帧、断成两截的汉字都留到下一次。
+function agentFrameStream(response, onFrame) {
+  var reader = response.body.getReader();
+  var decoder = new TextDecoder('utf-8');
+  var buffer = '';
+  function pump() {
+    return reader.read().then(function (chunk) {
+      if (chunk.done) return null;
+      // stream:true 留着被切在两个 chunk 之间的半个汉字，别让「图书」变成半个字加方块。
+      buffer += decoder.decode(chunk.value, {stream: true});
+      var cut = buffer.indexOf('\n\n');
+      while (cut >= 0) {
+        var block = buffer.slice(0, cut);
+        buffer = buffer.slice(cut + 2);
+        var data = block.split('\n').filter(function (line) {
+          return line.indexOf('data:') === 0;
+        }).map(function (line) { return line.slice(5).replace(/^ /, ''); }).join('');
+        if (data) {
+          var frame = null;
+          try { frame = JSON.parse(data); } catch (error) { frame = null; }
+          if (frame && onFrame(frame) === false) { reader.cancel(); return null; }
+        }
+        cut = buffer.indexOf('\n\n');
+      }
+      return pump();
+    });
+  }
+  return pump();
+}
+// 空闲上限：连续这么久一帧都没有才判死（不是总时长）。
+// 用例把它改成小值来测超时路径，不必真等五分钟。
+var agentStreamIdleMs = 300000;
+// 开一条流。返回 false 表示这条流没接上（端点没上线 / 老浏览器没有 body 流），调用方退回旧接口。
+function agentStreamTurn(payload, turn) {
+  var headers = {'Content-Type': 'application/json'};
+  // 主凭据是 Cookie；只有 URL 里还带令牌时才补 X-Token，跟 api() 一个写法。
+  if (token) headers['X-Token'] = token;
+  // 流的上限按「空闲」算，不按总时长：一次多跳长回答完全可以超过 5 分钟还在正常出字，
+  // 拿总时长计时就是把还在写的回合掐死，用户看到的是失败、模型其实还在跑。
+  // 只有连续 agentStreamIdleMs 这么久一帧都没有（start/step/think/delta/step_fix 都算有帧）才判死。
+  // 旧接口那边给的是 300 秒总时长，口径不同，别照抄过来。
+  var controller = window.AbortController ? new AbortController() : null;
+  var idleMs = agentStreamIdleMs > 0 ? agentStreamIdleMs : 0;
+  var timer = 0;
+  function arm() {
+    if (timer) window.clearTimeout(timer);
+    timer = 0;
+    if (!controller || !idleMs) return;
+    timer = window.setTimeout(function () { controller.abort(); }, idleMs);
+  }
+  function stop() { if (timer) { window.clearTimeout(timer); timer = 0; } }
+  function gaveUp(error) {
+    if (turn.settled) return;
+    turn.broken(error && error.name === 'AbortError' ? '这次等太久，没等到结果。' : '对话中途断了，这一句没走完。');
+  }
+  arm();
+  var options = {method: 'POST', headers: headers, body: JSON.stringify(payload)};
+  if (controller) options.signal = controller.signal;
+  return fetch('/api/agent/chat/stream', options).then(function (response) {
+    if (!response.ok || !response.body || typeof response.body.getReader !== 'function') {
+      stop();
+      return false;
+    }
+    return agentFrameStream(response, function (frame) {
+      // 每收到一帧就重新计时：判死的是「一直没动静」，不是「总共跑了多久」。
+      arm();
+      return agentStreamFrame(turn, frame);
+    }).then(function () {
+      // 流干净收了尾却没等到 done：这一轮真断了，得说清楚，再给一个「重试这句话」。
+      stop();
+      if (!turn.settled) turn.broken('对话中途断了，这一句没走完。');
+      return true;
+    }, function (error) {
+      stop();
+      gaveUp(error);
+      return true;
+    });
+  }, function (error) {
+    // fetch 自己失败（断网、被取消）：别把 "Failed to fetch" 原样丢给用户看。
+    stop();
+    gaveUp(error);
+    return true;
+  });
+}
+// 一跳说完、要进下一跳了：这一跳已经流出来的正文是旁白，不是答案。
+// 挪进过程区（跟「想」同一档淡字），气泡清空重开，最终答案才有地方落。
+// 思考块封口：这一段想了多久单记一个 data-elapsed（「4 秒」），下一跳另起新块时旧块还带着用时。
+// data-stage 仍只是「想 / 接着想」，用时由 CSS 拼在标签后面——不加节点、不动正文，
+// 读屏和已有的文本断言都不用改。
+function agentThinkSeal(turn) {
+  var block = turn && turn.think;
+  if (!block || block.dataset.elapsed) return;
+  var ms = turn.thinkStartedAt ? Date.now() - turn.thinkStartedAt : 0;
+  turn.thinkStartedAt = 0;
+  block.dataset.elapsed = Math.max(1, Math.round(ms / 1000)) + ' 秒';
+}
+function agentSealReply(turn) {
+  if (!turn || !turn.reply || !turn.text) return;
+  var host = turn.box;
+  if (!host) {
+    host = document.createElement('div');
+    host.className = 'agent-trace';
+    var ol = document.createElement('ol');
+    ol.className = 'agent-trace-list';
+    host.appendChild(ol);
+    turn.box = host;
+    var log = document.getElementById('agent-log');
+    if (log) {
+      var anchor = turn.pending && turn.pending.parentNode === log ? turn.pending : null;
+      if (anchor) log.insertBefore(host, anchor); else log.appendChild(host);
+    }
+  }
+  var note = document.createElement('p');
+  note.className = 'agent-think';
+  note.textContent = turn.text;
+  host.appendChild(note);
+  turn.reply.remove();
+  turn.reply = null;
+  turn.text = '';
+  turn.sealed = true;
+  var box = document.getElementById('agent-log');
+  if (box) box.scrollTop = box.scrollHeight;
+}
+// 一帧一帧落到界面上。返回 false 就停读（done / error 已经收尾）。
+function agentStreamFrame(turn, frame) {
+  if (!frame || !frame.type) return true;
+  if (frame.type === 'start') {
+    if (frame.session_id) {
+      try { sessionStorage.setItem('nh-agent-session', frame.session_id); } catch (error) {}
+    }
+    return true;
+  }
+  if (frame.type === 'step' && frame.step) {
+    // 一次判断或一次调用就是一道分界：上一跳的推理到此封口，下一片 think 另起一块。
+    // 两跳都往同一个节点里 +=，读起来就是一条看不出「先想 → 调工具 → 再想」的长独白。
+    if (frame.step.kind === 'call' || frame.step.kind === 'plan') {
+      agentThinkSeal(turn);
+      turn.think = null;
+      // 同理：上一跳的 delta 是那一跳的旁白，不是这一轮的答案。封口挪进过程区，
+      // 气泡留给最后一跳（done 的 say 才是最终答案）。
+      agentSealReply(turn);
+    }
+    if (!turn.box) {
+      turn.box = agentTrace([frame.step]);
+      // 过程块要排在「等待行 / 正文」前面：状态行说的是「现在在做什么」，过程是已经做完的，
+      // 反了就成了「正在调用工具」压在它自己刚走完的那几步上面。
+      var host = turn.box && turn.box.parentNode;
+      var anchor = turn.reply && turn.reply.parentNode === host ? turn.reply
+        : (turn.pending && turn.pending.parentNode === host ? turn.pending : null);
+      if (anchor) host.insertBefore(turn.box, anchor);
+    } else {
+      agentTraceFill(turn.box, [frame.step]);
+    }
+    // 一张卡什么时候算「落定」：新的一步到了，上一张才从 running 变 ok（失败不动，保持红）。
+    // 不给每张卡发一次「完成」帧也能说清谁在跑，靠的就是这一步的时间顺序。
+    var rows = turn.box ? turn.box.querySelectorAll('.agent-trace-list li') : null;
+    if (rows && rows.length) {
+      for (var ri = 0; ri < rows.length - 1; ri++) {
+        if (rows[ri].dataset.state === 'running') rows[ri].dataset.state = 'ok';
+      }
+      var lastRow = rows[rows.length - 1];
+      if (lastRow.dataset.state === 'ok' && frame.step.kind === 'call') lastRow.dataset.state = 'running';
+    }
+    // 规划行说完，后面那段正文要另起一段；delta 那边接手这个标记。
+    if (frame.step.kind === 'plan') turn.afterPlan = true;
+    // 等待行的状态跟着这一行走：在调工具就说在调工具，不靠秒数猜。
+    var calling = frame.step.kind === 'call';
+    agentWaitState(turn.pending, calling ? '正在调用工具' : '思考中',
+      calling ? (AGENT_TOOL_NAMES[frame.step.tool] || frame.step.tool || '') : '');
+    return true;
+  }
+  if (frame.type === 'step_fix') {
+    // 这一轮没真改到待办时，后端会把已经发出去的那条 plan 文字换成最终 say，
+    // 再补一帧指回原序号；不换掉的话过程里还写着「已记」，气泡却说没记下来。
+    if (agentTraceFix(turn.box, frame.index, frame.step)) {
+      // 换掉的那一行是「改了口」：留一条虚线，读者知道这句是后改的，不是一开始就想错。
+      var fixed = turn.box ? turn.box.querySelectorAll('.agent-trace-list li')[Number(frame.index)] : null;
+      if (fixed) { fixed.dataset.fix = '1'; if (fixed.dataset.state !== 'error') fixed.dataset.state = 'ok'; }
+    }
+    return true;
+  }
+  if (frame.type === 'think') {
+    var thought = String(frame.text || '');
+    var log = document.getElementById('agent-log');
+    if (!thought || !log) return true;
+    if (!turn.think) {
+      turn.think = document.createElement('div');
+      turn.think.className = 'agent-think';
+      // 第一块说「想」，封口后再来的就是接着想的那一段。别写「深度思考中」这类空话。
+      turn.think.dataset.stage = turn.thinkBlocks ? '接着想' : '想';
+      turn.thinkStartedAt = Date.now();
+      turn.thinkBlocks = (turn.thinkBlocks || 0) + 1;
+      // 推理是旁白，写在「等待行 / 正文」前面：先发生的是想，后发生的是这行的状态。
+      var before = turn.reply && turn.reply.parentNode === log ? turn.reply
+        : (turn.pending && turn.pending.parentNode === log ? turn.pending : null);
+      if (before) log.insertBefore(turn.think, before); else log.appendChild(turn.think);
+    }
+    turn.think.textContent += thought;
+    log.scrollTop = log.scrollHeight;
+    return true;
+  }
+  if (frame.type === 'delta') {
+    var chunk = String(frame.text || '');
+    var box = document.getElementById('agent-log');
+    if (!chunk || !box) return true;
+    if (!turn.reply) {
+      // 正文第一帧到了：等待行让位，气泡立起来（agentLine 收不了空串，这里直接建）。
+      agentWaitDone(turn.pending);
+      turn.pending = null;
+      turn.reply = document.createElement('p');
+      turn.reply.className = 'agent-line agent-line-bot';
+      // 还在写：行尾闪方块，done 或断流时摘掉（CSS 只认这个属性）。
+      turn.reply.setAttribute('data-streaming', '');
+      box.appendChild(turn.reply);
+      turn.text = '';
+    }
+    // 规划行刚说完（step/plan），正文另起一段：气泡里已经有字时才垫两个换行，
+    // 新气泡不垫——不然一条空行顶在开头。之前是直接往后拼，读起来就是「再排明天下午明天下午」。
+    if (turn.afterPlan) {
+      if (turn.text) {
+        turn.text += '\n\n';
+        turn.reply.appendChild(document.createTextNode('\n\n'));
+      }
+      turn.afterPlan = false;
+    }
+    turn.text += chunk;
+    turn.reply.appendChild(document.createTextNode(chunk));
+    box.scrollTop = box.scrollHeight;
+    return true;
+  }  if (frame.type === 'done') {
+    agentStreamDone(turn, frame);
+    return false;
+  }
+  if (frame.type === 'error') {
+    agentStreamBroken(turn, frame.error || '这一句没走完。');
+    return false;
+  }
+  return true;
+}
+function agentStreamDone(turn, result) {
+  if (turn.settled) return;
+  turn.settled = true;
+  agentThinkSeal(turn);
+  // 写完了：光标摘掉（CSS 只认 data-streaming），过程区里还挂着 running 的卡一律落定。
+  if (turn.reply) turn.reply.removeAttribute('data-streaming');
+  if (turn.box) {
+    Array.prototype.forEach.call(turn.box.querySelectorAll('.agent-trace-list li[data-state=running]'), function (row) {
+      row.dataset.state = 'ok';
+    });
+  }
+  var pending = turn.pending;
+  turn.pending = null;
+  if (!result || (result.fallback && !result.say)) {
+    // 模型没连上（或没配钥匙）时后端会回 fallback：下面那套固定说法顶上，
+    // 但先说明这一轮不是智能体在决定，免得把关键词匹配当成「它在想」。
+    agentWaitDone(pending);
+    agentLine('bot', '模型这会儿没连上，先用固定说法回你：放一把钥匙到 llm.key 再发一遍，它就能真读真改；待办、行程、地图不受影响。');
+    turn.fallbackToRules();
+    return;
+  }
+  // fallback 但带 say：这句是按本地规则办出来的真结果（查了数、排了行程都是真的），
+  // 照原样显示，只在开头标明没有模型在决定；扔掉它退回关键词匹配等于把真答案换成人造答案。
+  var say = (result.fallback ? '（没有模型，这句按本地规则办）' : '') + (result.say || '没说上。');
+  // 过程行已经一条条画上去了；done 里的 trace 只补断在中间的尾巴，整块重画会让行数翻倍。
+  if (!turn.box) {
+    agentTrace(result.trace);
+  } else {
+    var list = turn.box.querySelector('.agent-trace-list');
+    var shown = list ? list.children.length : 0;
+    agentTraceFill(turn.box, (result.trace || []).slice(shown));
+  }
+  if (turn.reply) {
+    // 气泡里放这一轮的最终答案：done 的 say 说了算。
+    // 中间几跳的旁白已由 agentSealReply 挪进过程区，剩下的 turn.text 只是最后一跳还没收的碎片
+    // （「算好了」这种），拿它当答案就等于答案不显示；只有 say 为空时才退回已流出的文字。
+    var streamed = turn.text || '';
+    var finalText = (result.say || '').trim() ? say : (streamed || say);
+    turn.reply._agentText = finalText;
+    // 内容一样就别重建，重建会白闪一下、把读到一半的位置顶掉；带 ** 的还得走 agentReplyText 才算粗体。
+    if (turn.reply.textContent !== finalText || finalText.indexOf('**') >= 0) agentReplyText(turn.reply, finalText);
+    agentStampLine(turn.reply, new Date().toISOString());
+    rememberAgentLog();
+  } else if (turn.sealed) {
+    // 最后一跳一个字都没流出来（旁白已封进过程区）：答案直接立一行，别指望等待行。
+    agentWaitDone(pending);
+    agentLine('bot', say);
+  } else {
+    // 上游没给 delta（拿不到真流式正文）：整句一次落地，跟旧接口一样。
+    agentWaitDone(pending, say);
+  }
+  var routes = (result.trace || []).filter(function (step) { return step.kind === 'call' && step.tool === 'plan_route' && step.ok === true && step.result; });
+  if (routes.length && window.nhTrip) {
+    window.nhTrip.renderRoute(routes[routes.length - 1].result).catch(function (error) {
+      agentLine('bot', '地图没能显示这条路线：' + error.message);
+    });
+  }
+  if (result.session_id) {
+    try { sessionStorage.setItem('nh-agent-session', result.session_id); } catch (error) {}
+  }
+  if (result.changed) loadTasks();
+}
+// 断了就直说，并留一个重试按钮——不留死路。
+function agentStreamBroken(turn, message) {
+  if (turn.settled) return;
+  turn.settled = true;
+  var pending = turn.pending;
+  turn.pending = null;
+  // 断了要说清断在哪一步：过程区最后一张卡标红，并把它的工具名带进提示。
+  var text = String(message || '没接上。');
+  agentThinkSeal(turn);
+  var lastRow = turn.box ? turn.box.querySelector('.agent-trace-list li:last-child') : null;
+  if (lastRow) {
+    lastRow.dataset.state = 'error';
+    var toolChip = lastRow.querySelector('.agent-step-tool');
+    var where = toolChip ? toolChip.textContent.replace(/^调用工具\s*·\s*/, '') : '';
+    if (where) text += '卡在「调用 ' + where + '」这一步。';
+  }
+  if (turn.reply) {
+    turn.reply.removeAttribute('data-streaming');
+    // 正文写到一半断了：已经写出来的留着，把断点单起一行说清楚。
+    pending = agentLine('bot', '（' + text + '）');
+  } else {
+    agentWaitDone(pending, text);
+  }
+  var retry = document.createElement('button');
+  retry.type = 'button';
+  retry.className = 'btn sm';
+  retry.textContent = '重试这句话';
+  retry.addEventListener('click', function () {
+    retry.remove();
+    submitAgent(turn.raw, turn.subject);
+  });
+  var host = pending && pending.parentNode ? pending : document.getElementById('agent-log');
+  if (host) host.appendChild(retry);
+  var log = document.getElementById('agent-log');
+  if (log) log.scrollTop = log.scrollHeight;
 }
 function agentGather() {
   var data = window.__nhTasks || {};
@@ -6475,47 +6996,29 @@ function submitAgent(text, subject) {
   if (pending && subject) pending.before(el('p', 'agent-subject', '关于待办「' + subject + '」'));
   var session = '';
   try { session = sessionStorage.getItem('nh-agent-session') || ''; } catch (error) {}
-  api('/api/agent/chat', {
-    method: 'POST',
-    headers: {'Content-Type': 'application/json'},
-    body: JSON.stringify({text: raw, session_id: session}),
-    timeoutMs: 300000
-  }).then(function (result) {
-    if (!result || (result.fallback && !result.say)) {
-      // 模型没连上（或没配钥匙）时后端会回 fallback：这时下面那套固定说法顶上，
-      // 得先说清楚这一轮不是智能体在决定，免得把关键词匹配当成「它在想」。
-      agentWaitDone(pending);
-      agentLine('bot', '模型这会儿没连上，先用固定说法回你：放一把钥匙到 llm.key 再发一遍，它就能真读真改；待办、行程、地图不受影响。');
-      handleAgent(raw, true);
-      return;
-    }
-    // fallback 但带 say：这句是按本地规则办出来的真结果（查了数、排了行程、工具调用都是真的），
-    // 照原样显示，只在开头标明没有模型在决定；扔掉它退回关键词匹配等于把真答案换成人造答案。
-    agentWaitDone(pending, (result.fallback ? '（没有模型，这句按本地规则办）' : '') + (result.say || '没说上。'));
-    agentTrace(result.trace);
-    var routes = (result.trace || []).filter(function (step) { return step.kind === 'call' && step.tool === 'plan_route' && step.ok === true && step.result; });
-    if (routes.length && window.nhTrip) {
-      window.nhTrip.renderRoute(routes[routes.length - 1].result).catch(function (error) {
-        agentLine('bot', '地图没能显示这条路线：' + error.message);
-      });
-    }
-    if (result.session_id) {
-      try { sessionStorage.setItem('nh-agent-session', result.session_id); } catch (error) {}
-    }
-    if (result.changed) loadTasks();
-  }).catch(function (error) {
-    agentWaitDone(pending, (error && error.message) || '没接上。');
-    var retry = document.createElement('button');
-    retry.type = 'button';
-    retry.className = 'btn sm';
-    retry.textContent = '重试这句话';
-    retry.addEventListener('click', function () {
-      retry.remove();
-      submitAgent(raw, subject);
+  var payload = {text: raw, session_id: session};
+  var turn = {raw: raw, subject: subject, pending: pending, box: null, think: null, reply: null, text: '', settled: false};
+  turn.broken = function (message) { agentStreamBroken(turn, message); };
+  // 没有模型时后端回 fallback：这一轮交回本地规则办，跟以前一模一样。
+  turn.fallbackToRules = function () { handleAgent(raw, true); };
+  // 旧接口：端点还没上线或浏览器给不了流式 body 时退回这条，功能与以前一样。
+  var legacy = function () {
+    return api('/api/agent/chat', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify(payload),
+      timeoutMs: 300000
+    }).then(function (result) {
+      agentStreamDone(turn, result);
+    }).catch(function (error) {
+      agentStreamBroken(turn, (error && error.message) || '没接上。');
     });
-    if (pending) pending.appendChild(retry);
-    var log = document.getElementById('agent-log');
-    if (log) log.scrollTop = log.scrollHeight;
+  };
+  agentStreamTurn(payload, turn).then(function (opened) {
+    // 流没接上（404 / 没有 body 流）：退回旧接口。已经开了流就不再重跑这一轮。
+    if (!opened) legacy();
+  }, function (error) {
+    if (!turn.settled) agentStreamBroken(turn, (error && error.message) || '没接上。');
   });
 }
 function handleAgent(text, echoed) {
@@ -6627,6 +7130,8 @@ function agentSelectRoutine(item) {
   document.getElementById('agent-form').scrollIntoView({block: 'nearest', behavior: 'instant'});
 }
 window.agentSelectRoutine = agentSelectRoutine;
+// 常做事项点一下就发出去（trip.js 那边调）：快捷按钮不该只是「填进输入框」。
+window.submitAgent = submitAgent;
 function renderAgentChoices() {
   var selected = document.getElementById('agent-selected');
   if (!selected) return;
@@ -6654,8 +7159,9 @@ function renderAgentChoices() {
 function applyAgentRoutines(awake) {
   var band = document.getElementById('agent-routines');
   if (!band) return;
-  band.hidden = !awake;
-  if (awake && window.nhTrip && window.nhTrip.loadRoutines) window.nhTrip.loadRoutines();
+  // 常做事项是 dock 的一行：收起时也在（用户 11-22 选 C 案），只有真没有常做事项时才空着。
+  band.hidden = false;
+  if (window.nhTrip && window.nhTrip.loadRoutines) window.nhTrip.loadRoutines();
 }
 function animateAgentDock(dock, before, formBefore) {
   if (!dock.animate || motionIsPaused() || dock.dataset.input === 'keyboard') return;
@@ -6673,11 +7179,23 @@ function animateAgentDock(dock, before, formBefore) {
     {transform: 'translate(' + (formBefore.left - formAfter.left) + 'px,' + (formBefore.top - formAfter.top) + 'px) scaleX(' + formBefore.width / formAfter.width + ')'},
     {transform: 'none'}
   ], {duration: 240, easing: easing});
-  ['agent-head', 'agent-count', 'agent-send', 'agent-log', 'agent-routines'].forEach(function (id) {
+  ['agent-count', 'agent-collapse', 'agent-send', 'agent-log', 'agent-routines'].forEach(function (id) {
     var node = document.getElementById(id);
     if (node && !node.hidden) node.animate([{opacity: 0}, {opacity: 1}], {duration: 180, easing: easing});
   });
 }
+// 示例提问条：还没说过话时挂在输入框上方，点一下就走正常发送那条路。
+// 判据只看日志里有没有真正的对话行（.agent-line），恢复出来的旧对话也算说过话。
+function agentSamplesSync() {
+  var band = document.getElementById('agent-samples');
+  var log = document.getElementById('agent-log');
+  if (!band || !log) return;
+  band.hidden = !!log.querySelector('.agent-line');
+}
+Array.prototype.forEach.call(document.querySelectorAll('#agent-samples .agent-sample'), function (btn) {
+  btn.addEventListener('click', function () { submitAgent(btn.textContent); });
+});
+agentSamplesSync();
 function wakeAgentDock() {
   var dock = document.getElementById('agent-dock');
   if (!dock || dock.dataset.state === 'awake') return;
@@ -6695,9 +7213,14 @@ function wakeAgentDock() {
 function idleAgentDock() {
   var dock = document.getElementById('agent-dock');
   if (!dock || dock.dataset.state !== 'awake') return;
+  // 收起也要有过渡：以前这里只取消动画再改 data-state，卡片是从对话大小「跳」回一条的。
+  // 和唤醒走同一个 FLIP：先量旧位置，改完状态再量新位置，从旧位置缩过去（用户 11-22 提的）。
+  var before = dock.getBoundingClientRect();
+  var formBefore = document.getElementById('agent-form').getBoundingClientRect();
   dock.getAnimations({subtree: true}).forEach(function (animation) { animation.cancel(); });
   dock.dataset.state = 'idle';
   applyAgentRoutines(false);
+  animateAgentDock(dock, before, formBefore);
   var log = document.getElementById('agent-log');
   if (log) log.setAttribute('aria-live', 'off');
   if (dock.contains(document.activeElement)) document.activeElement.blur();
@@ -6721,6 +7244,8 @@ function initAgentDock() {
   var log = document.getElementById('agent-log');
   if (log) log.setAttribute('aria-live', 'off');
   restoreAgentLog();
+  // 常做事项收起时也在（C 案），首屏就得把那一行放出来并拉一次，不然要等唤醒过才出现。
+  applyAgentRoutines(false);
   var collapse = document.getElementById('agent-collapse');
   if (collapse) collapse.addEventListener('click', idleAgentDock);
   document.addEventListener('keydown', function (e) {

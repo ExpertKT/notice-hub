@@ -553,6 +553,22 @@ class QrViewportBrowserTest(unittest.TestCase):
                 return
             payload = json.loads(route.request.post_data or "{}")
             orders.append(payload)
+            trips = plan["trips"]
+            groups = payload.get("groups") or []
+            if groups:
+                # 服务端就是这个算法（agent_plan.save_plan_order 收 groups 按趟边界重建）：
+                # 拖到别的趟里的站留在那趟，不再按 place.zone 拆回去。
+                by_title = {stop["title"]: stop
+                            for trip in trips for stop in trip["stops"]}
+                rebuilt = []
+                for index, names in enumerate(groups):
+                    base = trips[index] if index < len(trips) else trips[-1]
+                    rebuilt.append(dict(base, stops=[by_title[name] for name in names
+                                                     if name in by_title]))
+                trips = rebuilt + trips[len(rebuilt):]
+                route.fulfill(status=200, content_type="application/json",
+                              body=json.dumps({"ok": True, "plan": dict(plan, trips=trips)}))
+                return
             order = payload.get("order") or []
             rank = {title: index for index, title in enumerate(order)}
             trip = plan["trips"][0]
@@ -626,7 +642,8 @@ class QrViewportBrowserTest(unittest.TestCase):
                         return el.textContent.replace(/\\s+/g, ' ').trim();
                     })""")
                     self.assertEqual(len(heads), 2, "两种理由要各占一个抬头：%s" % heads)
-                    self.assertIn("没说地点", heads[0])
+                    # 用户 11-22 定的：这一档只说「地点未知」，不再跟一句怎么补。
+                    self.assertIn("地点未知", heads[0])
                     self.assertIn("2 件", heads[0])
                     self.assertIn("日子还没到", heads[1])
                     self.assertIn("1 件", heads[1])
@@ -713,7 +730,7 @@ class QrViewportBrowserTest(unittest.TestCase):
     def test_routine_chip_drag_reorders_stops_in_place(self) -> None:
         """拖着「常做的事」松手，行程要按落点真换顺序，而不是追加到末尾。
 
-        锁的是行为本身：A、B、C 三站，把 B 拖到第一行上方松手，读出来的顺序必须是
+        锁的是行为本身：A、B、C 三站，把 B 拖到第一站左边那条缝上松手，读出来的顺序必须是
         B、A、C。拖动过程中还要有落点提示（`.trip-drop-line`）。只有「三站还在」不算过。
         """
         with sync_playwright() as playwright:
@@ -728,22 +745,24 @@ class QrViewportBrowserTest(unittest.TestCase):
                     self.assertEqual(page.locator("#trip-pin").count(), 0, "常做的事那一块不该还在")
                     self.assertEqual(page.locator("#trip-routine-open").count(), 0)
                     self.assertEqual(page.locator("#trip-schedule-open").count(), 0)
-                    return
-
                     self.assertEqual(self._routine_places(page), ["一楼", "二楼", "三楼"])
 
                     chip = page.locator('#trip-routine-chips .trip-chip',
                                          has_text="B").first.bounding_box()
-                    row = page.locator("#trip-list .trip-row").first.bounding_box()
-                    assert chip and row
+                    assert chip
                     # 按在 chip 左侧的标题上：正中会落在右边的「×」删除按钮上。
                     start_x = chip["x"] + 6
                     start_y = chip["y"] + chip["height"] / 2
                     page.mouse.move(start_x, start_y)
                     page.mouse.down()
                     page.mouse.move(start_x + 4, start_y + 4)
-                    # 移到第一行上半部分：落点下标是 0，也就是插到最前面。
-                    page.mouse.move(row["x"] + 20, row["y"] + 2, steps=8)
+                    # 站是横着一排的，缝在站与站之间的竖直中线上；落点要比第一站的横向中线靠左，
+                    # 下标才是 0。而且按住以后卡片会整体挪一下，所以第一站的位置必须在拖动开始
+                    # 之后再量——用按下前的坐标，落点会偏到第二站前面，B 原地不动也不发顺序。
+                    page.wait_for_timeout(80)
+                    row = page.locator("#trip-list .trip-row").first.bounding_box()
+                    assert row
+                    page.mouse.move(row["x"] + 4, row["y"] + row["height"] / 2, steps=8)
                     hint = page.evaluate(
                         "() => !!document.querySelector('.trip-drop-line')"
                         " && !document.querySelector('.trip-drop-line').hidden")
@@ -755,9 +774,11 @@ class QrViewportBrowserTest(unittest.TestCase):
                     self.assertEqual(orders[-1].get("date"), "2026-11-17", orders)
                     self.assertEqual(orders[-1].get("order"), ["B", "A", "C"], orders)
                     self.assertEqual(self._routine_places(page), ["二楼", "一楼", "三楼"])
+                    # 存上了不吭声（用户 11-22 定：顺序变了页面上看得见，不必再报一句）：
+                    # 锁住「成功路径没有提示」，以后有人加回来说「已经挪好」就红。
                     note = page.evaluate(
                         "() => (document.querySelector('#trip-order-note') || {}).textContent || ''")
-                    self.assertIn("顺序", note)
+                    self.assertEqual(note.strip(), "", "存上了不该再弹一句提示")
                 finally:
                     safe_close(context)
             finally:
@@ -768,7 +789,7 @@ class QrViewportBrowserTest(unittest.TestCase):
 
         只写 HTML5 的 dragstart 在手机上是不会触发的，所以这条用例用真触屏上下文
         （hasTouch）通过 CDP 发 touchStart/touchMove/touchEnd，验证：
-        ① 短按一下 → 顺序不动（A、B、C 还在原位）；
+        ① 短按一下 → 不动站序、不发顺序，只把这句交给智能体（用户 11-22 定的：点一下就是「说一句」）；
         ② 按住 C 拖到第一行上方 → C、A、B。
         """
         with sync_playwright() as playwright:
@@ -785,8 +806,10 @@ class QrViewportBrowserTest(unittest.TestCase):
                     self.assertEqual(page.locator("#trip-pin").count(), 0, "常做的事那一块不该还在")
                     self.assertEqual(page.locator("#trip-routine-open").count(), 0)
                     self.assertEqual(page.locator("#trip-schedule-open").count(), 0)
-                    return
                     self.assertEqual(self._routine_places(page), ["一楼", "二楼", "三楼"])
+                    # 点一下要交给智能体：真发一趟对话太慢，这里只截下它拿到的那句话。
+                    page.evaluate("() => { window.__sent = null;"
+                                  " window.submitAgent = (text) => { window.__sent = text; }; }")
 
                     chip = page.locator('#trip-routine-chips .trip-chip',
                                          has_text="A").first.bounding_box()
@@ -800,7 +823,7 @@ class QrViewportBrowserTest(unittest.TestCase):
                         session.send("Input.dispatchTouchEvent",
                                      {"type": kind, "touchPoints": points})
 
-                    # ① 短按（只抖 2px，远小于 6px 阈值）：走「点一下插入」，不当成拖——不出现落点线。
+                    # ① 短按（只抖 2px，远小于 6px 阈值）：不当成拖——不出现落点线，也不动站序。
                     touch("touchStart", start_x, start_y)
                     touch("touchMove", start_x + 2, start_y)
                     dragged = page.evaluate(
@@ -809,8 +832,11 @@ class QrViewportBrowserTest(unittest.TestCase):
                     self.assertFalse(dragged, "2px 的抖动被当成拖动了（短按不该出落点线）")
                     touch("touchEnd", start_x + 2, start_y)
                     page.wait_for_timeout(200)
-                    # 点一下 = 插到最后一趟末尾，所以 A 排到了 B、C 后面（看得见的是地点：二楼、三楼、一楼）。
-                    self.assertEqual(self._routine_places(page), ["二楼", "三楼", "一楼"])
+                    self.assertEqual(page.evaluate("() => window.__sent"), "A",
+                                     "点一下要把它交给智能体")
+                    self.assertEqual(self._routine_places(page), ["一楼", "二楼", "三楼"],
+                                     "点一下不该改站序")
+                    self.assertEqual(orders, [], "点一下不该发顺序")
 
                     # ② 真拖：触点按住 C 移到第一行上方再抬手。
                     target = page.locator('#trip-routine-chips .trip-chip',
@@ -826,23 +852,26 @@ class QrViewportBrowserTest(unittest.TestCase):
                               start_y + (row["y"] + 2 - start_y) * step / 8)
                     touch("touchEnd", row["x"] + 20, row["y"] + 2)
                     page.wait_for_timeout(200)
-                    self._wait_orders(page, orders, 2)
-                    # 短按那次也发了一趟（追加到末尾），真拖这次发的是拖完的顺序。
+                    self._wait_orders(page, orders, 1)
+                    # 只有这一趟顺序：拖完是 C、A、B。
                     self.assertEqual([item.get("order") for item in orders],
-                                     [["B", "C", "A"], ["C", "B", "A"]], orders)
+                                     [["C", "A", "B"]], orders)
 
-                    self.assertEqual(self._routine_places(page), ["三楼", "二楼", "一楼"])
+                    self.assertEqual(self._routine_places(page), ["三楼", "一楼", "二楼"])
                 finally:
                     safe_close(context)
             finally:
                 browser.close()
 
 
-    def test_routine_chip_drop_refuses_cross_zone_drag(self) -> None:
-        """跨「趟」拖动要当场拒绝：不画落点线、不发 POST、顺序不动、给一句说明。
+    def test_routine_chip_drag_moves_a_stop_into_another_trip(self) -> None:
+        """跨趟拖动现在算数：groups 里那一站落在目标趟，页面也按服务端回的 plan 重画。
 
-        趟是按地点分区排的，把站挪到别的趟，刷新后它还会回自己那一区。所以落点在
-        另一趟的卡片里时不能照旧回「挪好了」——那是页面先答应、刷新再反悔。
+        以前这里有前端拦截（「只能在同一趟里调整顺序」），但服务端从 agent_plan.save_plan_order
+        起就按 groups 存趟边界、trips._group_with_manual 也不再按 place.zone 拆回去。
+        拦截留在前端只会让「拖进第一趟」当场被拒——用户报的就是这一条。
+        顺带锁住拖动时的视觉引导：body 上有 is-chip-drag、body 里有一层 trip-drag-veil，
+        松手后 class 去掉、纱留下（留 DOM 才有淡出过渡）。
         """
         with sync_playwright() as playwright:
             browser = playwright.chromium.launch(channel=BROWSER_CHANNEL, headless=True)
@@ -856,9 +885,6 @@ class QrViewportBrowserTest(unittest.TestCase):
                     open_authed_page(context, page, self.base, TOKEN)
                     page.wait_for_selector("#trip-list .trip-row", state="attached", timeout=15000)
                     self.assertEqual(page.locator("#trip-pin").count(), 0, "常做的事那一块不该还在")
-                    self.assertEqual(page.locator("#trip-routine-open").count(), 0)
-                    self.assertEqual(page.locator("#trip-schedule-open").count(), 0)
-                    return
                     self.assertEqual(self._routine_places(page), ["一楼", "二楼", "三楼", "四楼"])
 
                     chip = page.locator('#trip-routine-chips .trip-chip',
@@ -872,21 +898,365 @@ class QrViewportBrowserTest(unittest.TestCase):
                     page.mouse.down()
                     page.mouse.move(start_x + 4, start_y + 4)
                     page.mouse.move(row["x"] + 20, row["y"] + 2, steps=8)
-                    # 拖动确实起来了：这样下面「一次 POST 都没有」才是拒绝，不是没拖成。
+                    # 拖动确实起来了：这样下面「发了 POST」才是拖出来的结果。
                     self.assertEqual(
                         page.evaluate("() => document.querySelectorAll('.trip-chip.is-drag-ghost')"
                                       ".length"), 1)
                     drawn = page.evaluate(
                         "() => { const line = document.querySelector('.trip-drop-line');"
                         " return !!line && !line.hidden; }")
-                    self.assertFalse(drawn, "跨趟落点也画了插入线：等于在别趟里许诺一个存不住的位置")
+                    self.assertTrue(drawn, "跨趟落点也要画插入线：这一下现在是算数的")
+                    guiding = page.evaluate(
+                        "() => ({ cls: document.body.classList.contains('is-chip-drag'),"
+                        " veils: document.querySelectorAll('.trip-drag-veil').length })")
+                    self.assertTrue(guiding["cls"], "拖动时 body 上要有 is-chip-drag")
+                    self.assertEqual(1, guiding["veils"], "拖动时 body 里要有一层 trip-drag-veil")
                     page.mouse.up()
-                    page.wait_for_timeout(400)
-                    self.assertEqual(orders, [], "跨趟拖动不该往服务端发顺序：%r" % orders)
-                    self.assertEqual(self._routine_places(page), ["一楼", "二楼", "三楼", "四楼"])
+                    self._wait_orders(page, orders, 1)
+                    # 存下去的是趟边界：B 落在第二组（南区），不是回到第一组。
+                    self.assertEqual(orders[-1].get("action"), "order", orders)
+                    self.assertEqual(orders[-1].get("groups"),
+                                     [["A", "C"], ["B", "D"]], orders)
+                    self.assertEqual(self._routine_places(page), ["一楼", "三楼", "二楼", "四楼"])
                     note = page.evaluate(
                         "() => (document.querySelector('#trip-order-note') || {}).textContent || ''")
-                    self.assertIn("同一趟", note)
+                    self.assertEqual(note.strip(), "", "存上了不该再弹一句提示")
+                    rest = page.evaluate(
+                        "() => ({ cls: document.body.classList.contains('is-chip-drag'),"
+                        " veils: document.querySelectorAll('.trip-drag-veil').length })")
+                    self.assertFalse(rest["cls"], "松手后 is-chip-drag 要去掉")
+                    self.assertEqual(1, rest["veils"], "纱留着给它淡出，别 removeChild")
+                finally:
+                    safe_close(context)
+            finally:
+                browser.close()
+
+    def test_routine_chip_drag_line_draws_the_gap_and_escape_cancels(self) -> None:
+        """落点线画在「这一站插进来会落的位置」上；拖到一半按 Esc 要整页复原。
+
+        这一趟的站是横着一排的（page.html:732 .trip-rows 是 display:flex;flex-wrap:wrap），
+        所以两站之间的缝是一条竖线。以前按纵向中线判落点：横排上每行的中线是同一个 y，
+        序号退化成永远第一行，线画在整排上方那条横线上——用户报的「横线位置不对」就是这里。
+        """
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch(channel=BROWSER_CHANNEL, headless=True)
+            try:
+                context = browser.new_context(viewport={"width": 1280, "height": 1200})
+                page = context.new_page()
+                orders = self._stub_routine_trip(page)
+                try:
+                    open_authed_page(context, page, self.base, TOKEN)
+                    page.wait_for_selector("#trip-list .trip-row", state="attached", timeout=15000)
+
+                    def trip_geom() -> dict:
+                        """同一刻取站点与落点线的盒子：拖动时侧栏会切到浮动层（trip-stage 那条规则），
+                        拿拖动前的坐标去比线，比的是两个不同布局，白差十几像素。"""
+                        return page.evaluate("""() => {
+                            const rows = Array.from(
+                                document.querySelectorAll('#trip-list .trip-row')).map(el => {
+                                    const b = el.getBoundingClientRect();
+                                    return {x: b.x, y: b.y, w: b.width, h: b.height};
+                                });
+                            const el = document.querySelector('.trip-drop-line');
+                            const line = el && !el.hidden ? (() => {
+                                const b = el.getBoundingClientRect();
+                                return {x: b.x, y: b.y, w: b.width, h: b.height};
+                            })() : null;
+                            return {rows: rows, line: line};
+                        }""")
+
+                    rows = trip_geom()["rows"]
+                    self.assertEqual(3, len(rows), rows)
+                    # 前提：三站真横在一排。它们要是竖排的，这条用例验的就不是那件事了。
+                    self.assertLess(abs(rows[0]["y"] - rows[2]["y"]), 4, rows)
+
+                    chip = page.locator('#trip-routine-chips .trip-chip',
+                                        has_text="B").first.bounding_box()
+                    assert chip
+                    start_x = chip["x"] + 6
+                    start_y = chip["y"] + chip["height"] / 2
+                    page.mouse.move(start_x, start_y)
+                    page.mouse.down()
+                    page.mouse.move(start_x + 4, start_y + 4)
+
+                    # ① 指到第 1、2 站之间：线是竖的、跟这一排一样高、正压在那条缝上。
+                    page.mouse.move((rows[0]["x"] + rows[0]["w"] + rows[1]["x"]) / 2,
+                                    rows[1]["y"] + rows[1]["h"] / 2, steps=8)
+                    geom = trip_geom()
+                    rows, line = geom["rows"], geom["line"]
+                    self.assertIsNotNone(line, "拖动时要有落点线")
+                    self.assertLess(line["w"], 5, "横排两站之间的缝是竖线，不是横线：%s" % line)
+                    self.assertGreater(line["h"], rows[1]["h"] - 4,
+                                       "竖线要跟这一排一样高：%s" % line)
+                    seam_x = (rows[0]["x"] + rows[0]["w"] + rows[1]["x"]) / 2
+                    self.assertAlmostEqual(
+                        line["x"] + line["w"] / 2, seam_x, delta=2,
+                        msg="线要压在两站中间那条缝上：%s vs %.1f" % (line, seam_x))
+
+                    # ② Esc 放弃：线、纱、拖起来的胶囊全部收回去，一个顺序请求都不许发。
+                    page.keyboard.press("Escape")
+                    page.wait_for_timeout(150)
+                    left = page.evaluate("""() => ({
+                        cls: document.body.classList.contains('is-chip-drag'),
+                        ghosts: document.querySelectorAll('.trip-chip.is-drag-ghost').length,
+                        veils: document.querySelectorAll('.trip-drag-veil').length,
+                        line: (() => { const el = document.querySelector('.trip-drop-line');
+                                       return !!el && !el.hidden; })(),
+                    })""")
+                    self.assertFalse(left["cls"], "Esc 之后不能还留着虚化")
+                    self.assertEqual(0, left["ghosts"], "Esc 之后拖起来的胶囊要收掉")
+                    self.assertEqual(1, left["veils"], "纱留着给它淡出，别 removeChild")
+                    self.assertFalse(left["line"], "Esc 之后落点线要收掉")
+                    page.mouse.up()
+                    page.wait_for_timeout(200)
+                    self.assertEqual(orders, [], "Esc 放弃之后不该发顺序：%s" % orders)
+                    self.assertEqual(self._routine_places(page), ["一楼", "二楼", "三楼"])
+
+                    # ③ 指到第一站左边（index 0）：线是第一站左侧那条竖线，松手 B 落最前面。
+                    chip = page.locator('#trip-routine-chips .trip-chip',
+                                        has_text="B").first.bounding_box()
+                    assert chip
+                    page.mouse.move(chip["x"] + 6, chip["y"] + chip["height"] / 2)
+                    page.mouse.down()
+                    page.mouse.move(chip["x"] + 10, chip["y"] + chip["height"] / 2 + 4)
+                    rows = trip_geom()["rows"]
+                    page.mouse.move(rows[0]["x"] - 2, rows[0]["y"] + rows[0]["h"] / 2,
+                                    steps=8)
+                    geom = trip_geom()
+                    rows, head = geom["rows"], geom["line"]
+                    self.assertIsNotNone(head, "第一站左侧也要有落点线：第一趟最上面得能插")
+                    self.assertLess(head["w"], 5, "index 0 的线也是竖线：%s" % head)
+                    self.assertAlmostEqual(
+                        head["x"] + head["w"] / 2, rows[0]["x"], delta=3,
+                        msg="index 0 的线要贴在第一站左边：%s vs %.1f" % (head, rows[0]["x"]))
+                    page.mouse.up()
+                    self._wait_orders(page, orders, 1)
+                    self.assertEqual(orders[-1].get("order"), ["B", "A", "C"], orders)
+                    self.assertEqual(self._routine_places(page), ["二楼", "一楼", "三楼"])
+                    # 摆好了页面上看得见，不该再挂一行 9px 小字（用户 11-23：「蚊子提示，删掉」）。
+                    hint = page.evaluate("""() => {
+                        const el = document.querySelector('#trip-order-note');
+                        if (!el || el.hidden) return null;
+                        return (el.textContent || '').trim();
+                    }""")
+                    self.assertIn(hint, (None, ""), "拖完不许再冒小字提示：%r" % (hint,))
+                finally:
+                    safe_close(context)
+            finally:
+                browser.close()
+
+    def test_routine_chip_drag_drops_where_the_line_points(self) -> None:
+        """线画在哪一格，松手就落在哪一格；「第 1 趟」抬头那一条也算第一趟最上面。
+
+        以前 routineSlotAt 把拖着的那一站也留在候选里数位次：线画在 B 自己的右沿（B|C 那条缝），
+        真正落下的却是「摘掉 B 之后的第 2 位」，也就是 C 的右边——差的就是 B 这一格的宽度，
+        用户报的「横线位置不对」就是这个。位次现在按「摘掉自己以后」算，落点线与落点判定
+        共用一份 rows，两处不会再各算一遍。
+        """
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch(channel=BROWSER_CHANNEL, headless=True)
+            try:
+                context = browser.new_context(viewport={"width": 1280, "height": 1200})
+                page = context.new_page()
+                orders = self._stub_routine_trip(page)
+                try:
+                    open_authed_page(context, page, self.base, TOKEN)
+                    page.wait_for_selector("#trip-list .trip-row", state="attached", timeout=15000)
+
+                    def trip_geom() -> dict:
+                        return page.evaluate("""() => {
+                            const card = document.querySelector('#trip-list .trip-card');
+                            const cb = card ? card.getBoundingClientRect() : null;
+                            const rows = Array.from(
+                                document.querySelectorAll('#trip-list .trip-row')).map(el => {
+                                    const b = el.getBoundingClientRect();
+                                    return {x: b.x, y: b.y, w: b.width, h: b.height,
+                                            stop: el.getAttribute('data-stop')};
+                                });
+                            const el = document.querySelector('.trip-drop-line');
+                            const line = el && !el.hidden ? (() => {
+                                const b = el.getBoundingClientRect();
+                                return {x: b.x, y: b.y, w: b.width, h: b.height};
+                            })() : null;
+                            return {card: cb && {x: cb.x, y: cb.y, w: cb.width, h: cb.height},
+                                    rows: rows, line: line};
+                        }""")
+
+                    def press_chip(name: str) -> None:
+                        chip = page.locator('#trip-routine-chips .trip-chip',
+                                            has_text=name).first.bounding_box()
+                        assert chip
+                        page.mouse.move(chip["x"] + 6, chip["y"] + chip["height"] / 2)
+                        page.mouse.down()
+                        page.mouse.move(chip["x"] + 12, chip["y"] + chip["height"] / 2 + 5)
+
+                    geom = trip_geom()
+                    rows = geom["rows"]
+                    self.assertEqual(["A", "B", "C"], [r["stop"] for r in rows], rows)
+                    self.assertLess(abs(rows[0]["y"] - rows[2]["y"]), 4,
+                                    "前提：三站横在一排：%s" % rows)
+
+                    # ① 把 B 拖到 C 的右半：线是 C 右边那条竖线，松手 B 落在 C 之后。
+                    press_chip("B")
+                    page.mouse.move(rows[2]["x"] + rows[2]["w"] - 6,
+                                    rows[2]["y"] + rows[2]["h"] / 2, steps=8)
+                    page.wait_for_timeout(60)
+                    geom = trip_geom()
+                    rows, line = geom["rows"], geom["line"]
+                    self.assertIsNotNone(line, "拖到 C 上要有落点线")
+                    self.assertAlmostEqual(
+                        line["x"] + line["w"] / 2, rows[2]["x"] + rows[2]["w"], delta=4,
+                        msg="线要画在 C 的右沿（真正会落下的位置）：%s vs %.1f"
+                            % (line, rows[2]["x"] + rows[2]["w"]))
+                    page.mouse.up()
+                    self._wait_orders(page, orders, 1)
+                    self.assertEqual(["A", "C", "B"], orders[-1].get("order"), orders)
+                    self.assertEqual(["一楼", "三楼", "二楼"], self._routine_places(page))
+
+                    # ② 停在 B 自己原来那一格（A 与 C 之间）：算出的位次就是它现在的位置，
+                    # 线落在这一格的中间，松手什么都不动、也不该发顺序——画着一条线却悄悄挪一位
+                    # 才是真的「线不对」。
+                    geom = trip_geom()
+                    rows = geom["rows"]
+                    press_chip("B")
+                    page.mouse.move((rows[0]["x"] + rows[0]["w"] + rows[2]["x"]) / 2,
+                                    rows[0]["y"] + rows[0]["h"] / 2, steps=8)
+                    page.wait_for_timeout(60)
+                    page.mouse.up()
+                    page.wait_for_timeout(300)
+                    self.assertEqual(1, len(orders), "落在原地不该再发一次顺序：%s" % orders)
+                    self.assertEqual(["一楼", "三楼", "二楼"], self._routine_places(page))
+
+                    # ③ 拖到「第 1 趟」抬头那一条（第一行上方、还在卡片里）：算 index 0，落最前。
+                    geom = trip_geom()
+                    card, rows = geom["card"], geom["rows"]
+                    self.assertIsNotNone(card)
+                    self.assertLess(card["y"], rows[0]["y"] - 4,
+                                    "前提：卡片抬头在第一行上方：%s / %s" % (card, rows[0]))
+                    press_chip("B")
+                    page.mouse.move(rows[0]["x"] + 12, card["y"] + 6, steps=8)
+                    page.wait_for_timeout(60)
+                    head = trip_geom()["line"]
+                    self.assertIsNotNone(head, "第一趟最上面（抬头那一条）也得有落点线")
+                    self.assertLess(head["w"], 5, "index 0 的线是竖线：%s" % head)
+                    self.assertAlmostEqual(
+                        head["x"] + head["w"] / 2, rows[0]["x"], delta=4,
+                        msg="index 0 的线要贴在第一站左边：%s vs %.1f" % (head, rows[0]["x"]))
+                    page.mouse.up()
+                    self._wait_orders(page, orders, 2)
+                    self.assertEqual(["B", "A", "C"], orders[-1].get("order"), orders)
+                    self.assertEqual(["二楼", "一楼", "三楼"], self._routine_places(page))
+                finally:
+                    safe_close(context)
+            finally:
+                browser.close()
+
+    def test_routine_chip_drag_guides_on_a_phone_viewport(self) -> None:
+        """390 宽下同一套引导也得成立：按住整页虚化、松手回原样、Esc 取消也回原样。
+
+        宽屏那几条跑的是 1280×1200（900 高会把「常做的事」挤出视口）。手机是另一套布局：
+        dock 钉在底部、行程侧栏不再并排，所以虚化层和落点线要在 390×844 上单独验一遍，
+        否则「手机上没虚化、或者虚化回不来」这类只有真机会犯的错，用例一条都拦不住。
+        """
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch(channel=BROWSER_CHANNEL, headless=True)
+            try:
+                context = browser.new_context(viewport={"width": 390, "height": 844})
+                page = context.new_page()
+                orders = self._stub_routine_trip(page)
+                try:
+                    open_authed_page(context, page, self.base, TOKEN)
+                    page.wait_for_selector("#trip-list .trip-row", state="attached", timeout=15000)
+                    self.assertEqual(self._routine_places(page), ["一楼", "二楼", "三楼"])
+                    # 胶囊和第一趟的第一站必须同时在视口里，才能按住拖过去。
+                    page.locator("#trip-routine-chips .trip-chip").first.scroll_into_view_if_needed()
+                    page.wait_for_timeout(200)
+                    chip = page.locator('#trip-routine-chips .trip-chip',
+                                        has_text="B").first.bounding_box()
+                    row = page.locator("#trip-list .trip-row").first.bounding_box()
+                    assert chip and row, (chip, row)
+                    self.assertGreater(chip["y"], 0, "胶囊要在视口里：%s" % (chip,))
+                    self.assertLess(chip["y"] + chip["height"], 844, "胶囊要在视口里：%s" % (chip,))
+                    self.assertGreater(row["y"], 0, "第一站要在视口里：%s" % (row,))
+
+                    page.mouse.move(chip["x"] + 6, chip["y"] + chip["height"] / 2)
+                    page.mouse.down()
+                    page.mouse.move(chip["x"] + 30, chip["y"] + chip["height"] / 2 + 6, steps=4)
+                    page.wait_for_timeout(300)  # 让 .18s 的淡入走完
+                    veil = page.evaluate("""() => {
+                        const el = document.querySelector('.trip-drag-veil');
+                        return {cls: document.body.classList.contains('is-chip-drag'),
+                                veils: document.querySelectorAll('.trip-drag-veil').length,
+                                opacity: el ? getComputedStyle(el).opacity : null,
+                                filter: el ? (getComputedStyle(el).backdropFilter
+                                              || getComputedStyle(el).webkitBackdropFilter || '') : ''};
+                    }""")
+                    self.assertTrue(veil["cls"], "390 上按住拖动也要挂 is-chip-drag")
+                    self.assertEqual(1, veil["veils"], "390 上也要有那一层纱")
+                    self.assertEqual("1", veil["opacity"], "按住时纱要淡到不透明：%s" % veil)
+                    self.assertIn("blur", veil["filter"], "纱要用模糊，不是只压暗：%s" % veil)
+
+                    # 指到第一站左边：第一趟最上面那个位置也要有线，线贴在第一站左侧。
+                    page.mouse.move(row["x"] - 2, row["y"] + row["height"] / 2, steps=8)
+                    head = page.evaluate("""() => {
+                        const el = document.querySelector('.trip-drop-line');
+                        if (!el || el.hidden) return null;
+                        const b = el.getBoundingClientRect();
+                        return {x: b.x, y: b.y, w: b.width, h: b.height};
+                    }""")
+                    self.assertIsNotNone(head, "390 上第一站左边也要画落点线")
+                    self.assertLess(head["w"], 5, "横排的缝是竖线：%s" % (head,))
+                    self.assertAlmostEqual(head["x"] + head["w"] / 2, row["x"], delta=3,
+                                           msg="index 0 的线要贴在第一站左边：%s" % (head,))
+
+                    page.mouse.up()
+                    self._wait_orders(page, orders, 1)
+                    self.assertEqual(orders[-1].get("order"), ["B", "A", "C"], orders)
+                    page.wait_for_timeout(400)  # 让 .18s 的淡出走完
+                    back = page.evaluate("""() => {
+                        const el = document.querySelector('.trip-drag-veil');
+                        return {cls: document.body.classList.contains('is-chip-drag'),
+                                veils: document.querySelectorAll('.trip-drag-veil').length,
+                                opacity: el ? getComputedStyle(el).opacity : null,
+                                line: (() => { const l = document.querySelector('.trip-drop-line');
+                                               return !!l && !l.hidden; })(),
+                                ghosts: document.querySelectorAll('.trip-chip.is-drag-ghost').length};
+                    }""")
+                    self.assertFalse(back["cls"], "390 上松手后虚化要撤掉")
+                    self.assertEqual("0", back["opacity"], "松手后纱要淡回透明：%s" % back)
+                    self.assertEqual(1, back["veils"], "纱留 DOM 给它淡出，别 removeChild")
+                    self.assertFalse(back["line"], "松手后落点线要收掉")
+                    self.assertEqual(0, back["ghosts"], "松手后拖起来的胶囊要收掉")
+
+                    # 取消也要复原：按住拖起来以后按 Esc，页面上什么都不许留。
+                    page.locator("#trip-routine-chips .trip-chip").first.scroll_into_view_if_needed()
+                    page.wait_for_timeout(150)
+                    again = page.locator('#trip-routine-chips .trip-chip',
+                                         has_text="C").first.bounding_box()
+                    assert again
+                    page.mouse.move(again["x"] + 6, again["y"] + again["height"] / 2)
+                    page.mouse.down()
+                    page.mouse.move(again["x"] + 28, again["y"] + again["height"] / 2 + 6, steps=4)
+                    self.assertTrue(page.evaluate(
+                        "() => document.body.classList.contains('is-chip-drag')"),
+                        "第二次按住也要虚化")
+                    page.keyboard.press("Escape")
+                    page.wait_for_timeout(400)
+                    cancel = page.evaluate("""() => {
+                        const el = document.querySelector('.trip-drag-veil');
+                        return {cls: document.body.classList.contains('is-chip-drag'),
+                                opacity: el ? getComputedStyle(el).opacity : null,
+                                line: (() => { const l = document.querySelector('.trip-drop-line');
+                                               return !!l && !l.hidden; })(),
+                                ghosts: document.querySelectorAll('.trip-chip.is-drag-ghost').length};
+                    }""")
+                    self.assertFalse(cancel["cls"], "Esc 之后 390 上不能还留着虚化")
+                    self.assertEqual("0", cancel["opacity"], "Esc 之后纱要淡回透明：%s" % cancel)
+                    self.assertFalse(cancel["line"], "Esc 之后落点线要收掉")
+                    self.assertEqual(0, cancel["ghosts"], "Esc 之后胶囊要收掉")
+                    page.mouse.up()
+                    page.wait_for_timeout(200)
+                    self.assertEqual(1, len(orders), "Esc 放弃之后不该再发顺序：%s" % orders)
                 finally:
                     safe_close(context)
             finally:
@@ -4417,8 +4787,18 @@ class QrViewportBrowserTest(unittest.TestCase):
         ]}
         probe = (PROJECT_ROOT / "tests" / "ui_trace_probe.js").read_text(encoding="utf-8")
 
+        def sse_body(payload: dict) -> str:
+            frames = ['data: ' + json.dumps({"type": "start", "session_id": payload.get("session_id", "")}, ensure_ascii=False) + '\n\n']
+            for step in payload.get("trace") or []:
+                frames.append('data: ' + json.dumps({"type": "step", "step": step}, ensure_ascii=False) + '\n\n')
+            frames.append('data: ' + json.dumps(dict(payload, type="done"), ensure_ascii=False) + '\n\n')
+            return "".join(frames)
+
         def api_stub(route) -> None:
             path = route.request.url.split("?", 1)[0].split(self.base, 1)[-1]
+            if path == "/api/agent/chat/stream":
+                route.fulfill(status=200, content_type="text/event-stream; charset=utf-8", body=sse_body(reply))
+                return
             body = reply if path == "/api/agent/chat" else fixture.get(path)
             if body is None:
                 route.continue_()
@@ -4521,6 +4901,8 @@ class QrViewportBrowserTest(unittest.TestCase):
                 try:
                     page = context.new_page()
                     page.route("**/api/agent/chat", chat_stub)
+                    page.route("**/api/agent/chat/stream",
+                               lambda route: route.fulfill(status=404, body="no stream here"))
                     open_authed_page(context, page, self.base, TOKEN)
                     page.set_default_timeout(20000)
                     page.evaluate(submit)
@@ -4596,6 +4978,8 @@ class QrViewportBrowserTest(unittest.TestCase):
                         try:
                             page = context.new_page()
                             page.route("**/api/agent/chat", chat_stub)
+                            page.route("**/api/agent/chat/stream",
+                                       lambda route: route.fulfill(status=404, body="no stream here"))
                             open_authed_page(context, page, self.base, TOKEN)
                             page.wait_for_function(
                                 "() => window.nhTrip && document.querySelector('#trip-map canvas, #trip-map svg')",
@@ -4609,12 +4993,13 @@ class QrViewportBrowserTest(unittest.TestCase):
                             result = page.evaluate("""(route) => {
                                 const panel = document.getElementById('trip-route');
                                 const map = document.getElementById('trip-map');
-                                const trace = document.querySelector('.agent-trace-head');
+                                const traceRows = document.querySelectorAll('.agent-trace-list li');
                                 const text = panel ? panel.textContent : '';
                                 return {panel: !!panel, text: text,
                                         height: map ? Math.round(map.getBoundingClientRect().height) : 0,
                                         drawn: !!map.querySelector('canvas, svg'),
-                                        traceExpanded: trace ? trace.getAttribute('aria-expanded') : '',
+                                        traceRows: traceRows.length,
+                                        traceHasHead: !!document.querySelector('.agent-trace-head'),
                                         docWidth: document.documentElement.scrollWidth,
                                         inner: innerWidth,
                                         legs: route.legs.map((leg) => leg.start + ' → ' + leg.end + '：'
@@ -4627,8 +5012,10 @@ class QrViewportBrowserTest(unittest.TestCase):
                             self.assertGreaterEqual(result["height"], 200,
                                                     "路线被压成行程条，手机上等于没画：%s" % result)
                             self.assertTrue(result["drawn"], "地图没画出来：%s" % result)
-                            self.assertEqual(result["traceExpanded"], "true",
-                                             "过程被折叠，评委看不到它调了什么：%s" % result)
+                            self.assertFalse(result["traceHasHead"],
+                                             "「它做了什么」那行标题已经去掉：%s" % result)
+                            self.assertGreater(result["traceRows"], 0,
+                                               "过程不见了，评委看不到它调了什么：%s" % result)
                             self.assertLessEqual(result["docWidth"], result["inner"] + 1,
                                                  "页面横向溢出：%s" % result)
                         finally:
@@ -5442,6 +5829,8 @@ class QrViewportBrowserTest(unittest.TestCase):
                             try:
                                 page = context.new_page()
                                 page.route("**/api/agent/chat", chat_stub)
+                                page.route("**/api/agent/chat/stream",
+                                           lambda route: route.fulfill(status=404, body="no stream here"))
                                 open_authed_page(context, page, self.base, TOKEN)
                                 page.wait_for_function("() => window.nhTrip && typeof submitAgent === 'function'")
                                 if width == 390:
@@ -5480,17 +5869,17 @@ class QrViewportBrowserTest(unittest.TestCase):
             finally:
                 browser.close()
 
-    def test_agent_trace_stays_open_by_default(self) -> None:
-        """「它做了什么」默认摊开：这一版卖点就是看得见它怎么想、调了什么，折叠等于把过程藏了。
+    def test_agent_trace_is_always_visible(self) -> None:
+        """过程直接摊在回复下面：没有「它做了什么」那行标题，也没有折叠态（用户 11-22 定的）。
 
-        不点开——点一下是折叠。走一次真对话（探针接口打桩），量默认态。
+        这一版卖点就是看得见它怎么想、调了什么。走一次真对话（探针接口打桩）量现场。
         """
         probe = """() => {
             const head = document.querySelector('.agent-trace-head');
             const list = document.querySelector('.agent-trace-list');
             const rows = list ? Array.from(list.querySelectorAll('li')) : [];
             return {
-                expanded: head ? head.getAttribute('aria-expanded') : null,
+                head: !!head,
                 hidden: list ? list.hidden : null,
                 rows: rows.length,
                 visible: rows.length > 0 && rows.every((row) => row.getClientRects().length > 0),
@@ -5517,19 +5906,876 @@ class QrViewportBrowserTest(unittest.TestCase):
                                 })))
                             open_authed_page(context, page, self.base, TOKEN)
                             page.wait_for_function("() => typeof submitAgent === 'function'")
+                            page.evaluate(self.AGENT_STREAM_BRIDGE_JS)
                             page.evaluate("() => submitAgent('今天有什么')")
                             page.wait_for_selector(".agent-trace-list li", timeout=15000)
                             state = page.evaluate(probe)
-                            self.assertEqual("true", state["expanded"], state)
+                            self.assertFalse(state["head"], "那行标题已经去掉：%s" % state)
                             self.assertFalse(state["hidden"], state)
                             self.assertEqual(3, state["rows"], state)
                             self.assertTrue(state["visible"], state)
                             self.assertEqual(["读", "想", "调"], state["tags"], state)
-                            # 点一下才收起：默认态那条断言不是空转，开关两个方向都锁住。
-                            page.click(".agent-trace-head")
-                            self.assertTrue(page.evaluate("() => document.querySelector('.agent-trace-list').hidden"))
                         finally:
                             safe_close(context)
+            finally:
+                browser.close()
+
+    # 老用例的桩只截 /api/agent/chat，而页面现在真正的传输是 /api/agent/chat/stream。
+    # 这个桥把对流端点的请求转给旧端点（桩照旧生效），再把那份 JSON 拆成 SSE 帧还回去：
+    # 老用例不用重写桩，验的仍然是同一套过程行、中文工具名与最终文案。
+    AGENT_STREAM_BRIDGE_JS = """() => {
+        const real = window.fetch.bind(window);
+        window.fetch = function (input, init) {
+            const url = typeof input === 'string' ? input : ((input && input.url) || '');
+            if (url.indexOf('/api/agent/chat/stream') < 0) return real(input, init);
+            return real(url.replace('/api/agent/chat/stream', '/api/agent/chat'), init).then(function (response) {
+                if (!response.ok) return response;
+                return response.json().then(function (payload) {
+                    const frames = ['data: ' + JSON.stringify(
+                        {type: 'start', session_id: payload.session_id || 'bridge'}) + '\\n\\n'];
+                    (payload.trace || []).forEach(function (step) {
+                        frames.push('data: ' + JSON.stringify({type: 'step', step: step}) + '\\n\\n');
+                    });
+                    frames.push('data: ' + JSON.stringify(
+                        Object.assign({}, payload, {type: 'done'})) + '\\n\\n');
+                    const encoder = new TextEncoder();
+                    const body = frames.join('');
+                    return new Response(new ReadableStream({
+                        start: function (controller) {
+                            controller.enqueue(encoder.encode(body));
+                            controller.close();
+                        },
+                    }), {status: 200, headers: {'Content-Type': 'text/event-stream; charset=utf-8'}});
+                });
+            });
+        };
+    }"""
+
+    # 流式对话的桩：只截 /api/agent/chat/stream，控制器交给测试手动喂帧，
+    # 这样「帧到就上屏」可以逐帧查，不用跟定时器赛跑。
+    STREAM_STUB_JS = """() => {
+        const real = window.fetch.bind(window);
+        window.__nhStream = {opened: 0, frames: 0, ready: false};
+        window.fetch = function (input, init) {
+            const url = typeof input === 'string' ? input : ((input && input.url) || '');
+            if (url.indexOf('/api/agent/chat/stream') < 0) return real(input, init);
+            window.__nhStream.opened += 1;
+            const encoder = new TextEncoder();
+            // 真 fetch 被 abort 时会把 body 的读取打断；桩也得照做，否则「空闲判死」测不出来。
+            const signal = init && init.signal;
+            const stream = new ReadableStream({
+                start(controller) {
+                    if (signal) {
+                        signal.addEventListener('abort', function () {
+                            try { controller.error(new DOMException('Aborted', 'AbortError')); }
+                            catch (error) {}
+                        });
+                    }
+                    window.__nhStream.push = function (type, payload) {
+                        controller.enqueue(encoder.encode(
+                            'data: ' + JSON.stringify(Object.assign({type: type}, payload || {})) + '\\n\\n'));
+                        window.__nhStream.frames += 1;
+                    };
+                    window.__nhStream.end = function () { try { controller.close(); } catch (error) {} };
+                    window.__nhStream.ready = true;
+                },
+            });
+            return Promise.resolve(new Response(stream, {
+                status: 200, headers: {'Content-Type': 'text/event-stream; charset=utf-8'},
+            }));
+        };
+    }"""
+
+    def test_agent_stream_draws_each_frame_as_it_arrives(self) -> None:
+        """帧到了就画，不是等人做完一起出现（用户 11-22 19:43 的原话）。
+
+        一帧一帧手动喂：每喂一帧立刻查界面，done 之前那一行就必须在。
+        顺带锁住 done 只补尾巴——已经画过的 step 不许再来一遍。
+        """
+        read_step = {"kind": "read", "text": "读了今天的待办"}
+        call_step = {"kind": "call", "tool": "plan_route", "args": {"points": ["图书馆", "食堂"]},
+                     "ok": True, "detail": "排好两站"}
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch(channel=BROWSER_CHANNEL, headless=True)
+            try:
+                context = browser.new_context(viewport={"width": 390, "height": 844})
+                page = context.new_page()
+                try:
+                    open_authed_page(context, page, self.base, TOKEN)
+                    page.wait_for_function("() => typeof submitAgent === 'function'")
+                    # js/pwa.js 在页面脚本之后又包了一层 window.fetch，所以桩要在 load 之后装，
+                    # 装的时候抓住它那层，非流请求照旧走它（离线只读那段逻辑不能被绕掉）。
+                    page.evaluate(self.STREAM_STUB_JS)
+                    page.evaluate("() => submitAgent('今天有什么')")
+                    page.wait_for_function("() => window.__nhStream && window.__nhStream.ready === true")
+                    page.evaluate("(payload) => window.__nhStream.push('start', payload)", {"session_id": "s-1"})
+                    page.evaluate("(payload) => window.__nhStream.push('think', payload)", {"text": "先看今天的待办"})
+                    page.wait_for_selector(".agent-think", timeout=5000)
+                    self.assertIn("先看今天的待办", page.inner_text(".agent-think"))
+                    # 只有思考帧：过程列表还是空的，回复也还没开始。
+                    self.assertEqual(0, page.eval_on_selector_all(".agent-trace-list li", "rows => rows.length"))
+                    self.assertEqual(0, page.eval_on_selector_all(
+                        ".agent-line-bot:not(.agent-wait)", "rows => rows.length"))
+                    page.evaluate("(step) => window.__nhStream.push('step', {step: step})", read_step)
+                    page.wait_for_selector(".agent-trace-list li", timeout=5000)
+                    self.assertEqual(1, page.eval_on_selector_all(".agent-trace-list li", "rows => rows.length"))
+                    page.evaluate("(step) => window.__nhStream.push('step', {step: step})", call_step)
+                    page.wait_for_function(
+                        "() => document.querySelectorAll('.agent-trace-list li').length === 2", timeout=5000)
+                    self.assertIn("调用工具 · 看路线", page.inner_text(".agent-step-tool"))
+                    self.assertIn("图书馆", page.inner_text(".agent-trace-list li:nth-child(2)"))
+                    self.assertIn("排好两站", page.inner_text(".agent-step-out"))
+                    # 等待行的状态由真帧决定：调工具时就说在调工具。
+                    self.assertIn("正在调用工具 · 看路线",
+                                  page.inner_text(".agent-wait .agent-wait-label"))
+                    page.evaluate("(payload) => window.__nhStream.push('delta', payload)", {"text": "今天两趟"})
+                    page.wait_for_function(
+                        "() => { const el = document.querySelector('.agent-line-bot:not(.agent-wait)');"
+                        " return !!el && el.textContent.indexOf('今天两趟') >= 0; }", timeout=5000)
+                    page.evaluate("(payload) => window.__nhStream.push('delta', payload)", {"text": "，都在下午。"})
+                    page.evaluate("(payload) => window.__nhStream.push('done', payload)", {
+                        "ok": True, "fallback": False, "say": "今天两趟，都在下午。", "changed": False,
+                        "session_id": "s-1",
+                        "trace": [read_step, call_step, {"kind": "plan", "text": "收尾"}],
+                    })
+                    page.wait_for_function(
+                        "() => { const el = document.querySelector('.agent-line-bot:not(.agent-wait)');"
+                        " return !!el && el.textContent.trim() === '今天两趟，都在下午。'; }", timeout=5000)
+                    self.assertEqual(3, page.eval_on_selector_all(".agent-trace-list li", "rows => rows.length"))
+                    self.assertEqual(0, page.eval_on_selector_all(".agent-wait", "rows => rows.length"))
+                finally:
+                    safe_close(context)
+            finally:
+                browser.close()
+
+    def test_agent_stream_keeps_narration_in_trace_and_the_answer_in_bubble(self) -> None:
+        """多跳的一轮：气泡里是最终答案，中间几跳的旁白留在过程区。
+
+        真实帧序（赛事 11-22 21:0x 在真机上量的）：第一跳的 delta 是长旁白，随后 step/plan、
+        step/call 开下一跳，done.say 只有最后一跳的短结论，而且不是那段旁白的开头。
+        旧规则「say 不是已流出文字的开头就保留已流出的」会把真答案整条吞在过程区里。
+        """
+        narration = ("我先按明天的课表和待办排一下路线。排出来的日程是今天的，明天表里有两件："
+                     "还书、交实验报告，我先按图书馆→武进楼算这两站的路线。")
+        answer = "图书馆→武进楼；直线估算 43.1 米，步行约 0.62 分钟"
+        plan_step = {"kind": "plan", "text": "先看明天有什么"}
+        call_step = {"kind": "call", "tool": "plan_route", "args": {"points": ["图书馆", "武进楼"]},
+                     "ok": True, "detail": "排好两站"}
+        tail_step = {"kind": "call", "tool": "day_plan", "args": {}, "ok": True, "detail": "今天两趟"}
+        fixed_step = {"kind": "call", "tool": "plan_route", "args": {"points": ["图书馆", "武进楼"]},
+                      "ok": True, "detail": answer}
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch(channel=BROWSER_CHANNEL, headless=True)
+            try:
+                context = browser.new_context(viewport={"width": 390, "height": 844})
+                page = context.new_page()
+                try:
+                    open_authed_page(context, page, self.base, TOKEN)
+                    page.wait_for_function("() => typeof submitAgent === 'function'")
+                    page.evaluate(self.STREAM_STUB_JS)
+                    page.evaluate("() => submitAgent('帮我把明天要办的事捋一遍，顺路的话给我排个路线')")
+                    page.wait_for_function("() => window.__nhStream && window.__nhStream.ready === true")
+                    page.evaluate("(payload) => window.__nhStream.push('start', payload)", {"session_id": "s-2"})
+                    # 第一跳先流出一段长旁白：这时候它确实在气泡里。
+                    page.evaluate("(payload) => window.__nhStream.push('delta', payload)", {"text": narration})
+                    page.wait_for_function(
+                        "() => { const el = document.querySelector('.agent-line-bot:not(.agent-wait)');"
+                        " return !!el && el.textContent.indexOf('我先按明天的课表') >= 0; }", timeout=5000)
+                    # 下一跳开始：旁白封口挪进过程区，气泡清空——它不该冒充答案留在那儿。
+                    page.evaluate("(step) => window.__nhStream.push('step', {step: step})", plan_step)
+                    page.wait_for_function(
+                        "() => !document.querySelector('.agent-line-bot:not(.agent-wait)')", timeout=5000)
+                    page.evaluate("(step) => window.__nhStream.push('step', {step: step})", call_step)
+                    page.evaluate("(step) => window.__nhStream.push('step', {step: step})", tail_step)
+                    page.evaluate("(payload) => window.__nhStream.push('delta', payload)", {"text": "算好了"})
+                    page.evaluate("(payload) => window.__nhStream.push('step_fix', payload)",
+                                  {"index": 2, "step": fixed_step})
+                    page.evaluate("(payload) => window.__nhStream.push('done', payload)", {
+                        "ok": True, "fallback": False, "say": answer, "changed": False,
+                        "session_id": "s-2",
+                        "trace": [plan_step, call_step, tail_step],
+                    })
+                    page.wait_for_function(
+                        "() => { const els = document.querySelectorAll('.agent-line-bot:not(.agent-wait)');"
+                        " const el = els[els.length - 1];"
+                        " return !!el && el.textContent.indexOf('直线估算 43.1 米') >= 0; }", timeout=5000)
+                    bubble = page.evaluate(
+                        "() => { const els = document.querySelectorAll('.agent-line-bot:not(.agent-wait)');"
+                        " return els[els.length - 1].textContent; }")
+                    self.assertIn(answer, bubble)
+                    self.assertNotIn("我先按明天的课表", bubble)
+                    # 旁白没被丢掉：过程区里还读得到它。
+                    self.assertIn("我先按明天的课表", page.inner_text(".agent-trace"))
+                    self.assertEqual(3, page.eval_on_selector_all(".agent-trace-list li", "rows => rows.length"))
+                finally:
+                    safe_close(context)
+            finally:
+                browser.close()
+
+    def test_agent_stream_separates_plan_from_answer_and_flags_broken_step(self) -> None:
+        """规划行与答案不许粘成一句；断线时最后一张卡标红并点名卡在哪个工具。
+
+        真机上的原样故障（赛事 11-23 01:0x）：气泡读成「再排明天下午明天下午从博雅居出发」，
+        规划行的文字和答案之间没有任何分隔。这里喂最短的帧序锁两件事：
+        规划行那句只留在过程区、气泡里一个字都不带它，而气泡认换行（pre-wrap）——
+        少了这条，delta 里垫的换行会被折成一个空格，照样读成一句。
+        断流那一跳：过程区最后一张卡 data-state=error，重试按钮在，提示点名「调用 看今天怎么排」。
+        """
+        plan_step = {"kind": "plan", "text": "再排明天下午"}
+        call_step = {"kind": "call", "tool": "day_plan", "args": {"date": "2026-11-24"},
+                     "ok": True, "detail": "排好两趟"}
+        answer = "明天下午从博雅居出发"
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch(channel=BROWSER_CHANNEL, headless=True)
+            try:
+                context = browser.new_context(viewport={"width": 390, "height": 844})
+                page = context.new_page()
+                try:
+                    open_authed_page(context, page, self.base, TOKEN)
+                    page.wait_for_function("() => typeof submitAgent === 'function'")
+                    page.evaluate(self.STREAM_STUB_JS)
+                    page.evaluate("() => submitAgent('明天下午帮我把事排一下，我在博雅居')")
+                    page.wait_for_function("() => window.__nhStream && window.__nhStream.ready === true")
+                    page.evaluate("(payload) => window.__nhStream.push('start', payload)",
+                                  {"session_id": "s-sep"})
+                    page.evaluate("(step) => window.__nhStream.push('step', {step: step})", plan_step)
+                    page.wait_for_selector(".agent-trace-list li", timeout=5000)
+                    page.evaluate("(step) => window.__nhStream.push('step', {step: step})", call_step)
+                    page.wait_for_function(
+                        "() => document.querySelectorAll('.agent-trace-list li').length === 2", timeout=5000)
+                    # 工具行的原始记录默认收着，不把对话顶走。
+                    self.assertTrue(page.evaluate(
+                        "() => { const el = document.querySelector('.agent-step-more');"
+                        " return !!el && el.open === false; }"))
+                    # 答案在步骤之后才流：先流的 delta 会被下一跳当成旁白收进过程区（设计如此）。
+                    page.evaluate("(payload) => window.__nhStream.push('delta', payload)", {"text": answer})
+                    page.wait_for_function(
+                        "() => { const el = document.querySelector('.agent-line-bot:not(.agent-wait)');"
+                        " return !!el && el.textContent.indexOf('明天下午从博雅居出发') >= 0; }", timeout=5000)
+                    bubble = page.evaluate(
+                        "() => { const els = document.querySelectorAll('.agent-line-bot:not(.agent-wait)');"
+                        " const el = els[els.length - 1];"
+                        " return {text: el.textContent, ws: getComputedStyle(el).whiteSpace}; }")
+                    self.assertNotIn("再排明天下午", bubble["text"])
+                    self.assertIn(answer, bubble["text"])
+                    self.assertEqual("pre-wrap", bubble["ws"])
+                    self.assertIn("再排明天下午", page.inner_text(".agent-trace"))
+                    page.evaluate("(payload) => window.__nhStream.push('error', payload)", {"error": "没接上。"})
+                    page.wait_for_function(
+                        "() => { const rows = document.querySelectorAll('.agent-trace-list li');"
+                        " const last = rows[rows.length - 1];"
+                        " return !!last && last.dataset.state === 'error'; }", timeout=5000)
+                    self.assertIn("卡在「调用 看今天怎么排」这一步", page.inner_text(".agent-log"))
+                    self.assertEqual(1, page.eval_on_selector_all(
+                        ".agent-log button", "btns => btns.filter(b => b.textContent.indexOf('重试') >= 0).length"))
+                finally:
+                    safe_close(context)
+            finally:
+                browser.close()
+
+    def test_agent_samples_separate_process_and_fold_long_tool_output(self) -> None:
+        """激活前给三句能直接点的话；跑着的卡有呼吸点；长返回默认收着；旁白与步骤分开。
+
+        示例那三句是真跑过的原话（博雅居排事、图文信息楼取快递、今天有哪些事），点一下
+        和敲回车走同一条 submitAgent，不是另一套假发送。说过话就把示例条收起来。
+        长返回（>60 字）才折进 details，短结果照旧摊开——材料里「做了什么不藏在折叠里」说的是短结果。
+        """
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch(channel=BROWSER_CHANNEL, headless=True)
+            try:
+                context = browser.new_context(viewport={"width": 390, "height": 844})
+                page = context.new_page()
+                try:
+                    open_authed_page(context, page, self.base, TOKEN)
+                    page.wait_for_function("() => typeof submitAgent === 'function'")
+                    page.evaluate("() => wakeAgentDock()")
+                    page.wait_for_selector("#agent-samples .agent-sample", state="visible", timeout=5000)
+                    samples = page.eval_on_selector_all(
+                        "#agent-samples .agent-sample", "btns => btns.map(b => b.textContent.trim())")
+                    self.assertEqual(3, len(samples))
+                    self.assertIn("图文信息楼取个快递，顺路吗", samples)
+                    page.evaluate(self.STREAM_STUB_JS)
+                    page.evaluate(
+                        "() => document.querySelectorAll('#agent-samples .agent-sample')[1].click()")
+                    page.wait_for_function(
+                        "() => !!document.querySelector('.agent-line-user')", timeout=5000)
+                    self.assertIn("图文信息楼取个快递", page.inner_text(".agent-log"))
+                    self.assertTrue(page.evaluate(
+                        "() => document.getElementById('agent-samples').hidden === true"))
+                    page.wait_for_function("() => window.__nhStream && window.__nhStream.ready === true")
+                    page.evaluate("(p) => window.__nhStream.push('start', p)", {"session_id": "s-samples"})
+                    page.evaluate("(s) => window.__nhStream.push('step', {step: s})",
+                                  {"kind": "plan", "text": "看看顺不顺路"})
+                    page.evaluate("(s) => window.__nhStream.push('step', {step: s})",
+                                  {"kind": "call", "tool": "day_plan", "args": {"date": "2026-11-24"},
+                                   "ok": True, "detail": "排好两趟"})
+                    page.wait_for_function(
+                        "() => document.querySelectorAll('.agent-trace-list li').length === 2", timeout=5000)
+                    running = page.evaluate(
+                        "() => { const rows = document.querySelectorAll('.agent-trace-list li');"
+                        " const last = rows[rows.length - 1];"
+                        " return {state: last.dataset.state, prev: rows[rows.length - 2].dataset.state,"
+                        " dot: getComputedStyle(last.querySelector('.agent-step-tool'), '::after').content,"
+                        " rowDot: getComputedStyle(rows[rows.length - 2], '::after').content}; }")
+                    self.assertEqual("running", running["state"])
+                    self.assertEqual("ok", running["prev"])
+                    self.assertNotEqual("none", running["dot"])
+                    self.assertEqual("none", running["rowDot"])
+                    long_detail = ("第一餐厅、第二餐厅、图文信息楼、博雅居、立行楼、武进楼、体育馆、"
+                                   "图书馆、风雨操场都走到了，走道上没绕远，路上也没碰到施工，"
+                                   "下次还走这条。")
+                    self.assertGreater(len(long_detail), 60)
+                    page.evaluate("(s) => window.__nhStream.push('step', {step: s})",
+                                  {"kind": "call", "tool": "campus_walk", "args": {},
+                                   "ok": True, "detail": long_detail})
+                    page.wait_for_function(
+                        "() => !!document.querySelector('.agent-step-out-fold')", timeout=5000)
+                    folded = page.evaluate(
+                        "() => { const d = document.querySelector('.agent-step-out-fold');"
+                        " return {open: d.open, sum: d.querySelector('summary').textContent,"
+                        " full: d.querySelector('.agent-step-out').textContent}; }")
+                    self.assertFalse(folded["open"])
+                    self.assertTrue(folded["sum"].endswith("…"), folded)
+                    self.assertEqual(long_detail, folded["full"])
+                    page.evaluate("(p) => window.__nhStream.push('delta', p)",
+                                  {"text": "顺路，走过去八分钟。"})
+                    page.wait_for_function(
+                        "() => !!document.querySelector('.agent-line-bot:not(.agent-wait)')", timeout=5000)
+                    page.evaluate("(s) => window.__nhStream.push('step', {step: s})",
+                                  {"kind": "call", "tool": "day_plan", "args": {}, "ok": True,
+                                   "detail": "排好两趟"})
+                    page.wait_for_function(
+                        "() => !!document.querySelector('.agent-think:not([data-stage])')", timeout=5000)
+                    rail = page.evaluate(
+                        "() => { const el = document.querySelector('.agent-think:not([data-stage])');"
+                        " const cs = getComputedStyle(el);"
+                        " return {border: cs.borderTopWidth, mt: parseFloat(cs.marginTop)}; }")
+                    self.assertEqual("1px", rail["border"])
+                    self.assertGreater(rail["mt"], 0)
+                finally:
+                    safe_close(context)
+            finally:
+                browser.close()
+
+    def test_agent_stream_marks_failed_tool_without_pretending_success(self) -> None:
+        """工具失败：整行标红、写明没成，屏幕上不许出现「完成」。"""
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch(channel=BROWSER_CHANNEL, headless=True)
+            try:
+                context = browser.new_context(viewport={"width": 390, "height": 844})
+                page = context.new_page()
+                try:
+                    open_authed_page(context, page, self.base, TOKEN)
+                    page.wait_for_function("() => typeof submitAgent === 'function'")
+                    # js/pwa.js 在页面脚本之后又包了一层 window.fetch，所以桩要在 load 之后装，
+                    # 装的时候抓住它那层，非流请求照旧走它（离线只读那段逻辑不能被绕掉）。
+                    page.evaluate(self.STREAM_STUB_JS)
+                    page.evaluate("() => submitAgent('把第 3 件标成完成')")
+                    page.wait_for_function("() => window.__nhStream && window.__nhStream.ready === true")
+                    page.evaluate("(step) => window.__nhStream.push('step', {step: step})",
+                                  {"kind": "call", "tool": "set_place", "args": {"task_id": 3},
+                                   "ok": False, "detail": "没找到这件"})
+                    page.wait_for_selector(".agent-trace-list li", timeout=5000)
+                    row = page.evaluate("""() => {
+                        const li = document.querySelector('.agent-trace-list li');
+                        const style = getComputedStyle(li);
+                        return {cls: li.className, state: li.dataset.state, text: li.textContent,
+                                left: style.borderLeftWidth, color: style.borderLeftColor};
+                    }""")
+                    self.assertIn("agent-trace-bad", row["cls"])
+                    # 三态只认 running / ok / error：写成 'fail' 时上面那三条 [data-state=…] 的
+                    # 样式一条都命中不了，红只在 class 上，断流标红那一路就哑了。
+                    self.assertEqual("error", row["state"])
+                    self.assertIn("没找到这件", row["text"])
+                    self.assertNotIn("完成", row["text"])
+                    self.assertEqual("2px", row["left"], row)
+                    self.assertNotIn("rgba(0, 0, 0, 0)", row["color"], row)
+                finally:
+                    safe_close(context)
+            finally:
+                browser.close()
+
+    def test_agent_stream_break_offers_retry(self) -> None:
+        """流断在半路：说清断点，并给一个真能用的「重试这句话」，不留死路。"""
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch(channel=BROWSER_CHANNEL, headless=True)
+            try:
+                context = browser.new_context(viewport={"width": 390, "height": 844})
+                page = context.new_page()
+                try:
+                    open_authed_page(context, page, self.base, TOKEN)
+                    page.wait_for_function("() => typeof submitAgent === 'function'")
+                    # js/pwa.js 在页面脚本之后又包了一层 window.fetch，所以桩要在 load 之后装，
+                    # 装的时候抓住它那层，非流请求照旧走它（离线只读那段逻辑不能被绕掉）。
+                    page.evaluate(self.STREAM_STUB_JS)
+                    page.evaluate("() => submitAgent('今天有什么')")
+                    page.wait_for_function("() => window.__nhStream && window.__nhStream.ready === true")
+                    page.evaluate("(step) => window.__nhStream.push('step', {step: step})",
+                                  {"kind": "read", "text": "读了今天的待办"})
+                    page.wait_for_selector(".agent-trace-list li", timeout=5000)
+                    page.evaluate("() => window.__nhStream.end()")
+                    page.wait_for_selector("button:has-text('重试这句话')", timeout=10000)
+                    self.assertIn("对话中途断了", page.inner_text("#agent-log"))
+                    self.assertEqual(1, page.evaluate("() => window.__nhStream.opened"))
+                    page.click("button:has-text('重试这句话')")
+                    page.wait_for_function(
+                        "() => window.__nhStream.opened === 2 && window.__nhStream.ready === true", timeout=10000)
+                    self.assertEqual(0, page.locator("button", has_text="重试这句话").count())
+                    # 重试是真的重新开了一条流，不是把旧按钮换了个字。
+                    self.assertEqual(2, page.evaluate("() => window.__nhStream.opened"))
+                finally:
+                    safe_close(context)
+            finally:
+                browser.close()
+
+    def test_agent_stream_splits_think_per_hop(self) -> None:
+        """两跳思考分开成两块：先想 → 调工具 → 再想，别连成一条看不出阶段的长独白。
+
+        真机上第一跳一百多帧 think，工具返回后又来一百多帧：都 += 进同一个节点，
+        用户看到的就只是一段自说自话。按帧序喂，锁三件事——两块正文不串味、
+        顺序是「想 → 步骤 → 接着想 → 回答」、每块开头有一句阶段标签。
+        """
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch(channel=BROWSER_CHANNEL, headless=True)
+            try:
+                context = browser.new_context(viewport={"width": 390, "height": 844})
+                page = context.new_page()
+                try:
+                    open_authed_page(context, page, self.base, TOKEN)
+                    page.wait_for_function("() => typeof submitAgent === 'function'")
+                    page.evaluate(self.STREAM_STUB_JS)
+                    page.evaluate("() => submitAgent('我今天有哪些事')")
+                    page.wait_for_function("() => window.__nhStream && window.__nhStream.ready === true")
+                    page.evaluate("(p) => window.__nhStream.push('think', p)", {"text": "先看今天排了几件。"})
+                    page.wait_for_selector(".agent-think", timeout=5000)
+                    page.evaluate("(s) => window.__nhStream.push('step', {step: s})",
+                                  {"kind": "call", "tool": "day_plan", "args": {}, "ok": True,
+                                   "detail": "查到 5 件"})
+                    page.wait_for_selector(".agent-trace-list li", timeout=5000)
+                    page.evaluate("(p) => window.__nhStream.push('think', p)",
+                                  {"text": "五件里三件没地点，先说这个。"})
+                    page.wait_for_function(
+                        "() => document.querySelectorAll('.agent-think').length === 2", timeout=5000)
+                    page.evaluate("(p) => window.__nhStream.push('delta', p)", {"text": "今天五件"})
+                    page.wait_for_selector(".agent-line-bot:not(.agent-wait)", timeout=5000)
+                    state = page.evaluate("""() => {
+                        const log = document.getElementById('agent-log');
+                        const kinds = Array.prototype.filter.call(log.children, function (n) {
+                            return n.classList.contains('agent-think')
+                                || n.classList.contains('agent-trace')
+                                || (n.classList.contains('agent-line-bot') && !n.classList.contains('agent-wait'));
+                        }).map(function (n) {
+                            if (n.classList.contains('agent-think')) return 'think:' + (n.dataset.stage || '');
+                            return n.classList.contains('agent-trace') ? 'steps' : 'reply';
+                        });
+                        const thinks = document.querySelectorAll('.agent-think');
+                        return {
+                            kinds: kinds,
+                            first: thinks[0].textContent,
+                            second: thinks[1].textContent,
+                            labels: Array.prototype.map.call(thinks, function (n) {
+                                return getComputedStyle(n, '::before').content;
+                            }),
+                        };
+                    }""")
+                    # 阶段顺序：先想、再步骤、再接着想、最后才是回答。
+                    self.assertEqual(["think:想", "steps", "think:接着想", "reply"], state["kinds"], state)
+                    self.assertIn("先看今天排了几件", state["first"])
+                    self.assertNotIn("五件里三件没地点", state["first"], "第一跳的块不许混进第二跳的推理")
+                    self.assertIn("五件里三件没地点", state["second"])
+                    self.assertNotIn("先看今天排了几件", state["second"])
+                    # 标签要有，且「想」那块的标签不能已经是「接着想」。
+                    self.assertIn("想", state["labels"][0], state)
+                    self.assertNotIn("接着", state["labels"][0], state)
+                    self.assertIn("接着想", state["labels"][1], state)
+                finally:
+                    safe_close(context)
+            finally:
+                browser.close()
+
+    def test_agent_stream_seals_think_with_seconds_and_tool_states(self) -> None:
+        """思考块封口后带上「N 秒」；工具卡三态只用 running / ok / error。
+
+        赛事 11-23 01:2x 指出的两处：思考块从头到尾只有一个「想」字，看不出想了多久；
+        失败那一步写的是 data-state='fail'，而 CSS 只认 [data-state=error]，红样式永远命中不了。
+        帧序：think → call（在跑）→ 失败的 call（上一张落定、这一张标红）→ step_fix（改口）
+        → 再想一块 → done（收尾把还开着的思考块也封口）。
+        """
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch(channel=BROWSER_CHANNEL, headless=True)
+            try:
+                context = browser.new_context(viewport={"width": 390, "height": 844})
+                page = context.new_page()
+                try:
+                    open_authed_page(context, page, self.base, TOKEN)
+                    page.wait_for_function("() => typeof submitAgent === 'function'")
+                    page.evaluate(self.STREAM_STUB_JS)
+                    page.evaluate("() => submitAgent('今天有哪些事')")
+                    page.wait_for_function("() => window.__nhStream && window.__nhStream.ready === true")
+                    page.evaluate("(p) => window.__nhStream.push('think', p)", {"text": "先看今天排了几件。"})
+                    page.wait_for_selector(".agent-think", timeout=5000)
+                    # 还在想：这时候没有用时，也别把「0 秒」先写上去。
+                    self.assertEqual(
+                        "", page.eval_on_selector(".agent-think", "el => el.dataset.elapsed || ''"))
+                    page.evaluate("(s) => window.__nhStream.push('step', {step: s})",
+                                  {"kind": "call", "tool": "day_plan", "args": {}, "ok": True,
+                                   "detail": "查到 5 件"})
+                    page.wait_for_function(
+                        "() => { const rows = document.querySelectorAll('.agent-trace-list li');"
+                        " return rows.length === 1 && rows[0].dataset.state === 'running'; }", timeout=5000)
+                    # 下一跳开始了：上一块的思考封口，带用时；标签本身还是「想」。
+                    sealed = page.evaluate(
+                        "() => { const el = document.querySelector('.agent-think');"
+                        " return {stage: el.dataset.stage, elapsed: el.dataset.elapsed || '',"
+                        " label: getComputedStyle(el, '::before').content}; }")
+                    self.assertEqual("想", sealed["stage"])
+                    self.assertRegex(sealed["elapsed"], r"^\d+ 秒$", sealed)
+                    self.assertIn("秒", sealed["label"])
+                    # 第二步没成：上一张从 running 落到 ok，这一张是 error（不是 'fail'）。
+                    page.evaluate("(s) => window.__nhStream.push('step', {step: s})",
+                                  {"kind": "call", "tool": "add_task", "args": {"title": "交实验报告"},
+                                   "ok": False, "detail": "没成"})
+                    page.wait_for_function(
+                        "() => { const rows = document.querySelectorAll('.agent-trace-list li');"
+                        " return rows.length === 2 && rows[0].dataset.state === 'ok'"
+                        " && rows[1].dataset.state === 'error'; }", timeout=5000)
+                    # 后端改了口：那一行带 data-fix（CSS 靠它画虚线），不追加新行。
+                    page.evaluate("(p) => window.__nhStream.push('step_fix', p)",
+                                  {"index": 0, "step": {"kind": "call", "tool": "day_plan", "args": {},
+                                                        "ok": True, "detail": "查到的其实是 4 件"}})
+                    page.wait_for_function(
+                        "() => { const rows = document.querySelectorAll('.agent-trace-list li');"
+                        " return rows[0].dataset.fix === '1'; }", timeout=5000)
+                    page.evaluate("(p) => window.__nhStream.push('think', p)",
+                                  {"text": "五件里三件没地点，先说这个。"})
+                    page.wait_for_function(
+                        "() => document.querySelectorAll('.agent-think').length === 2", timeout=5000)
+                    page.evaluate("(p) => window.__nhStream.push('delta', p)", {"text": "今天四件"})
+                    page.evaluate("(p) => window.__nhStream.push('done', p)", {
+                        "ok": True, "fallback": False, "say": "今天四件", "changed": False,
+                        "session_id": "s-seal", "trace": []})
+                    page.wait_for_function(
+                        "() => { const el = document.querySelector('.agent-line-bot:not(.agent-wait)');"
+                        " return !!el && el.textContent.indexOf('今天四件') >= 0; }", timeout=5000)
+                    # 最后一块是 done 收尾时封的：不留一个光秃秃的「想」。
+                    left = page.eval_on_selector_all(
+                        ".agent-think",
+                        "els => els.map(el => ({stage: el.dataset.stage,"
+                        " elapsed: el.dataset.elapsed || ''}))")
+                    self.assertEqual(["想", "接着想"], [b["stage"] for b in left], left)
+                    for block in left:
+                        self.assertRegex(block["elapsed"], r"^\d+ 秒$", left)
+                finally:
+                    safe_close(context)
+            finally:
+                browser.close()
+
+    def test_agent_stream_done_does_not_redraw_typed_answer(self) -> None:
+        """逐字流已经把整句写完，done.say 一模一样时不许重建节点：不重复、不白闪。
+
+        锁的是节点身份而不是字符串：重建（清空 textContent 再补）会让气泡里的文本节点
+        换人、节点数从两段塌成一段，屏幕上就是闪一下、读到一半的滚动位置被顶掉。
+        """
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch(channel=BROWSER_CHANNEL, headless=True)
+            try:
+                context = browser.new_context(viewport={"width": 390, "height": 844})
+                page = context.new_page()
+                try:
+                    open_authed_page(context, page, self.base, TOKEN)
+                    page.wait_for_function("() => typeof submitAgent === 'function'")
+                    page.evaluate(self.STREAM_STUB_JS)
+                    page.evaluate("() => submitAgent('今天有什么')")
+                    page.wait_for_function("() => window.__nhStream && window.__nhStream.ready === true")
+                    page.evaluate("(p) => window.__nhStream.push('delta', p)", {"text": "今天两趟"})
+                    page.evaluate("(p) => window.__nhStream.push('delta', p)", {"text": "，都在下午。"})
+                    page.wait_for_function(
+                        "() => { const el = document.querySelector('.agent-line-bot:not(.agent-wait)');"
+                        " return !!el && el.textContent === '今天两趟，都在下午。'; }", timeout=5000)
+                    page.evaluate("""() => {
+                        const el = document.querySelector('.agent-line-bot:not(.agent-wait)');
+                        window.__nhBubble = el;
+                        window.__nhFirst = el.firstChild;
+                        window.__nhNodes = el.childNodes.length;
+                    }""")
+                    self.assertEqual(2, page.evaluate("() => window.__nhNodes"))
+                    page.evaluate("(p) => window.__nhStream.push('done', p)", {
+                        "ok": True, "fallback": False, "say": "今天两趟，都在下午。", "changed": False,
+                        "session_id": "s-2", "trace": [],
+                    })
+                    page.wait_for_function(
+                        "() => { const el = document.querySelector('.agent-line-bot:not(.agent-wait)');"
+                        " return !!el && el.dataset.stamp; }", timeout=5000)
+                    state = page.evaluate("""() => {
+                        const el = document.querySelector('.agent-line-bot:not(.agent-wait)');
+                        return {
+                            same: el === window.__nhBubble,
+                            nodes: el.childNodes.length,
+                            kept: window.__nhFirst.parentNode === el,
+                            text: el.textContent,
+                            bubbles: document.querySelectorAll('.agent-line-bot:not(.agent-wait)').length,
+                        };
+                    }""")
+                    self.assertEqual("今天两趟，都在下午。", state["text"], state)
+                    self.assertTrue(state["same"], "收尾不许换掉气泡节点")
+                    self.assertTrue(state["kept"], "逐字写出来的节点不许被重建")
+                    self.assertEqual(2, state["nodes"], "两段增量应当原样留着")
+                    self.assertEqual(1, state["bubbles"], "同一句回答只能有一个气泡")
+                finally:
+                    safe_close(context)
+            finally:
+                browser.close()
+
+    def test_agent_stream_keeps_think_above_answer_when_interleaved(self) -> None:
+        """正文已经开始落了才到的思考帧：旁白仍排在气泡上方，不许插到回答后面去。
+
+        两路帧是并行来的，先到的正文不保证后到的推理还在它上面。位置锁的是几何：
+        思考块的底边不低过气泡的顶边，日志里的先后顺序是「想 → 回答」。
+        """
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch(channel=BROWSER_CHANNEL, headless=True)
+            try:
+                context = browser.new_context(viewport={"width": 390, "height": 844})
+                page = context.new_page()
+                try:
+                    open_authed_page(context, page, self.base, TOKEN)
+                    page.wait_for_function("() => typeof submitAgent === 'function'")
+                    page.evaluate(self.STREAM_STUB_JS)
+                    page.evaluate("() => submitAgent('我今天有哪些事')")
+                    page.wait_for_function("() => window.__nhStream && window.__nhStream.ready === true")
+                    page.evaluate("(p) => window.__nhStream.push('delta', p)", {"text": "今天两趟"})
+                    page.wait_for_function(
+                        "() => { const el = document.querySelector('.agent-line-bot:not(.agent-wait)');"
+                        " return !!el && el.textContent === '今天两趟'; }", timeout=5000)
+                    # 正文先落、思考后到：这是最容易把旁白挤到气泡下面的顺序。
+                    page.evaluate("(p) => window.__nhStream.push('think', p)", {"text": "再确认一下时间。"})
+                    page.wait_for_selector(".agent-think", timeout=5000)
+                    page.evaluate("(p) => window.__nhStream.push('delta', p)", {"text": "，都在下午。"})
+                    page.wait_for_function(
+                        "() => { const el = document.querySelector('.agent-line-bot:not(.agent-wait)');"
+                        " return !!el && el.textContent === '今天两趟，都在下午。'; }", timeout=5000)
+                    state = page.evaluate("""() => {
+                        const log = document.getElementById('agent-log');
+                        const thinks = document.querySelectorAll('.agent-think');
+                        const reply = document.querySelector('.agent-line-bot:not(.agent-wait)');
+                        const kinds = Array.prototype.filter.call(log.children, function (n) {
+                            return n.classList.contains('agent-think')
+                                || (n.classList.contains('agent-line-bot') && !n.classList.contains('agent-wait'));
+                        }).map(function (n) { return n.classList.contains('agent-think') ? 'think' : 'reply'; });
+                        return {
+                            kinds: kinds,
+                            thinks: thinks.length,
+                            thinkBottom: thinks.length ? thinks[thinks.length - 1].getBoundingClientRect().bottom : -1,
+                            replyTop: reply ? reply.getBoundingClientRect().top : -1,
+                            text: reply ? reply.textContent : '',
+                        };
+                    }""")
+                    self.assertEqual(["think", "reply"], state["kinds"], state)
+                    self.assertEqual(1, state["thinks"], state)
+                    self.assertLessEqual(state["thinkBottom"], state["replyTop"] + 1,
+                                         "思考块被排到回答下面去了：%s" % state)
+                    self.assertEqual("今天两趟，都在下午。", state["text"], "思考帧不许打断已经在写的正文")
+                finally:
+                    safe_close(context)
+            finally:
+                browser.close()
+
+    def test_agent_stream_break_mid_answer_keeps_half_text_and_retry(self) -> None:
+        """回答写到一半断流：已经写出来的留着、断点单起一行、重试还能再开一条流。"""
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch(channel=BROWSER_CHANNEL, headless=True)
+            try:
+                context = browser.new_context(viewport={"width": 390, "height": 844})
+                page = context.new_page()
+                try:
+                    open_authed_page(context, page, self.base, TOKEN)
+                    page.wait_for_function("() => typeof submitAgent === 'function'")
+                    page.evaluate(self.STREAM_STUB_JS)
+                    page.evaluate("() => submitAgent('我今天有哪些事')")
+                    page.wait_for_function("() => window.__nhStream && window.__nhStream.ready === true")
+                    page.evaluate("(p) => window.__nhStream.push('delta', p)", {"text": "今天五件里"})
+                    page.wait_for_function(
+                        "() => { const el = document.querySelector('.agent-line-bot:not(.agent-wait)');"
+                        " return !!el && el.textContent === '今天五件里'; }", timeout=5000)
+                    page.evaluate("() => window.__nhStream.end()")
+                    page.wait_for_selector("button:has-text('重试这句话')", timeout=10000)
+                    self.assertIn("今天五件里", page.inner_text("#agent-log"), "断流不许把已经写出来的字吞掉")
+                    self.assertIn("对话中途断了", page.inner_text("#agent-log"))
+                    self.assertEqual(1, page.evaluate("() => window.__nhStream.opened"))
+                    page.click("button:has-text('重试这句话')")
+                    page.wait_for_function(
+                        "() => window.__nhStream.opened === 2 && window.__nhStream.ready === true", timeout=10000)
+                    self.assertEqual(2, page.evaluate("() => window.__nhStream.opened"))
+                finally:
+                    safe_close(context)
+            finally:
+                browser.close()
+
+    def test_agent_stream_falls_back_to_old_endpoint(self) -> None:
+        """端点还没上线（404）或浏览器给不了流：退回旧接口，回答与过程照旧，功能不减。"""
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch(channel=BROWSER_CHANNEL, headless=True)
+            try:
+                context = browser.new_context(viewport={"width": 390, "height": 844})
+                page = context.new_page()
+                try:
+                    page.route("**/api/agent/chat/stream",
+                               lambda route: route.fulfill(status=404, body="not found"))
+                    page.route("**/api/agent/chat", lambda route: route.fulfill(
+                        status=200, content_type="application/json", body=json.dumps({
+                            "ok": True, "say": "旧接口照样能答。",
+                            "trace": [{"kind": "read", "text": "读了今天的待办"}],
+                        })))
+                    open_authed_page(context, page, self.base, TOKEN)
+                    page.wait_for_function("() => typeof submitAgent === 'function'")
+                    page.evaluate("() => submitAgent('今天有什么')")
+                    page.wait_for_function(
+                        "() => { const el = document.querySelector('.agent-line-bot:not(.agent-wait)');"
+                        " return !!el && el.textContent.indexOf('旧接口照样能答') >= 0; }", timeout=20000)
+                    self.assertEqual(1, page.eval_on_selector_all(".agent-trace-list li", "rows => rows.length"))
+                    self.assertEqual(0, page.locator("button", has_text="重试这句话").count())
+                finally:
+                    safe_close(context)
+            finally:
+                browser.close()
+
+    def test_agent_stream_rewrites_a_step_the_backend_corrected(self) -> None:
+        """过程那句被后端事后改写：界面上那行得跟着换，且与气泡说的是同一句话。
+
+        最容易踩的分支：用户说「记一件事」而模型没真调工具，这一轮没改到任何待办。
+        后端会把已经发出去的那条 plan 文字换成最终 say，再补一帧 step_fix 指回原序号。
+        断言的是「那一行最终文字 == done.say」，不是「收到过 step_fix 帧」——
+        只收帧不换行，界面上就留着「记下了」而气泡说「还没写进待办」，用户没法判断信哪句。
+        """
+        stale = {"kind": "plan", "text": "记下了：明天交实验报告"}
+        fixed = {"kind": "plan", "text": "还没写进待办。直接说要记的标题和时间。"}
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch(channel=BROWSER_CHANNEL, headless=True)
+            try:
+                context = browser.new_context(viewport={"width": 390, "height": 844})
+                page = context.new_page()
+                try:
+                    open_authed_page(context, page, self.base, TOKEN)
+                    page.wait_for_function("() => typeof submitAgent === 'function'")
+                    # 桩要在 load 之后装：js/pwa.js 在页面脚本之后又包了一层 window.fetch。
+                    page.evaluate(self.STREAM_STUB_JS)
+                    page.evaluate("() => submitAgent('记一件事：明天交实验报告')")
+                    page.wait_for_function("() => window.__nhStream && window.__nhStream.ready === true")
+                    page.evaluate("(step) => window.__nhStream.push('step', {step: step})", stale)
+                    page.wait_for_selector(".agent-trace-list li", timeout=5000)
+                    self.assertIn("记下了", page.inner_text(".agent-trace-list li"))
+                    # 越界序号先撞一次：不许抛错，也不许多出一行。
+                    page.evaluate("(payload) => window.__nhStream.push('step_fix', payload)",
+                                  {"index": 99, "step": fixed})
+                    page.evaluate("(payload) => window.__nhStream.push('step_fix', payload)",
+                                  {"index": 0, "step": fixed})
+                    page.wait_for_function(
+                        "() => { const el = document.querySelector('.agent-trace-list li');"
+                        " return !!el && el.textContent.indexOf('还没写进待办') >= 0; }", timeout=5000)
+                    page.evaluate("(payload) => window.__nhStream.push('delta', payload)",
+                                  {"text": fixed["text"]})
+                    page.evaluate("(payload) => window.__nhStream.push('done', payload)", {
+                        "ok": True, "fallback": False, "say": fixed["text"], "changed": False,
+                        "session_id": "s-1", "trace": [fixed],
+                    })
+                    page.wait_for_function(
+                        "(text) => { const el = document.querySelector('.agent-line-bot:not(.agent-wait)');"
+                        " return !!el && el.textContent.trim() === text; }",
+                        arg=fixed["text"], timeout=5000)
+                    state = page.evaluate("""() => {
+                        const rows = document.querySelectorAll('.agent-trace-list li');
+                        const bot = document.querySelector('.agent-line-bot:not(.agent-wait)');
+                        return {rows: rows.length, row: rows[0] ? rows[0].textContent : '',
+                                say: bot ? bot.textContent.trim() : ''};
+                    }""")
+                finally:
+                    safe_close(context)
+            finally:
+                browser.close()
+        # 是就地换掉那一行，不是又添一行。
+        self.assertEqual(1, state["rows"], state)
+        # 行首「想」那个标签之外，正文与气泡逐字一致——过程说没记下来，气泡也说没记下来。
+        body = state["row"][1:] if state["row"][:1] == "想" else state["row"]
+        self.assertEqual(state["say"], body, state)
+        self.assertNotIn("记下了", state["row"])
+
+    def test_agent_stream_idle_timeout_spares_a_long_but_live_answer(self) -> None:
+        """上限按空闲算，不按总时长：帧一直在来，总时长超过上限也不许掐断。
+
+        把 page.html 的 `agentStreamIdleMs` 注入成小值（3000ms），再让帧每 150ms 来一帧，
+        总时长跑到 3750ms 以上。若实现仍是「fetch 发起就计时、中途不重置」，这轮会被 abort。
+
+        窗口不能压到 1200：submitAgent 到首帧 push 之间还有几次 page.evaluate 往返，
+        机器一忙就超过 1200ms，abort 先把流打成 errored，随后 push 抛
+        enqueue into an errored stream——红的是用例的窗口，不是产品（同
+        test_agent_stream_aborts_only_after_idle_silence 里那条注释）。3000ms 仍远小于
+        「总时长 > 空闲上限」要验的那个差，帧间隔 150ms 也远小于它。
+        """
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch(channel=BROWSER_CHANNEL, headless=True)
+            try:
+                context = browser.new_context(viewport={"width": 390, "height": 844})
+                page = context.new_page()
+                try:
+                    open_authed_page(context, page, self.base, TOKEN)
+                    page.wait_for_function("() => typeof submitAgent === 'function'")
+                    page.evaluate(self.STREAM_STUB_JS)
+                    page.evaluate("() => { agentStreamIdleMs = 3000; }")
+                    page.evaluate("() => submitAgent('今天怎么走')")
+                    page.wait_for_function("() => window.__nhStream && window.__nhStream.ready === true")
+                    page.evaluate("(p) => window.__nhStream.push('start', p)", {"session_id": "idle-1"})
+                    for index in range(25):
+                        page.wait_for_timeout(150)
+                        page.evaluate("(p) => window.__nhStream.push('think', p)",
+                                      {"text": "第 %d 片推理。" % (index + 1)})
+                    # 到这里总时长已经 3750ms 以上（> 3000），但每帧间隔只有 150ms：不许被掐断。
+                    self.assertEqual(0, page.locator("button", has_text="重试这句话").count())
+                    self.assertNotIn("这次等太久", page.inner_text("#agent-log"))
+                    page.evaluate("(p) => window.__nhStream.push('delta', p)", {"text": "两趟，都在下午。"})
+                    page.evaluate("(p) => window.__nhStream.push('done', p)", {
+                        "ok": True, "fallback": False, "say": "两趟，都在下午。", "changed": False,
+                        "session_id": "idle-1", "trace": [{"kind": "plan", "text": "收尾"}],
+                    })
+                    page.wait_for_function(
+                        "() => { const el = document.querySelector('.agent-line-bot:not(.agent-wait)');"
+                        " return !!el && el.textContent.trim() === '两趟，都在下午。'; }", timeout=8000)
+                    self.assertEqual(1, page.evaluate("() => window.__nhStream.opened"))
+                finally:
+                    safe_close(context)
+            finally:
+                browser.close()
+
+    def test_agent_stream_aborts_only_after_idle_silence(self) -> None:
+        """首帧之后长时间没有帧：到点判死，说清是等太久，并给「重试这句话」。"""
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch(channel=BROWSER_CHANNEL, headless=True)
+            try:
+                context = browser.new_context(viewport={"width": 390, "height": 844})
+                page = context.new_page()
+                try:
+                    open_authed_page(context, page, self.base, TOKEN)
+                    page.wait_for_function("() => typeof submitAgent === 'function'")
+                    page.evaluate(self.STREAM_STUB_JS)
+                    # 空闲窗口别卡在 setup 往返的量级上：submitAgent 到首帧 push 之间还有几次
+                    # page.evaluate 往返，机器一忙就能超过 1200ms，abort 先把流打成 errored，
+                    # 随后 push 抛 enqueue into an errored stream——红的是用例的窗口，不是产品。
+                    # 3000ms 仍远小于下面 wait_for_selector 的 8000ms 上限，判死照样验得到。
+                    page.evaluate("() => { agentStreamIdleMs = 3000; }")
+                    page.evaluate("() => submitAgent('今天怎么走')")
+                    page.wait_for_function("() => window.__nhStream && window.__nhStream.ready === true")
+                    page.evaluate("(p) => window.__nhStream.push('start', p)", {"session_id": "idle-2"})
+                    page.evaluate("(s) => window.__nhStream.push('step', {step: s})",
+                                  {"kind": "read", "text": "读了今天的待办"})
+                    # 有帧在走的时候不许判死。
+                    page.wait_for_timeout(400)
+                    self.assertEqual(0, page.locator("button", has_text="重试这句话").count())
+                    # 之后一帧都没有：空闲上限到点必须收尾。
+                    page.wait_for_selector("button:has-text('重试这句话')", timeout=8000)
+                    self.assertIn("这次等太久", page.inner_text("#agent-log"))
+                    # 判死只收尾，不偷偷重跑一轮。
+                    self.assertEqual(1, page.evaluate("() => window.__nhStream.opened"))
+                finally:
+                    safe_close(context)
             finally:
                 browser.close()
 
@@ -5559,6 +6805,7 @@ class QrViewportBrowserTest(unittest.TestCase):
                         })))
                     open_authed_page(context, page, self.base, TOKEN)
                     page.wait_for_function("() => typeof submitAgent === 'function'")
+                    page.evaluate(self.AGENT_STREAM_BRIDGE_JS)
                     page.evaluate("() => submitAgent('还书那件在图书馆')")
                     page.wait_for_selector(".agent-trace-list li", timeout=15000)
                     text = page.evaluate(

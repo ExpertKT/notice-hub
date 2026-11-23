@@ -15,7 +15,7 @@ if(scene==='chat'||scene==='retry'){
  for(let i=0;i<8;i++){agentLine('user','第'+i+'轮：今天还有哪些事？');agentLine('bot','已有两件事分别在立德楼和图书馆。\n先办完材料，再去还书。')}
  agentTrace([{kind:'read',text:'读了 5 件待办、今天还有 3 节课'},{kind:'plan',text:'核对两件事情的位置，选择顺路的次序。'},{kind:'call',tool:'create',args:{summary:'去图书馆还书',deadline:'2026-11-20T15:00'},ok:true,detail:'已写入待办，这一轮只新建一次。'}]);
  await wait(150);const last=document.querySelector('.agent-trace:last-child li:last-child'),r=last.getBoundingClientRect(),form=box('#agent-form'),center=document.elementFromPoint(r.x+r.width/2,r.y+r.height/2);
- check(r.bottom<=form.top,'TRACE_UNDER_FORM');check(last===center||last.contains(center),'TRACE_OCCLUDED');check(document.querySelector('.agent-trace-head').getAttribute('aria-expanded')==='true','TRACE_COLLAPSED');
+ check(r.bottom<=form.top,'TRACE_UNDER_FORM');check(last===center||last.contains(center),'TRACE_OCCLUDED');check(!document.querySelector('.agent-trace-head'),'TRACE_HEAD_STILL_THERE');check(document.querySelector('.agent-trace-list').getClientRects().length>0,'TRACE_HIDDEN');
  }else{
  const real=window.fetch;let calls=0;window.fetch=(path,opts)=>String(path).includes('/api/agent/chat')?Promise.resolve(new Response(JSON.stringify(++calls===1?{error:'模型请求失败：HTTP 503'}:{say:'重试已收到',trace:[]}),{status:calls===1?503:200,headers:{'Content-Type':'application/json'}})):real(path,opts);
  submitAgent('今天还有哪些事');await wait(100);const retry=log.querySelector('button');check(retry?.textContent==='重试这句话','CHAT_RETRY_MISSING');

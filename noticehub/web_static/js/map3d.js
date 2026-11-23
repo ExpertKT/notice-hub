@@ -31,6 +31,9 @@ var lastAngle = null;
 // 小的当校内水塘，铺在校园底色**上面**。Overpass 把 multipolygon 的每个环单独给了一条，
 // 逐条画会把整片宿舍区盖成蓝色——「左边直接变成水上乐园」就是这么来的。
 var BIG_WATER = 20000;    // px²：超过这个当湖，压在校园底色底下
+// 校外那片湖/河是地图上唯一一块不规则的大色块，整块饱和蓝压在边上太扎眼（用户 11-22 提过）。
+// 留形不留色：铺成半透明的一层，像背景一样淡下去，校外道路和绿地反而显出来。
+var OUTER_WATER_OPACITY = 0.32;
 var TRACK_MIN = 20000;    // px²：运动场的跑道环（22209）比各个球场大一档
 
 function osmGeo() { return window.NH_CAMPUS_OSM || null; }
@@ -198,25 +201,45 @@ function ribbon(points, width, h) {
   }));
 }
 
-// 「直线」档：两点之间架一道拱起来的立体弧（二次贝塞尔），不是平面直尺。
-// 弧高由调用方按「屏幕上多高」换回世界单位：短腿在 390 的窄图上也留得住 40px 的拱，
-// 不然 2→3 这种一百多个单位的腿会压成一块看不出是弧的疙瘩（长腿封顶 100px）。
-// 楼最高 22×2.4≈53 个单位，弧顶再怎么矮也得高过这个数，否则被楼吃掉。
-// 注意贝塞尔的顶点只有控制点高度的一半：控制点按「顶点×2」给。
-// 半径同样由调用方按画布换算成「屏幕上约 2.6px」。
-function arcRibbon(from, to, colour, cx, cz, radius, apex) {
-  var span = Math.hypot(to[0] - from[0], to[1] - from[1]);
-  if (span < 1) return null;
-  var top = Math.max(110, apex || 0);
-  var curve = new THREE.QuadraticBezierCurve3(
-    new THREE.Vector3(from[0] - cx, 0.6, from[1] - cz),
-    new THREE.Vector3((from[0] + to[0]) / 2 - cx, top * 2, (from[1] + to[1]) / 2 - cz),
-    new THREE.Vector3(to[0] - cx, 0.6, to[1] - cz)
-  );
-  return new THREE.Mesh(
-    new THREE.TubeGeometry(curve, 28, radius || 6, 10, false),
-    new THREE.MeshLambertMaterial({ color: new THREE.Color(colour) })
-  );
+// 「直线」档：两头收尖、中间略粗的一笔，半透明，像铅笔在地图上划的一道。
+// 不是拱起来的立体弧，也不是带箭头的管子——两点之间本来就只有一条直线，
+// 拱一道弧等于给地图加了不存在的高度信息。
+// 宽度按「屏幕上多少像素」换算（调用方给）：全宽 6px，两端收到 0，
+// 剖面用 sin(πt)，中段宽、两端尖，收得比线性更圆。
+// 铺在 -0.4（和路带同一层），但不做深度测试：压在楼上面也要看得见这一笔。据实测，
+// 只要让楼体挡，立德楼那一段就整截消失，看不出这两站是连着的。
+function taperedLine(from, to, colour, cx, cz, width) {
+  var dx = to[0] - from[0]; var dz = to[1] - from[1];
+  var len = Math.hypot(dx, dz);
+  if (len < 1) return null;
+  var nx = -dz / len; var nz = dx / len;
+  var half = (width || 6) / 2;
+  var steps = 24;
+  var pos = [];
+  function edge(t) {
+    var r = half * Math.sin(Math.PI * t);
+    var x = from[0] + dx * t - cx;
+    var z = from[1] + dz * t - cz;
+    return [x + nx * r, z + nz * r, x - nx * r, z - nz * r];
+  }
+  var prev = edge(0);
+  for (var i = 1; i <= steps; i += 1) {
+    var cur = edge(i / steps);
+    pos.push(prev[0], -0.4, prev[1], prev[2], -0.4, prev[3], cur[0], -0.4, cur[1]);
+    pos.push(cur[0], -0.4, cur[1], prev[2], -0.4, prev[3], cur[2], -0.4, cur[3]);
+    prev = cur;
+  }
+  var geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+  geo.computeVertexNormals();
+  var mesh = new THREE.Mesh(geo, new THREE.MeshBasicMaterial({
+    color: new THREE.Color(colour), side: THREE.DoubleSide,
+    transparent: true, opacity: 0.78, depthWrite: false, depthTest: false
+  }));
+  // 不做深度测试：楼体是立起来的块，透过 50% 的线看过去只剩一截一截，
+  // 路线恰好被几栋楼吃掉大半（实测立德楼那一段几乎看不见）。画的是一笔示意，压在楼上面。
+  mesh.renderOrder = 2;
+  return mesh;
 }
 
 // 路线上的箭头：每段中点摆一个，方向是「从这一站到下一站」。
@@ -254,9 +277,13 @@ function drawBasemap(scene, cx, cz) {
   var ring = (data.campus && data.campus[0]) || [];
   if (ring.length < 3) return;
   var place = placer(scene, cx, cz);
-  // 湖先铺在底下，校园底色盖住校内那一块
+  // 湖先铺在底下，校园底色盖住校内那一块；露在校外的那圈压成半透明
   data.water.forEach(function (w) {
-    if (ringArea(w.pts) >= BIG_WATER) place(flatMesh(w.pts, token('--map-water'), null), -2.8);
+    if (ringArea(w.pts) < BIG_WATER) return;
+    var lake = place(flatMesh(w.pts, token('--map-water'), null), -2.8);
+    lake.material.transparent = true;
+    lake.material.opacity = OUTER_WATER_OPACITY;
+    lake.material.depthWrite = false;
   });
   place(flatMesh(ring, token('--map-campus'), null), -2.6);
   data.green.forEach(function (g) {
@@ -495,24 +522,22 @@ function render(host, plan, opt, box, model) {
     }
   });
 
-  // 路线：一条带子铺在路上，中间摆箭头，站号在 pin 里（1、2、3…），一眼能看出先后。
+  // 路线：一条带子铺在路上，中间摆箭头（这两样只属于「沿路」档），站号在 pin 里（1、2、3…），一眼能看出先后。
   // 带子铺在 -0.4：压住底图的路面，又还在楼体（0 起）下面，像画在路面上的一笔。
-  // 走向取后端的 `trip.line`（绕楼、贴路）；切到「直线」档不连平面直尺，改画拱起来的立体弧。
+  // 走向取后端的 `trip.line`（绕楼、贴路）；切到「直线」档就画两头收尖的半透明细线。
   var straightLine = lineMode() === 'straight';
-  // 整校塞进画布，world→px 大致是 min(W,Hh)/(reach*2.2)；两条换算都按它来，
-  // 保证不管 1280 还是 390，弧的粗细（约 2.6px）和拱起的高度（26–90px）都是同一档。
+  // 整校塞进画布，world→px 大致是 min(W,Hh)/(reach*2.2)；换算都按它来，
+  // 保证不管 1280 还是 390，笔的中段都是同一档粗（约 6px）。
   var unitPx = Math.min(W, Hh) / (reach * 2.2);
-  var arcRadius = Math.max(4, Math.min(16, 2.6 / unitPx));
+  var strokeWidth = Math.max(3, Math.min(14, 6 / unitPx));
   (plan.trips || []).forEach(function (trip, ti) {
     var flat = lineOf(trip, byId);
     if (flat.length < 2) return;
     var colour = token(ti === 0 ? '--map-road1' : '--map-road2');
     if (straightLine) {
       for (var s = 0; s < flat.length - 1; s += 1) {
-        var span = Math.hypot(flat[s + 1][0] - flat[s][0], flat[s + 1][1] - flat[s][1]);
-        var apex = Math.max(40 / unitPx, Math.min(100 / unitPx, span * 0.6));
-        var arc = arcRibbon(flat[s], flat[s + 1], colour, cx, cz, arcRadius, apex);
-        if (arc) scene.add(arc);
+        var stroke = taperedLine(flat[s], flat[s + 1], colour, cx, cz, strokeWidth);
+        if (stroke) scene.add(stroke);
       }
       return;
     }

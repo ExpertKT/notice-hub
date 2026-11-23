@@ -27,7 +27,7 @@ from noticehub.application.campus import (
     load_schedule,
     match_place,
 )
-from noticehub.application.trips import plan_day
+from noticehub.application.trips import DAY_START, plan_day
 from noticehub.timeutil import now_local
 
 PLAN_PATH = "/api/agent/plan"
@@ -99,13 +99,30 @@ def _here_origin(pois: list[dict[str, Any]], here: dict[str, Any] | None) -> dic
     return None
 
 
-def today_plan(store: Any, settings: Any) -> dict[str, Any]:
-    """今日行程。地点表、课表、常用行程都从数据目录读，读不到就用内置的。"""
+def today_plan(
+    store: Any, settings: Any, *, date: dt.date | None = None, day_start: str | None = None
+) -> dict[str, Any]:
+    """当天行程。地点表、课表、常用行程都从数据目录读，读不到就用内置的。
+
+    `date` 是排哪一天，不给就是今天。智能体的 day_plan 说「明天」时从这里进来，
+    所以排别的日子时「现在」要跟着挪到那天零点：否则截止、迟到、30 天窗口都拿今天的
+    时间点去比那一天，明天的截止会被当成「还没到期不排」。
+
+    `day_start` 是这一天几点开始排，不给就用 trips 的 08:00。用户说「下午」时传
+    13:30：上午那份空隙不再算，排出来的第一趟才是下午。
+    """
     data_dir = _data_dir(settings)
     pois = load_pois(data_dir)
     lessons = load_schedule(data_dir)
     tasks = store.list_tasks(statuses=("open",), limit=800)
     now = now_local()
+    real_today = now.date()
+    same_day = date is None or date == now.date()
+    if not same_day:
+        now = now.replace(
+            year=date.year, month=date.month, day=date.day,
+            hour=0, minute=0, second=0, microsecond=0,
+        )
     order: list[str] = []
     groups: list[list[str]] = []
     order_warning = ""
@@ -113,7 +130,7 @@ def today_plan(store: Any, settings: Any) -> dict[str, Any]:
     try:
         order = load_plan_order(data_dir, now.date())
         groups = load_plan_groups(data_dir, now.date())
-        here = load_here(data_dir, now.date())
+        here = load_here(data_dir, now.date(), fallback=None if same_day else real_today)
     except ValueError as error:
         order_warning = str(error)
     plan = plan_day(
@@ -128,10 +145,16 @@ def today_plan(store: Any, settings: Any) -> dict[str, Any]:
         here=_here_origin(pois, here),
         today=now.date(),
         now=now,
+        day_start=day_start or DAY_START,
     )
+    if here is not None and not str(here.get("at") or "").startswith(now.date().isoformat()):
+        # 起点不是那天标的、是沿用最近一次：说出来，别装成那天标的就是了。
+        here["borrowed_from"] = str(here.get("at") or "")[:10]
     plan["here"] = here
     if order_warning:
-        plan["warnings"].insert(0, order_warning + "，今天按远近排")
+        plan["warnings"].insert(0, order_warning + (
+            "，今天按远近排" if same_day else "，%s 按远近排" % now.date().isoformat()
+        ))
     plan["lesson_count"] = len(lessons)
     plan["poi_count"] = len(pois)
     plan["path"] = str(data_dir / POI_FILE)
@@ -583,8 +606,14 @@ def _here_path(data_dir: Path) -> Path:
     return data_dir / HERE_FILE
 
 
-def load_here(data_dir: str | Path, day: dt.date) -> dict[str, Any] | None:
-    """今天标的「我在哪」。没标过、或标的是别的日子，都算没标。"""
+def load_here(
+    data_dir: str | Path, day: dt.date, *, fallback: dt.date | None = None
+) -> dict[str, Any] | None:
+    """今天标的「我在哪」。没标过、或标的是别的日子，都算没标。
+
+    `fallback` 是「按那天找不到，就退回去看哪天标的」：排明天/后天时传今天。
+    位置是「我现在在哪」，不是「那天在哪」，隔一天就作废只会逼用户把同一句再说一遍。
+    """
     path = _here_path(Path(data_dir))
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
@@ -596,7 +625,9 @@ def load_here(data_dir: str | Path, day: dt.date) -> dict[str, Any] | None:
         raise ValueError("你的位置文件坏了，先修好 %s" % path)
     place_id = str(raw.get("place_id") or "")
     at = str(raw.get("at") or "")
-    if not place_id or not at.startswith(day.isoformat()):
+    stamp = at[:10]
+    if not place_id or (stamp != day.isoformat()
+                        and (fallback is None or stamp != fallback.isoformat())):
         return None
     origin: dict[str, Any] = {"id": place_id, "name": str(raw.get("name") or ""), "at": at}
     # 拖地图标的点把落点坐标也存了（自由位置就靠它算起点）：原样带出来，

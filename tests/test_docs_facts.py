@@ -127,5 +127,32 @@ class RenderedDocsTest(unittest.TestCase):
                 self.assertNotIn("{{facts.", text, "%s 里还有没替换的占位" % name)
 
 
+class DemoSampleTest(unittest.TestCase):
+    """``tools/gen_facts.py`` 的样本数据是 ``demo/seed.py`` 的手抄副本。
+
+    副本跟真源一分叉，文档里印的「几站 / 几米 / 几分钟」就跟产品对不上了。这条把它钉回真源：
+    站数与米数是 ``plan_day`` 在这份样本上算出来的，样本错了数字就是错的。
+    """
+
+    def test_sample_data_matches_demo_seed(self):
+        from demo.seed import DEADLINES, LESSONS, TASKS
+
+        self.assertEqual(tuple(TASKS), tuple(gen_facts.DEMO_TASKS), "任务清单与 demo/seed.py 分叉了")
+        self.assertEqual(DEADLINES, gen_facts.DEMO_DEADLINES, "截止日与 demo/seed.py 分叉了（决定哪些事今天排得进去）")
+        # seed 的课表是「08:00-09:40 高等数学 立行楼302」一行一串，gen_facts 存成四元组。
+        pairs = []
+        for line in LESSONS:
+            clock, name, place = line.split()
+            start, end = clock.split("-")
+            pairs.append((start, end, name, place))
+        self.assertEqual(tuple(pairs), tuple(gen_facts.DEMO_LESSONS), "课表与 demo/seed.py 分叉了")
+        # 常做的事在 seed 里是一次 save_routines 调用，没有导出常量，只能对源文件。
+        seed_text = (ROOT / "demo" / "seed.py").read_text(encoding="utf-8")
+        for routine in gen_facts.DEMO_ROUTINES:
+            with self.subTest(routine=routine["title"]):
+                self.assertIn(routine["title"], seed_text, "常做的事与 demo/seed.py 分叉了")
+                self.assertIn('"minutes": %d' % routine["minutes"], seed_text, "常做的事时长与 demo/seed.py 分叉了")
+
+
 if __name__ == "__main__":
     unittest.main()

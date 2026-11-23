@@ -103,7 +103,7 @@
   <tr><td><b>工具选择</b></td><td>十二件工具名写死在提示里，越界的话术（装软件、改设置、托管、更新）明确不接；名字对不上就什么都不执行</td><td>同样是「新建一件事」，说的是「查附近」就出现 <code>poi_near</code>，说的是「今天怎么安排」就出现 <code>day_plan</code></td><td class="mono">agent_chat.py 工具白名单与参数表；_run_call() 在服务端分发，模型只能"要求"，执行在代码里</td></tr>
   <tr><td><b>执行顺序</b></td><td>先读今天的待办与课表，再决定改哪一条；这一轮改过待办就不许报行程数字，必须改完再调一次 <code>day_plan</code> 并只用它返回的数；加第三件事先 <code>poi_near</code> 找，再 <code>plan_route</code> 比顺序</td><td>第一条凭据是「读」：读了 5 件待办、今天 3 节课、最后一节 15:40 下课；改期那一段一定是「读 → 想 → 调 reschedule」，顺序不会反过来</td><td class="mono">agent_chat.py 提示里的顺序约束与首步 snapshot；application/trips.py plan_day()</td></tr>
   <tr><td><b>结果校验</b></td><td>对不上唯一一条待办就不调用，先问是哪一条；这一轮没改到待办时，模型说的"已经记下"一律作废，改用工具结果；装不下、营业窗口不够都明说</td><td>说「把还书改到明天」时先复述改成哪天；行程卡底部写着排程依据；塞不下的那件出现在「今天塞不下」并带替代建议</td><td class="mono">agent_chat.py _resolve() / _should_retry() / 无改动即以工具结果为准；trips.py 关门告警与 overflow</td></tr>
-  <tr><td><b>失败恢复</b></td><td>模型通道任何失败都不端给用户：换本地规则真落库、真去算；没有钥匙也能查能提；同一轮同样的工具加同样的参数只执行一次</td><td>模型连不上时页面写「模型这边连不上，我先按看到的记：」，后面照样建单、行程照样重排；地点认不出照样建单，进「没说地点」</td><td class="mono">agent_chat.py _ask() 捕获全部异常 → _local_fallback()；_no_model_turn()；_call_key() 去重</td></tr>
+  <tr><td><b>失败恢复</b></td><td>模型通道任何失败都不端给用户：换本地规则真落库、真去算；没有钥匙也能查能提；同一轮同样的工具加同样的参数只执行一次</td><td>模型连不上时页面写「模型这边连不上，我先按看到的记：」，后面照样建单、行程照样重排；地点认不出照样建单，进「地点未知」</td><td class="mono">agent_chat.py _ask() 捕获全部异常 → _local_fallback()；_no_model_turn()；_call_key() 去重</td></tr>
 </table>
 
 <h3>1.5 输入条件与预期输出</h3>
@@ -166,7 +166,7 @@
 <h2><span class="num">三</span>项目计划</h2>
 
 <h3>3.1 可行性</h3>
-<p>已经不纸面了。分支上现在是可运行的一套：<code>noticehub/</code> 93 个 Python 文件、37809 行；<code>tests/</code> 103 个测试文件、52723 行，用例 2654 条（全量门禁实跑口径；按 <code>def test_</code> 静态数是 2655 条，差的那条是同一份用例被参数化展开后跑出来的）；前端 <code>web_static/</code> 下 12 个手写 js（8481 行）、<code>page.html</code>（493915 字节）、<code>manifest.webmanifest</code>、4 个图标 png 和 <code>icon.svg</code>。数法：<code>git ls-files</code> 取这几个路径下全部 <code>.py</code>，逐文件数物理行（含空行，末行无换行也算一行），前端按目录里实际文件数；代码与用例的机器可核对版本在 <code>docs/contest/facts.json</code>（由 <code>tools/gen_facts.py</code> 生成，<code>tests/test_docs_facts.py</code> 对着它比）。演示版一键启动（<code>demo\启动演示.cmd</code>），跑起来自带 5 件待办、3 节课、1 条常做的事，直接看到两趟行程和地图。</p>
+<p>已经不纸面了。分支上现在是可运行的一套：<code>noticehub/</code> 93 个 Python 文件、37809 行；<code>tests/</code> 103 个测试文件、52723 行，用例 {{用例数}} 条（全量门禁实跑口径，只报这一个数）；前端 <code>web_static/</code> 下 12 个手写 js（8481 行）、<code>page.html</code>（493915 字节）、<code>manifest.webmanifest</code>、4 个图标 png 和 <code>icon.svg</code>。数法：<code>git ls-files</code> 取这几个路径下全部 <code>.py</code>，逐文件数物理行（含空行，末行无换行也算一行），前端按目录里实际文件数；代码与用例的机器可核对版本在 <code>docs/contest/facts.json</code>（由 <code>tools/gen_facts.py</code> 生成，<code>tests/test_docs_facts.py</code> 对着它比）。演示版一键启动（<code>demo\启动演示.cmd</code>），跑起来自带 5 件待办、3 节课、1 条常做的事，直接看到两趟行程和地图。</p>
 <p>排程是纯函数：同样的输入，两次输出完全一致，有测试盯着。它不依赖网络，也不依赖模型。</p>
 
 <h3>3.2 团队分工</h3>
@@ -205,7 +205,7 @@
   <tr><td>周四下午三点去基础实验楼 B203 交物理实验报告</td><td class="num">12.9 秒</td><td>建单成功，标题保留原话里的楼名和房间，截止落在 11-19 15:00</td></tr>
   <tr><td>把取生活用品那件事改到明天</td><td class="num">13.7 秒</td><td>认到第 5 件，改截止；过程三步：读 → 想 → 调 reschedule（参数与结果都显示出来）</td></tr>
   <tr><td>帮我记一件：去立行楼交班会材料</td><td class="num">13.8 秒</td><td>建单成功，地点被认出来，能排进行程</td></tr>
-  <tr><td>帮我记一件：去西门的打印店取材料</td><td class="num">15.5 秒</td><td>地点认不出，照样建单，进「没说地点」一栏，不硬塞进行程</td></tr>
+  <tr><td>帮我记一件：去西门的打印店取材料</td><td class="num">15.5 秒</td><td>地点认不出，照样建单，进「地点未知」一栏，不硬塞进行程</td></tr>
 </table>
 <p class="note">表里那句「基础实验楼」是当天跑的时候地点表里的楼名。之后地点表换成平面图上量出来的一版，同一栋叫「武进楼」，演示与文档都按新名字写。</p>
 <p>云端那组按最常用的五种意图各挑一句：排今天的事 3.2 秒；问取快递顺不顺路 11.9 秒（中间多调了一轮工具）；把还书挪到明天 2.8 秒；在立德楼问附近还有什么没办 2.4 秒；问今天几件、走多少路 2.6 秒。最后一句答的是当时那张行程：2 趟、5 站、1044 米、走路 16 分钟；同一份待办里把还书挪到明天再问一遍，数字跟着变成 4 站、762 米、走路 12 分钟——上一句改的东西这一句回得来，不是每轮从头猜。</p>
@@ -217,7 +217,7 @@
 <h3>3.6 会怎么坏，坏了怎么办</h3>
 <table class="avoid">
   <tr><th style="width:30%">情形</th><th>处理</th></tr>
-  <tr><td>地点没认出来</td><td>不塞进行程，列进「没说地点」，等人补；对话里可以补</td></tr>
+  <tr><td>地点没认出来</td><td>不塞进行程，列进「地点未知」，等人补；对话里可以补</td></tr>
   <tr><td>今天装不下</td><td>明说塞不下，给「明天上午」或「提前出发」两个替代，不静默丢弃</td></tr>
   <tr><td>营业窗口不够</td><td>行程里带告警「某楼 20:00 关门，这趟可能会白跑」</td></tr>
   <tr><td>模型连不上</td><td>行程照排、地图照画，只把对话入口降级并说明原因</td></tr>

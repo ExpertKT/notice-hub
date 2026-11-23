@@ -680,8 +680,12 @@ class AgentChatTurnTest(unittest.TestCase):
         self.assertFalse(result["changed"])
         steps = [item for item in result["trace"] if item["kind"] == "plan"]
         self.assertEqual(len(steps), 1)
-        self.assertEqual(steps[0]["text"], result["say"])
+        # 过程行写的是「这一跳在做什么」（换个时间），不是模型那句回答；
+        # 所以气泡被改成「没有标题里含…」时，过程行既不会重复它、也不会留着「已记」。
+        self.assertNotEqual(steps[0]["text"], result["say"])
+        self.assertNotIn("改到明天下午", steps[0]["text"])
         self.assertNotIn("已记", steps[0]["text"])
+        self.assertIn("时间", steps[0]["text"])
 
     def test_bare_create_falls_back_to_the_user_words(self) -> None:
         """模型发裸 {"name":"create"}：标题退回用户原话，待办必须真的建出来。"""
@@ -1250,3 +1254,728 @@ class SetPlaceToolTest(unittest.TestCase):
         self.assertIn("交实验报告", call["detail"])
         self.assertEqual(self.store.get_task(task_id)["place_hint"], "")
         self.assertFalse(result["changed"])
+
+
+class AgentChatStreamTest(unittest.TestCase):
+    """边跑边发：过程一条一条出去，done 与旧端点返回值一字不差。
+
+    用户 11-22 原话：「理应是用户发出 prompt → 流式的思考过程 → 然后调用工具 → 等等 → 最后给出回答」。
+    这里锁的是后端那一半：谁该发、发几次、断开怎么办、上游不给流时怎么办。
+    """
+
+    def setUp(self) -> None:
+        reset_sessions()
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.store = Store(Path(self.tmp.name) / "stream.sqlite3")
+        self.settings = _Settings(dashscope_api_key="sk-test")
+
+    @staticmethod
+    def _poster(replies):
+        def send(messages):
+            if messages[-1]["content"].startswith("工具结果：") or messages[-1]["content"].startswith("再检查"):
+                return _reply("")
+            return replies.pop(0) if replies else _reply("")
+
+        return send
+
+    def test_emitted_steps_end_up_equal_to_the_done_trace(self) -> None:
+        # day_plan 是只读查询：模型读过结果后没再说话，气泡就用它自己的汇总句。
+        # 过程行不复述气泡：它写「这一跳要做什么」，同一句才不会在屏幕上出现两遍。
+        events = []
+        replies = [_reply("排一下今天的行程", [{"name": "day_plan"}])]
+        result = chat_turn(
+            self.store, self.settings, "session1234", "今天怎么安排",
+            poster=self._poster(replies), emit=events.append,
+        )
+        steps = [event["step"] for event in events if event["type"] == "step"]
+        fixes = [event for event in events if event["type"] == "step_fix"]
+        self.assertFalse(result["changed"])
+        # 模型读过工具结果后没再说话：气泡用工具自己的汇总句。
+        self.assertTrue(result["say"].startswith("排了今天的行程："), result["say"])
+        self.assertEqual(fixes, [], "plan 行不是气泡的复制品，也就没有要事后改的那一条")
+        self.assertEqual(steps, result["trace"], "过程区应当与 done.trace 一字不差")
+        plan = [step["text"] for step in result["trace"] if step["kind"] == "plan"]
+        self.assertEqual(plan, ["排一下行程"])
+        self.assertLessEqual(len(plan[0]), 24, "过程行是标签，不许长成一句话")
+        self.assertNotIn(plan[0], result["say"], "过程行与气泡不许是同一句")
+        self.assertEqual(events[0]["type"], "start")
+
+    def test_local_rules_also_stream_their_own_steps(self) -> None:
+        # 没配钥匙 / 关掉模型：这条路径自己造 trace 直接 return，不经过 chat_turn 后面的追加点。
+        events = []
+        result = chat_turn(self.store, _Settings(llm_enabled=False), "session1234", "今天还有几件没办", emit=events.append)
+        self.assertTrue(result["fallback"])
+        self.assertEqual(events[0]["type"], "start")
+        steps = [event["step"] for event in events if event["type"] == "step"]
+        self.assertGreaterEqual(len(steps), 1, "没钥匙时前端也得看见过程，不许一条都没有")
+        self.assertEqual(steps, result["trace"])
+
+    def test_client_disconnect_still_lands_the_change(self) -> None:
+        # 用户关掉页面不等于撤回这句话：执行照常跑完、该落的库照常落。
+        seen = []
+
+        def broken(event):
+            seen.append(event)
+            raise OSError("客户端关了")
+
+        replies = [_reply("记一条", [{"name": "create", "summary": "交实验报告 基础实验楼B203", "deadline": "2026-11-19 15:00"}])]
+        result = chat_turn(
+            self.store, self.settings, "session1234", "周四下午去基础实验楼交实验报告",
+            poster=self._poster(replies), emit=broken,
+        )
+        self.assertTrue(result["changed"], "断开之后这一轮的改动必须照常落库")
+        self.assertEqual(len(seen), 1, "断开后立刻停发，不再往死掉的连接写")
+        summaries = [task["summary"] for task in self.store.list_tasks()]
+        self.assertTrue(any("交实验报告" in text for text in summaries))
+
+    def test_injected_poster_never_reaches_the_network(self) -> None:
+        # 两千多条既有用例全靠在 poster 上假造模型回复：加流式分支后不许偷偷改走真 HTTP。
+        thinks, deltas = [], []
+
+        def explode(*args, **kwargs):
+            raise AssertionError("注入 poster 时不许打真网络")
+
+        with patch("urllib.request.urlopen", side_effect=explode):
+            result = chat_turn(
+                self.store, self.settings, "session1234", "在吗",
+                poster=lambda messages: _reply("在"), emit=lambda event: None,
+                on_delta=deltas.append, on_think=thinks.append,
+            )
+        self.assertEqual(result["say"], "在")
+        self.assertEqual((thinks, deltas), ([], []))
+
+
+class AgentPostStreamTest(unittest.TestCase):
+    """_post 的流式分支：reasoning 只进 think，正文只进 delta，解析不了就退回非流式。"""
+
+    def test_streaming_upstream_separates_reasoning_from_the_answer(self) -> None:
+        from noticehub.application.agent_chat import _post
+
+        frames = [
+            'data: {"choices":[{"delta":{"role":"assistant"}}]}',
+            'data: {"choices":[{"delta":{"reasoning_content":"先看有没有钥匙"}}]}',
+            'data: {"choices":[{"delta":{"content":"好的"}}]}',
+            "data: [DONE]",
+        ]
+
+        class Fake:
+            headers = {"Content-Type": "text/event-stream; charset=utf-8"}
+
+            def __iter__(self):
+                return iter([line.encode("utf-8") for line in frames])
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        thinks, deltas = [], []
+        with patch("urllib.request.urlopen", return_value=Fake()):
+            text = _post(
+                _Settings(dashscope_api_key="sk-test"), [{"role": "user", "content": "在吗"}],
+                stream=True, on_delta=deltas.append, on_think=thinks.append,
+            )
+        self.assertEqual(text, "好的")
+        self.assertEqual(thinks, ["先看有没有钥匙"])
+        self.assertEqual(deltas, ["好的"], "思考文字不许混进回答正文")
+
+    def test_non_streaming_upstream_sends_no_think_or_delta(self) -> None:
+        from noticehub.application.agent_chat import _post
+
+        body = json.dumps(
+            {"choices": [{"message": {"role": "assistant", "content": "好的", "reasoning_content": "想了半天"}}]},
+            ensure_ascii=False,
+        ).encode("utf-8")
+
+        class Fake:
+            headers = {"Content-Type": "application/json"}
+
+            def read(self, *args):
+                return body
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        thinks, deltas = [], []
+        with patch("urllib.request.urlopen", return_value=Fake()):
+            text = _post(
+                _Settings(dashscope_api_key="sk-test"), [{"role": "user", "content": "在吗"}],
+                stream=True, on_delta=deltas.append, on_think=thinks.append,
+            )
+        self.assertEqual(text, "好的")
+        self.assertEqual((thinks, deltas), ([], []), "上游没给流式就别发 think/delta，更不许编")
+
+
+class SayDeltaStreamTest(unittest.TestCase):
+    """正文是协议 JSON 时，只有 say 那个字符串可以逐片流给用户。
+
+    用户 20:32 的口径：思考已经逐字流出来了，但「最后给出回答」这一步还是整句落地。
+    这里锁的是最容易切坏的地方：转义、代理对、跨 chunk 边界、没有 say、calls 混进来。
+    """
+
+    @staticmethod
+    def _gate():
+        from noticehub.application.agent_chat import _prose_gate
+
+        deltas: list[str] = []
+        return _prose_gate(deltas.append), deltas
+
+    def test_say_with_escapes_split_across_chunks_equals_the_final_answer(self) -> None:
+        say = '他说"好"\n第二行还有\\反斜杠和中文'
+        # ensure_ascii=True：中文写成 \uXXXX，正好落在最容易切坏的边界上。
+        body = json.dumps({"say": say, "calls": [{"name": "day_plan"}]}, ensure_ascii=True)
+        self.assertIn('\\"', body)
+        self.assertIn("\\n", body)
+        self.assertIn("\\u", body)
+        gate, deltas = self._gate()
+        for index in range(0, len(body), 3):
+            gate(body[index : index + 3])
+        self.assertEqual("".join(deltas), say, "拼起来的 delta 必须恰好等于最终的 say")
+        self.assertGreater(len(deltas), 1, "必须是一片一片到，不是最后一股脑到")
+        joined = "".join(deltas)
+        for leak in ("calls", "day_plan", '"say"', "{"):
+            self.assertNotIn(leak, joined, "calls 那半段一个字都不许进 delta")
+
+    def test_json_without_say_sends_no_delta_at_all(self) -> None:
+        body = json.dumps({"calls": [{"name": "day_plan"}], "note": "先排行程"}, ensure_ascii=False)
+        gate, deltas = self._gate()
+        for index in range(0, len(body), 4):
+            gate(body[index : index + 4])
+        self.assertEqual(deltas, [], "没有 say 就一帧都不发，别把协议漏给用户")
+
+    def test_plain_prose_still_streams_verbatim(self) -> None:
+        # 散文退路（正文不是 JSON）保持原样：来一片发一片，不扣。
+        gate, deltas = self._gate()
+        for piece in ["今天", "没有", "待办"]:
+            gate(piece)
+        self.assertEqual(deltas, ["今天", "没有", "待办"])
+
+    def test_chat_turn_streams_the_answer_text_through_the_sse_upstream(self) -> None:
+        # 端到端：上游把协议 JSON 切开一条条发，用户看到的是逐片的 say，不是整句。
+        reset_sessions()
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        store = Store(Path(tmp.name) / "say.sqlite3")
+        body = _reply("今天有两件事", [])
+        frames = [
+            "data: " + json.dumps(
+                {"choices": [{"delta": {"content": body[index : index + 4]}}]}, ensure_ascii=False,
+            )
+            for index in range(0, len(body), 4)
+        ] + ["data: [DONE]"]
+
+        class Fake:
+            headers = {"Content-Type": "text/event-stream; charset=utf-8"}
+
+            def __iter__(self):
+                return iter([line.encode("utf-8") for line in frames])
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        deltas: list[str] = []
+        with patch("urllib.request.urlopen", return_value=Fake()):
+            result = chat_turn(
+                store, _Settings(dashscope_api_key="sk-test"), "session1234", "今天有几件事",
+                emit=lambda event: None, on_delta=deltas.append,
+            )
+        self.assertEqual(result["say"], "今天有两件事")
+        self.assertEqual("".join(deltas), result["say"], "页面上的回答必须与 done 里那句一字不差")
+        self.assertGreater(len(deltas), 1, "回答要一片一片出，不是 done 那一刻整句落地")
+
+
+class DayPlanDateTest(unittest.TestCase):
+    """day_plan 的 date：说哪天就排哪天，认不出按今天但必须说出来。"""
+
+    def setUp(self) -> None:
+        reset_sessions()
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.store = Store(Path(self.tmp.name) / "chat.sqlite3")
+        self.settings = _Settings(dashscope_api_key="sk-test", data_dir=self.tmp.name)
+        self.clock = now_local().replace(hour=12, minute=0, second=0, microsecond=0)
+        self.tomorrow = (self.clock + dt.timedelta(days=1)).date()
+
+    def _turn(self, text: str, call: dict) -> dict:
+        def poster(messages):
+            if messages[-1]['content'].startswith('工具结果：'):
+                return _reply('')
+            return _reply('', [call])
+
+        with patch('noticehub.application.agent_chat.now_local', return_value=self.clock), \
+                patch('noticehub.application.agent_plan.now_local', return_value=self.clock):
+            result = chat_turn(self.store, self.settings, 'session1234', text, poster=poster)
+        return [item for item in result['trace'] if item['kind'] == 'call'][0]
+
+    def _task_due_tomorrow(self) -> None:
+        # 截止在明天下午：按今天排只配一句「还没到期」，说成明天才该排进行程。
+        self.store.upsert_task(
+            task_key='manual:tomorrow1', summary='去图书馆还书', source='manual', status='open',
+            deadline='%sT14:00' % self.tomorrow.isoformat(),
+        )
+
+    def test_day_plan_date_moves_the_plan_to_that_day(self) -> None:
+        self._task_due_tomorrow()
+        today = self._turn('把今天要办的事排一下', {'name': 'day_plan'})
+        self.assertTrue(today['detail'].startswith('排了今天的行程：'), today['detail'])
+        self.assertEqual([item['reason_code'] for item in today['result']['unscheduled']],
+                         ['future_deadline'])
+
+        later = self._turn('把明天要办的事排一下',
+                           {'name': 'day_plan', 'date': self.tomorrow.isoformat()})
+        placed = [stop['title'] for trip in later['result']['trips'] for stop in trip['stops']]
+        self.assertIn('去图书馆还书', placed, 'date 没传到排程：明天的截止还是被当成没到期')
+        self.assertTrue(later['detail'].startswith('排了明天（%s）的行程：' % self.tomorrow.isoformat()),
+                        later['detail'])
+
+    def test_day_plan_unreadable_date_falls_back_to_today_and_says_so(self) -> None:
+        self._task_due_tomorrow()
+        step = self._turn('把明天要办的事排一下', {'name': 'day_plan', 'date': 'tomorrow'})
+        self.assertTrue(step['detail'].startswith('排了今天的行程：'), step['detail'])
+        self.assertIn('没认出「tomorrow」是哪天，这一轮按今天算', step['detail'])
+        self.assertEqual([item['reason_code'] for item in step['result']['unscheduled']],
+                         ['future_deadline'], '认不出的日期必须降级成今天，不是静默排到明天')
+
+    def test_day_plan_tells_the_user_the_start_point_is_borrowed(self) -> None:
+        """起点沿用的是今天标的那个：detail 必须写出来，别装成那天标过、也别让用户再说一遍。"""
+        from noticehub.application.agent_plan import save_here
+
+        with patch('noticehub.application.agent_plan.now_local', return_value=self.clock):
+            save_here(self.settings, {'place': '第一餐厅'})
+        step = self._turn('明天从哪出发去图书馆还书',
+                          {'name': 'day_plan', 'date': self.tomorrow.isoformat()})
+        stamped = self.clock.date().isoformat()[5:]
+        self.assertIn('起点沿用你 %s 标的' % stamped, step['detail'], step['detail'])
+        self.assertEqual(step['result']['here']['borrowed_from'], self.clock.date().isoformat())
+        self.assertEqual(step['result']['origin']['id'], 'canteen1')
+
+
+class DayPlanPartTest(unittest.TestCase):
+    """day_plan 的 part：说「下午」就从下午排，不许按早上排完在回答里道歉。
+
+    实机那一轮：用户说「明天下午」，排出来第一趟 08:05–09:05，模型自己在回答里道歉。
+    时段是排程的输入（起点时刻），后端查表换算，不交给模型。
+    """
+
+    def setUp(self) -> None:
+        reset_sessions()
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.store = Store(Path(self.tmp.name) / "chat.sqlite3")
+        self.settings = _Settings(dashscope_api_key="sk-test", data_dir=self.tmp.name)
+        self.clock = now_local().replace(hour=12, minute=0, second=0, microsecond=0)
+        self.tomorrow = (self.clock + dt.timedelta(days=1)).date()
+
+    def _turn(self, text: str, call: dict) -> dict:
+        def poster(messages):
+            if messages[-1]['content'].startswith('工具结果：'):
+                return _reply('')
+            return _reply('', [call])
+
+        with patch('noticehub.application.agent_chat.now_local', return_value=self.clock), \
+                patch('noticehub.application.agent_plan.now_local', return_value=self.clock):
+            result = chat_turn(self.store, self.settings, 'session1234', text, poster=poster)
+        return [item for item in result['trace'] if item['kind'] == 'call'][0]
+
+    def _task(self, key: str, summary: str, deadline: str = "") -> None:
+        self.store.upsert_task(
+            task_key='manual:%s' % key, summary=summary, source='manual', status='open',
+            deadline=deadline,
+        )
+
+    def test_afternoon_part_starts_the_day_in_the_afternoon(self) -> None:
+        self._task('one', '去图书馆还书')
+        step = self._turn('明天下午把要办的事排一下',
+                          {'name': 'day_plan', 'date': self.tomorrow.isoformat(), 'part': '下午'})
+        trips = step['result']['trips']
+        self.assertTrue(trips, step['detail'])
+        self.assertGreaterEqual(trips[0]['start_at'], '13:30', 'part=下午 没传到排程起点')
+        self.assertIn('下午', step['detail'])
+        self.assertIn('13:30 出发', step['detail'])
+        self.assertEqual(step['result']['date'], self.tomorrow.isoformat())
+
+    def test_without_part_the_day_still_starts_at_eight(self) -> None:
+        self._task('one', '去图书馆还书')
+        step = self._turn('明天把要办的事排一下', {'name': 'day_plan',
+                                                 'date': self.tomorrow.isoformat()})
+        trips = step['result']['trips']
+        self.assertTrue(trips, step['detail'])
+        self.assertEqual(trips[0]['start_at'], '08:00')
+        self.assertNotIn('出发', step['detail'], '没说时段就不该多一句出发时刻')
+        self.assertEqual(step['result']['windows'][0]['start'], '08:00')
+
+    def test_unreadable_part_falls_back_to_morning_and_says_so(self) -> None:
+        self._task('one', '去图书馆还书')
+        step = self._turn('明天傍晚那会儿把事排一下',
+                          {'name': 'day_plan', 'date': self.tomorrow.isoformat(), 'part': '傍晚'})
+        self.assertEqual(step['result']['trips'][0]['start_at'], '08:00')
+        self.assertIn('没认出「傍晚」是上午还是下午，这一轮按上午算', step['detail'],
+                      '认不出的时段不许静默当默认值')
+
+    def test_tasks_pushed_out_of_the_afternoon_are_named_not_dropped(self) -> None:
+        # 截止在中午的事，从 13:30 起排就一定赶不上：必须点名说排不进，不许悄悄消失。
+        self._task('noon', '图书馆交班会材料', deadline='%sT12:00' % self.clock.date().isoformat())
+        morning = self._turn('今天上午把要办的事排一下', {'name': 'day_plan'})
+        self.assertIn('图书馆交班会材料', [stop['title'] for trip in morning['result']['trips']
+                                        for stop in trip['stops']],
+                      '上午排得进的事，下午排不进才谈得上被挤掉')
+
+        later = self._turn('今天下午再排一下', {'name': 'day_plan', 'part': '下午'})
+        self.assertEqual([item['title'] for item in later['result']['overflow']], ['图书馆交班会材料'])
+        self.assertFalse(later['result']['trips'])
+        self.assertIn('这几件排不进下午：图书馆交班会材料', later['detail'], later['detail'])
+
+
+class HereDetailDayTest(unittest.TestCase):
+    """here 报的数是「今天」的，detail 必须把这一天写出来。
+
+    实机那一轮用户问「明天下午」：here 那行报今天重排后的 1718 米、紧跟的 day_plan 报明天的
+    1498 米，两个数都没写日期，并排看像自相矛盾。
+    """
+
+    def setUp(self) -> None:
+        reset_sessions()
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.store = Store(Path(self.tmp.name) / "chat.sqlite3")
+        self.settings = _Settings(dashscope_api_key="sk-test", data_dir=self.tmp.name)
+        self.clock = now_local().replace(hour=12, minute=0, second=0, microsecond=0)
+        self.tomorrow = (self.clock + dt.timedelta(days=1)).date()
+
+    def test_here_detail_states_the_day_before_a_next_day_plan(self) -> None:
+        self.store.upsert_task(task_key='manual:one', summary='去图书馆还书',
+                               source='manual', status='open')
+        calls = [
+            {'name': 'here', 'place': '第一餐厅'},
+            {'name': 'day_plan', 'date': self.tomorrow.isoformat(), 'part': '下午'},
+        ]
+
+        def poster(messages):
+            if messages[-1]['content'].startswith('工具结果：'):
+                return _reply('')
+            return _reply('', calls)
+
+        with patch('noticehub.application.agent_chat.now_local', return_value=self.clock), \
+                patch('noticehub.application.agent_plan.now_local', return_value=self.clock):
+            result = chat_turn(self.store, self.settings, 'session1234',
+                               '明天下午帮我把事排一下，我在第一餐厅', poster=poster)
+
+        steps = {row['tool']: row for row in result['trace'] if row['kind'] == 'call'}
+        here, plan = steps['here'], steps['day_plan']
+        # 两个数是两天的：谁都不许把裸总数丢给用户，here 必须写明是今天。
+        self.assertEqual(here['result']['date'], self.clock.date().isoformat())
+        self.assertEqual(plan['result']['date'], self.tomorrow.isoformat())
+        self.assertIn('今天从这走', here['detail'], 'here 的数是今天的，不写日期会被读成刚才那句明天')
+        self.assertIn('明天', plan['detail'])
+        self.assertNotEqual(here['detail'], plan['detail'])
+
+
+class ReadOnlySayTest(unittest.TestCase):
+    """事实规则只管「要写、却没写成」：只读查询算出来的答案不许被一行 detail 顶掉。
+
+    用户 11-22 实机那一轮，「图文信息楼取个快递，顺路吗」的整段回答被换成
+    「排了今天的行程：2 趟、5 站、1094 米」，就是这条规则下得太宽。
+    """
+
+    def setUp(self) -> None:
+        reset_sessions()
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.store = Store(Path(self.tmp.name) / "readonly.sqlite3")
+        self.settings = _Settings(dashscope_api_key="sk-test")
+
+    def test_read_only_answer_survives_the_summary_line(self) -> None:
+        long_say = (
+            "我先看今天的课表和待办，再判断顺不顺路。顺路。今天下午一趟走完："
+            "15:40 从立德楼出发，两趟共 1094 米，不用为快递单独多跑一趟。"
+        )
+
+        def send(messages):
+            if messages[-1]["content"].startswith("工具结果："):
+                return _reply(long_say)
+            return _reply("先排一下今天的行程", [{"name": "day_plan"}])
+
+        events = []
+        result = chat_turn(
+            self.store, self.settings, "session1234", "图文信息楼取个快递，顺路吗",
+            poster=send, emit=events.append,
+        )
+        self.assertFalse(result["changed"])
+        self.assertEqual(result["say"], long_say, "只读查询的完整回答被汇总行顶掉了")
+        self.assertEqual([e for e in events if e["type"] == "step_fix"], [],
+                         "没有写操作，就不该有替换帧")
+
+    def test_claiming_recorded_without_any_tool_is_still_blocked(self) -> None:
+        def send(messages):
+            return _reply("记下了，明天下午三点提醒你交班会材料")
+
+        result = chat_turn(
+            self.store, self.settings, "session1234", "明天下午三点交班会材料",
+            poster=send,
+        )
+        self.assertFalse(result["changed"])
+        self.assertNotIn("记下了", result["say"], "一个字都没落库，不许说记下了")
+        self.assertEqual(result["say"], "还没写进待办。直接说要记的标题和时间。")
+        self.assertEqual(self.store.list_tasks(), [])
+
+    def test_failed_write_reports_failure_and_keeps_the_plan_line_honest(self) -> None:
+        def send(messages):
+            if messages[-1]["content"].startswith("工具结果："):
+                return _reply("")
+            return _reply("记一条交班会材料", [{"name": "create", "summary": "交班会材料"}])
+
+        events = []
+        # 用户这句话里没有「交班会材料」这几个字，create 会被拒（要写、却没写成）。
+        result = chat_turn(
+            self.store, self.settings, "session1234", "顺路吗今天怎么走",
+            poster=send, emit=events.append,
+        )
+        calls = [step for step in result["trace"] if step["kind"] == "call"]
+        self.assertEqual([step["ok"] for step in calls], [False])
+        self.assertFalse(result["changed"])
+        self.assertIn("没记", result["say"], "写失败必须说失败，不许用成功口吻")
+        self.assertEqual(self.store.list_tasks(), [])
+        steps = [event["step"] for event in events if event["type"] == "step"]
+        self.assertEqual(steps, result["trace"], "过程区要与 done.trace 一致")
+        plan = [step["text"] for step in steps if step["kind"] == "plan"]
+        self.assertEqual(plan, ["记一条待办"], "过程行只说这一跳在做什么")
+        self.assertNotIn(plan[0], result["say"], "过程行不许复述气泡，也不许包着它")
+
+    def test_silent_model_bubble_uses_detail_while_plan_line_stays_short(self) -> None:
+        """模型这一跳一个字没说、气泡改用工具 detail：过程行仍是这一跳的短说明。
+
+        否则用户左边过程区写「先排一下今天的行程」、气泡写「排了今天的行程：…」，
+        同一件事两个说法（11-23 用户报的是同一句被画两遍）。
+        """
+
+        def send(messages):
+            if messages[-1]["content"].startswith("工具结果："):
+                return _reply("")
+            return _reply("先排一下今天的行程", [{"name": "day_plan"}])
+
+        events = []
+        result = chat_turn(
+            self.store, self.settings, "session1234", "今天怎么走",
+            poster=send, emit=events.append,
+        )
+        detail = [step for step in result["trace"] if step["kind"] == "call"][0]["detail"]
+        self.assertEqual(result["say"], detail, "模型没说话，气泡就该是那条 detail")
+        steps = [event["step"] for event in events if event["type"] == "step"]
+        self.assertEqual(steps, result["trace"], "过程区要与 done.trace 一致")
+        plan = [step["text"] for step in steps if step["kind"] == "plan"]
+        self.assertEqual(plan, ["排一下行程"])
+        self.assertLessEqual(len(plan[0]), 24, "过程行是标签，不许长成一句话")
+        self.assertNotIn(plan[0], result["say"], "过程行与气泡不许是同一句")
+
+
+class PlanLineLabelTest(unittest.TestCase):
+    """过程行只写「这一跳要做什么」，回答只进气泡：同一句不许被画两遍。
+
+    用户 11-23 报的：「再排明天下午明天下午从博雅居出发…」——过程行抄了模型那一跳
+    的 say，气泡又说了一遍同一件事，屏幕上就成了叠词。
+    """
+
+    def setUp(self) -> None:
+        reset_sessions()
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.store = Store(Path(self.tmp.name) / "label.sqlite3")
+        self.settings = _Settings(dashscope_api_key="sk-test", data_dir=self.tmp.name)
+
+    @staticmethod
+    def _poster(*replies):
+        queue = list(replies)
+
+        def send(messages):
+            if messages[-1]["content"].startswith("工具结果："):
+                return _reply("")
+            return queue.pop(0) if queue else _reply("")
+
+        return send
+
+    def test_plan_line_is_not_the_answer_verbatim(self) -> None:
+        result = chat_turn(
+            self.store, self.settings, "session1234", "明天下午帮我把事排一下，我在博雅居",
+            poster=self._poster(
+                _reply("先记下你在博雅居，再排明天下午", [
+                    {"name": "here", "place": "博雅居"},
+                    {"name": "day_plan", "date": "明天", "part": "下午"},
+                ]),
+                _reply("明天下午从博雅居出发，先到图书馆，再回宿舍。"),
+            ),
+        )
+        plan = [step["text"] for step in result["trace"] if step["kind"] == "plan"]
+        self.assertEqual(len(plan), 1, "这一轮只有一跳要调工具")
+        text = plan[0]
+        self.assertTrue(text)
+        self.assertNotIn("None", text)
+        self.assertNotEqual(text, result["say"], "过程行不许逐字等于气泡")
+        self.assertNotIn(text, result["say"], "过程行不许是气泡的一部分")
+        self.assertNotIn(result["say"], text, "气泡也不许是过程行的一部分")
+        # 这一跳真做了什么，过程行得说得出来。
+        self.assertIn("博雅居", text)
+        self.assertIn("行程", text)
+
+    def test_hop_without_any_words_still_gets_a_readable_plan_line(self) -> None:
+        # 模型这一跳一个字没说、只发工具调用：过程行不能是空的，也不能出现 None。
+        result = chat_turn(
+            self.store, self.settings, "session1234", "今天怎么走",
+            poster=self._poster(_reply("", [{"name": "day_plan"}])),
+        )
+        plan = [step["text"] for step in result["trace"] if step["kind"] == "plan"]
+        self.assertEqual(len(plan), 1)
+        self.assertEqual(plan[0], "排一下行程")
+        self.assertNotIn("None", plan[0])
+
+    def test_two_hop_bubble_never_repeats_a_clause(self) -> None:
+        """端到端：两跳下来，屏幕上拼出来的文字里 8 字以上的子句只出现一次。"""
+        result = chat_turn(
+            self.store, self.settings, "session1234", "明天下午帮我把事排一下，我在博雅居",
+            poster=self._poster(
+                _reply("再排明天下午", [
+                    {"name": "here", "place": "博雅居"},
+                    {"name": "day_plan", "date": "明天", "part": "下午"},
+                ]),
+                _reply("明天下午从博雅居出发，先到图书馆。"),
+            ),
+        )
+        # 屏幕上用户能读到的两处：过程区的 plan 行 + 气泡。同一句被画两遍 =
+        # 过程行里有一段 8 字以上的话原样又出现在气泡里。
+        plan = [step["text"] for step in result["trace"] if step["kind"] == "plan"]
+        self.assertTrue(plan, "这一轮调了工具，过程区要有一行")
+        shared = [
+            plan[0][start:start + 8]
+            for start in range(len(plan[0]) - 8 + 1)
+            if plan[0][start:start + 8].strip() and plan[0][start:start + 8] in result["say"]
+        ]
+        self.assertEqual(shared, [], "过程行与气泡重复了同一段话：%r" % (shared[:3],))
+
+    def test_several_tools_are_joined_in_the_order_they_are_called(self) -> None:
+        from noticehub.application.agent_chat import _hop_label
+
+        self.assertEqual(
+            _hop_label([
+                {"name": "here", "place": "博雅居"},
+                {"name": "day_plan", "date": "明天", "part": "下午"},
+            ]),
+            "记下你在哪：博雅居，再排明天下午的行程",
+        )
+        # 顺序跟模型的调用顺序走，不排序：先排行程后标起点也照说。
+        self.assertEqual(
+            _hop_label([{"name": "day_plan"}, {"name": "here", "place": "博雅居"}]),
+            "排一下行程，再记下你在哪：博雅居",
+        )
+        # 今天这一天的排程不加日子：过程行说的是「这一跳做什么」，不是复述日期。
+        self.assertEqual(
+            _hop_label([{"name": "day_plan", "date": "今天"}]),
+            "排一下行程",
+        )
+
+    def test_the_same_hop_twice_is_only_said_once(self) -> None:
+        from noticehub.application.agent_chat import _hop_label
+
+        self.assertEqual(
+            _hop_label([
+                {"name": "here", "place": "博雅居"},
+                {"name": "here", "place": "博雅居"},
+            ]),
+            "记下你在哪：博雅居",
+        )
+
+    def test_unknown_tool_falls_back_to_its_own_name(self) -> None:
+        from noticehub.application.agent_chat import _hop_label
+
+        self.assertEqual(_hop_label([{"name": "sparkle"}]), "sparkle")
+        self.assertEqual(_hop_label([]), "做一步")
+
+    def test_here_hop_names_the_place_after_a_colon(self) -> None:
+        from noticehub.application.agent_chat import _hop_label
+
+        self.assertEqual(_hop_label([{"name": "here", "place": "博雅居"}]), "记下你在哪：博雅居")
+        # 没给地点就不带冒号尾巴，也不许露出 None。
+        self.assertEqual(_hop_label([{"name": "here"}]), "记下你在哪")
+        self.assertEqual(_hop_label([{"name": "here", "place": "   "}]), "记下你在哪")
+
+    def test_plan_line_never_grows_into_a_sentence(self) -> None:
+        """过程行是标签：一跳三件事也压在 24 字以内。
+
+        不封顶它就会长回一句话，用户又看到同一件事被写两遍。
+        """
+        from noticehub.application.agent_chat import _hop_label
+
+        text = _hop_label([
+            {"name": "here", "place": "图文信息楼"},
+            {"name": "plan_route"},
+            {"name": "poi_near"},
+        ])
+        self.assertLessEqual(len(text), 24, text)
+        self.assertLessEqual(len(_hop_label([{"name": "day_plan", "date": "明天", "part": "下午"}])), 24)
+
+    def test_plan_line_shortens_the_date_instead_of_cutting_it(self) -> None:
+        """ISO 日期收窄成 MM-DD，多给几个字也不会把词切一半。
+
+        以前是 `text[:12]`：`2026-11-24` 十字加「下午」两字刚好不切，
+        但模型只要把时段说成「下午三点」就会切出「排2026-11-24下的行程」。
+        """
+        from noticehub.application.agent_chat import _hop_label
+
+        self.assertEqual(
+            _hop_label([{"name": "day_plan", "date": "2026-11-24", "part": "下午"}]),
+            "排11-24下午的行程",
+        )
+        cut = _hop_label([{"name": "day_plan", "date": "2026-11-24", "part": "下午三点"}])
+        self.assertEqual(cut, "排11-24的行程", cut)
+        self.assertNotIn("下的行程", cut, "日期被切了一半")
+
+    def test_plan_line_repeats_a_fact_only_once_and_says_the_real_day(self) -> None:
+        """模型说「tomorrow」认不出、实际按今天排：过程行得说今天，并且发一条替换帧。
+
+        事实一致指的就是这个：日期、时段跟工具真算出来的一样，
+        而不是把气泡那句话原样抄到过程行上（那是第二遍「同一句」）。
+        """
+        events = []
+        result = chat_turn(
+            self.store, self.settings, "session1234", "排一下明天的行程",
+            poster=self._poster(_reply("先排 tomorrow 的行程", [
+                {"name": "day_plan", "date": "tomorrow"},
+            ])),
+            emit=events.append,
+        )
+        calls = [step for step in result["trace"] if step["kind"] == "call"]
+        self.assertEqual(len(calls), 1)
+        plan = [step["text"] for step in result["trace"] if step["kind"] == "plan"]
+        self.assertEqual(len(plan), 1)
+        self.assertEqual(plan[0], "排今天的行程", "过程行照抄了认不出的原话")
+        self.assertIn("今天", calls[0]["detail"], "工具按今天排了，detail 里应当说今天")
+        fixes = [event for event in events if event["type"] == "step_fix"]
+        self.assertEqual(len(fixes), 1, "日期说错了就要有一条替换帧把它改对")
+        self.assertEqual(fixes[0]["step"]["text"], "排今天的行程")
+        self.assertNotEqual(plan[0], result["say"], "过程行不许等于气泡")
+
+    def test_long_answer_with_a_tool_call_keeps_the_plan_line_short(self) -> None:
+        """模型说了长句又调了工具：过程行仍是短标签，气泡一个字不少。"""
+        long_say = "明天下午先去图书馆交班会的材料，再回宿舍拿快递，一共一千四百多米。"
+
+        def send(messages):
+            if messages[-1]["content"].startswith("工具结果："):
+                return _reply(long_say)
+            return _reply("先排一下明天下午的行程", [{"name": "day_plan", "date": "明天", "part": "下午"}])
+
+        result = chat_turn(
+            self.store, self.settings, "session1234", "明天下午怎么走", poster=send,
+        )
+        plan = [step["text"] for step in result["trace"] if step["kind"] == "plan"]
+        self.assertEqual(len(plan), 1)
+        self.assertLessEqual(len(plan[0]), 24, plan[0])
+        self.assertNotEqual(plan[0], long_say, "过程行不许逐字等于回答")
+        self.assertNotIn(plan[0], long_say, "过程行不许是回答的一段")
+        self.assertEqual(result["say"], long_say, "回答本身不许被过程行改掉")
+

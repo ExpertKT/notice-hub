@@ -136,6 +136,61 @@ class MapToolsTest(unittest.TestCase):
                         context.close()
             browser.close()
 
+    def test_narrow_map_labels_do_not_crowd(self):
+        """手机宽度只写要去的几处名字，宿舍楼编号退到楼块的 title 里；桌面一个不少。"""
+        numbers = lambda names: [n for n in names if n.endswith('号楼') and n[:-2].isdigit()]  # noqa: E731
+        with sync_playwright() as pw:
+            browser = pw.chromium.launch(channel=os.environ.get("NH_BROWSER_CHANNEL", "msedge"), headless=True)
+            try:
+                seen = {}
+                for width, height in ((390, 844), (1280, 900)):
+                    with self.subTest(width=width):
+                        context = browser.new_context(viewport={"width": width, "height": height},
+                                                     color_scheme="light", has_touch=width == 390)
+                        page = context.new_page()
+                        errors = []
+                        page.on("pageerror", lambda error: errors.append(str(error)))
+                        page.add_init_script("localStorage.setItem('nh_map_mode','sketch');")
+                        open_authed_page(context, page, self.base, "map-probe")
+                        page.wait_for_function("document.querySelector('#trip-map').dataset.map3d === '1'")
+                        page.locator('[data-map-view="2d"]').click()
+                        page.wait_for_function("!!document.querySelector('#trip-map > svg text')")
+                        page.evaluate('document.fonts.ready')
+                        result = page.evaluate("""() => {
+                            const wrap = document.querySelector('.trip-map-wrap').getBoundingClientRect();
+                            const nodes = [...document.querySelectorAll('#trip-map > svg text')]
+                              .filter(el => el.getClientRects().length)
+                              .map(el => ({name: el.textContent, r: el.getBoundingClientRect()}));
+                            const overlaps = [];
+                            nodes.forEach((a, i) => nodes.slice(i + 1).forEach(b => {
+                              const w = Math.min(a.r.right, b.r.right) - Math.max(a.r.left, b.r.left);
+                              const h = Math.min(a.r.bottom, b.r.bottom) - Math.max(a.r.top, b.r.top);
+                              if (w > 0.5 && h > 0.5) overlaps.push([a.name, b.name, w * h]);
+                            }));
+                            const clipped = nodes.filter(n => n.r.left < wrap.left - 0.5 || n.r.right > wrap.right + 0.5
+                              || n.r.top < wrap.top - 0.5 || n.r.bottom > wrap.bottom + 0.5).map(n => n.name);
+                            return {
+                              names: nodes.map(n => n.name),
+                              overlaps: overlaps,
+                              clipped: clipped,
+                              titles: [...document.querySelectorAll('#trip-map > svg rect > title')].map(t => t.textContent),
+                            };
+                        }""")
+                        self.assertEqual([], result['overlaps'], '标签之间不许相交（%d 宽）：%r' % (width, result['overlaps']))
+                        self.assertEqual([], result['clipped'], '标签不许被地图框裁掉（%d 宽）：%r' % (width, result['clipped']))
+                        self.assertGreaterEqual(len(result['names']), 6, '别把名字减到看不出图是什么（%d 宽）' % width)
+                        # 哪几栋抢到位子是碰撞判定的结果，会随后端行程变；但每栋楼都得挂上 title，
+                        # 图上没写出来的（尤其窄屏上的宿舍楼编号）还能靠悬停、长按查到。
+                        self.assertIn('2号楼', result['titles'], '编号不写在图上也得挂在楼块的 title 里')
+                        self.assertEqual(sorted(set(result['titles'])), sorted(result['titles']), 'title 不许重复')
+                        seen[width] = result
+                        self.assertEqual([], errors)
+                        context.close()
+                self.assertEqual([], numbers(seen[390]['names']), '390 上不该再有宿舍楼编号：%r' % seen[390]['names'])
+                self.assertGreater(len(numbers(seen[1280]['names'])), 0, '桌面宽度编号一个都不能少：%r' % seen[1280]['names'])
+            finally:
+                browser.close()
+
     def marker_offset(self, page, x, y):
         """标记中心减掉同一校园坐标的投影：钉在图上就该是 0，钉在页面上就会漂。"""
         return page.evaluate("""([x, y]) => {

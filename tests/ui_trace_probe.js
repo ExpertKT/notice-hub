@@ -30,12 +30,14 @@
   }
   var log = document.getElementById('agent-log');
   await settle(function () { return Math.round(document.getElementById('agent-dock').getBoundingClientRect().height) + ':' + log.clientHeight; });
-  var box = log.querySelector('.agent-trace:last-child');
+  var boxes = log.querySelectorAll('.agent-trace');
+  var box = boxes[boxes.length - 1];
   var rows = Array.from(box.querySelectorAll('li'));
   var form = document.getElementById('agent-form').getBoundingClientRect();
   check(rows.length === 3, '不是三步过程');
   check(rows.map(function (row) { return row.querySelector('b').textContent; }).join('/') === '读/想/调', '过程标签不全');
-  check(box.querySelector('button').getAttribute('aria-expanded') === 'true', '过程没有默认展开');
+  check(!box.querySelector('button'), '「它做了什么」那行标题已经去掉');
+  check(box.querySelector('.agent-trace-list').getClientRects().length > 0, '过程没有直接摊开');
   check(log.scrollHeight > log.clientHeight, '多轮对话没有形成滚动');
   // 这两条得等：面板是随消息到达异步长高的，长完产品自己会滚到底、把末步顶到输入栏上方。
   // 立刻量就是量在长高的半路上（6 次里会红 2 次）。等 10 秒还不成立才是真没做。

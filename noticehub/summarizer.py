@@ -842,7 +842,7 @@ def _html_item(item: Mapping[str, Any]) -> str:
     deadline_text = _clock(item.get("deadline_dt"))
     title = "%s 截止 · %s" % (deadline_text, summary) if deadline_text else summary
     blocks = [
-        '<div style="background:#fff8ec;border-left:3px solid %s;padding:10px 12px;margin:0 0 8px;border-radius:4px">'
+        '<div style="background:#fff8ec;border-left:3px solid %s;padding:10px 12px;margin:0 0 8px;border-radius:8px">'
         % accent,
         '<div style="font-size:12px;color:%s;font-weight:600">%s</div>' % (accent, html_module.escape(name)),
         '<div style="font-size:14px;line-height:1.5;color:#1f1f1f">%s</div>' % html_module.escape(title),

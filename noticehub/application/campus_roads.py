@@ -26,6 +26,9 @@ WEB_STATIC = Path(__file__).resolve().parent.parent / "web_static"
 SNAPSHOT_FILE = WEB_STATIC / "js" / "campus-osm.js"
 GEO_FILE = WEB_STATIC / "js" / "campus-geo.json"
 
+# 缓存里区分「查过、结论是 None」和「还没查过」。
+_MISS = object()
+
 # 格子边长（快照像素）。12 像素 × 0.9 米 ≈ 11 米：比这更细，A* 在纯 Python 里跑一遍要十几秒。
 CELL = 12.0
 # 路面上打这个折：只打一点点。之前打到 0.275，A* 宁可绕出去两公里也要贴着主路走。
@@ -38,6 +41,11 @@ ROAD_BAND = 9.0
 SIMPLIFY_PX = 6.0
 # 绕成这么离谱就别画了，那条腿退回直线（超过直线的 2.2 倍）。
 MAX_DETOUR = 2.2
+# 直线穿楼时只能绕，这一档放宽到 3 倍；再长就说明这条格子线自己也绕糊涂了
+# （实测 4 号楼→博雅居 43 米直线被绕成 351 米，八倍），宁可退回直线并标「按直线估」。
+GRID_ESCAPE_DETOUR = 3.0
+# 路网折线在别人楼里最多能连续走多长（快照像素，约 40 米）：再长就是抄近道，短的是足迹重叠。
+FOREIGN_CROSS_PX = 45.0
 
 
 # 路网这一档：直线长度的多少倍以内才肯用。两头改成贴到最近的路边以后，短截短了一截，
@@ -100,8 +108,20 @@ def to_plan(point: Sequence[float]) -> tuple[float, float]:
     return (a * dx + b * dy) / scale, (-b * dx + a * dy) / scale
 
 
-def _inside(poly: Sequence[Sequence[float]], x: float, y: float) -> bool:
-    """射线法：点是不是在多边形里（楼块都是简单多边形）。"""
+def _inside(
+    poly: Sequence[Sequence[float]],
+    x: float,
+    y: float,
+    box: tuple[float, float, float, float] | None = None,
+) -> bool:
+    """射线法：点是不是在多边形里（楼块都是简单多边形）。
+
+    `box` 是这个多边形的包围盒（`_block_boxes()` 与 `_blocks()` 同序）。给了就先用它挡一道：
+    落在盒外的点必然在形外，省掉整圈边的射线求交——一次五站行程要问十几万次，这里占了
+    全部耗时的九成。不给就照旧逐边算，结果不变。
+    """
+    if box is not None and (x < box[0] or x > box[2] or y < box[1] or y > box[3]):
+        return False
     hit = False
     count = len(poly)
     for index in range(count):
@@ -308,13 +328,14 @@ def _through_block(a: tuple[float, float], b: tuple[float, float], step: float =
     blocks = _blocks()
     if not blocks:
         return False
+    boxes = _block_boxes()
     steps = max(1, int(length / step))
     for i in range(steps + 1):
         t = i / steps
         x = a[0] + (b[0] - a[0]) * t
         y = a[1] + (b[1] - a[1]) * t
-        for poly in blocks:
-            if _inside(poly, x, y):
+        for idx, poly in enumerate(blocks):
+            if _inside(poly, x, y, boxes[idx]):
                 return True
     return False
 
@@ -330,7 +351,12 @@ def _through_foreign_block(a: tuple[float, float], b: tuple[float, float], step:
     blocks = _blocks()
     if not blocks:
         return False
-    own = [i for i, poly in enumerate(blocks) if _inside(poly, a[0], a[1]) or _inside(poly, b[0], b[1])]
+    boxes = _block_boxes()
+    own = [
+        i
+        for i, poly in enumerate(blocks)
+        if _inside(poly, a[0], a[1], boxes[i]) or _inside(poly, b[0], b[1], boxes[i])
+    ]
     steps = max(1, int(length / step))
     for i in range(steps + 1):
         t = i / steps
@@ -339,7 +365,7 @@ def _through_foreign_block(a: tuple[float, float], b: tuple[float, float], step:
         for idx, poly in enumerate(blocks):
             if idx in own:
                 continue
-            if _inside(poly, x, y):
+            if _inside(poly, x, y, boxes[idx]):
                 return True
     return False
 
@@ -354,11 +380,12 @@ def _foreign_block_hit(points: Sequence[Sequence[float]], ends: Sequence[Sequenc
     blocks = _blocks()
     if not blocks:
         return False
+    boxes = _block_boxes()
     own = {
         index
         for index, poly in enumerate(blocks)
         for end in ends
-        if _inside(poly, float(end[0]), float(end[1]))
+        if _inside(poly, float(end[0]), float(end[1]), boxes[index])
     }
     count = max(1, len(points) - 1)
     for i in range(count):
@@ -374,7 +401,7 @@ def _foreign_block_hit(points: Sequence[Sequence[float]], ends: Sequence[Sequenc
             for index, poly in enumerate(blocks):
                 if index in own:
                     continue
-                if _inside(poly, x, y):
+                if _inside(poly, x, y, boxes[index]):
                     return True
     return False
 
@@ -449,8 +476,40 @@ def _snap_on_road(
 
 
 def _graph_leg(here: tuple[float, float], there: tuple[float, float], crow: float) -> list[tuple[float, float]] | None:
-    """沿路网走这一段：两端贴到最近的路上，短截短且不穿别的楼、总长不超过 crow×GRAPH_MAX_DETOUR 才用。"""
+    """沿路网走这一段（带记忆化）。
+
+    一条五站的行程里同一段会被反复要，每次都要跑一遍贴点 + Dijkstra，光这一段就吃掉一半时间。
+    端点按 0.1 像素取整做键：两次请求的楼心本来就是同一份快照里的同一个数，取整只是让浮点尾巴
+    不影响命中。缓存挂在 `_road_graph()` 那张图上，图一换（`cache_clear`）缓存就跟着没了；
+    存的是元组，调用方拿到的也是新列表，谁也改不到缓存里的东西。
+    """
     graph = _road_graph()
+    key = (
+        round(float(here[0]), 1),
+        round(float(here[1]), 1),
+        round(float(there[0]), 1),
+        round(float(there[1]), 1),
+        round(float(crow), 1),
+    )
+    legs = graph.setdefault("legs", {})
+    got = legs.get(key, _MISS)
+    if got is _MISS:
+        got = _graph_leg_build(graph, key)
+        if len(legs) >= 512:
+            legs.clear()
+        legs[key] = got
+    if got is None:
+        return None
+    return [(point[0], point[1]) for point in got]
+
+
+def _graph_leg_build(
+    graph: dict[str, Any], key: tuple[float, float, float, float, float]
+) -> tuple[tuple[float, float], ...] | None:
+    """`_graph_leg` 的纯函数本体：同样的入参必须给同样的出参，缓存才敢开。"""
+    here = (key[0], key[1])
+    there = (key[2], key[3])
+    crow = key[4]
     nodes = graph["nodes"]
     edges = graph["edges"]
     if not nodes:
@@ -484,9 +543,86 @@ def _graph_leg(here: tuple[float, float], there: tuple[float, float], crow: floa
     )
     if crow > 1.0 and total > crow * GRAPH_MAX_DETOUR:
         return None
-    out = [here]
-    out.extend(spots[n] for n in path)
-    out.append(there)
+    out = [(here[0], here[1])]
+    out.extend((spots[n][0], spots[n][1]) for n in path)
+    out.append((there[0], there[1]))
+    return tuple(out)
+
+
+def _foreign_block_crossing(points: Sequence[Sequence[float]], ends: Sequence[Sequence[float]]) -> float:
+    """折线在「别人的」楼里连续走的最长一段，单位是快照像素。
+
+    跟 `_foreign_block_hit` 同一个判定（两头自己所在的楼不算），只是量长度而不是布尔：
+    OSM 里有路段本身就压在楼轮廓上（快照里那串点真从楼里过），整条作废等于把这些路全废掉。
+    短的一截（不到 `FOREIGN_CROSS_PX`）当足迹重叠放过，长的一截才是抄近道。
+    """
+    blocks = _blocks()
+    if not blocks or len(points) < 2:
+        return 0.0
+    boxes = _block_boxes()
+    own = {
+        index
+        for index, poly in enumerate(blocks)
+        for end in ends
+        if _inside(poly, float(end[0]), float(end[1]), boxes[index])
+    }
+    worst = 0.0
+    run = 0.0
+    for i in range(len(points) - 1):
+        a, b = points[i], points[i + 1]
+        ax, ay = float(a[0]), float(a[1])
+        span = math.hypot(float(b[0]) - ax, float(b[1]) - ay)
+        steps = max(1, int(span / 6.0))
+        step_len = span / steps if steps else 0.0
+        for s in range(steps + 1):
+            t = s / steps
+            x = ax + (float(b[0]) - ax) * t
+            y = ay + (float(b[1]) - ay) * t
+            inside = any(
+                index not in own and _inside(poly, x, y, boxes[index])
+                for index, poly in enumerate(blocks)
+            )
+            if inside:
+                run += step_len
+                worst = max(worst, run)
+            else:
+                run = 0.0
+    return worst
+
+
+def _repair_leg(
+    points: Sequence[Sequence[float]],
+    ends: Sequence[Sequence[float]],
+    grid: dict[str, Any] | None = None,
+) -> list[tuple[float, float]] | None:
+    """路网折线里春了别人家的楼时，只修那几截。
+
+    OSM 路网的相邻节点能隔上百米，连成折线时那条弦常常从旁边的楼里切过去（实测从
+    图文信息楼到立功楼有一截 35 米的弦穿过一栋楼）。以前整条好路就此作废、退回格子
+    A*，用户看到的是绕一大圈的线（4 号楼→博雅居 43 米直线走出 351 米）。这里把穿楼的
+    那一截换成格子 A*，其余原样保留；修不动才给 None。
+    """
+    if len(points) < 2:
+        return None
+    grid = grid or _grid()
+    if not grid:
+        return None
+    out: list[tuple[float, float]] = [(float(points[0][0]), float(points[0][1]))]
+    for a, b in zip(points, points[1:]):
+        pa = (float(a[0]), float(a[1]))
+        pb = (float(b[0]), float(b[1]))
+        if not _foreign_block_hit([pa, pb], ends):
+            out.append(pb)
+            continue
+        start = _free_near(grid, int((pa[0] - grid["x0"]) / CELL), int((pa[1] - grid["y0"]) / CELL))
+        goal = _free_near(grid, int((pb[0] - grid["x0"]) / CELL), int((pb[1] - grid["y0"]) / CELL))
+        if start is None or goal is None:
+            return None
+        cells = _grid_leg(start, goal, grid)
+        if cells is None:
+            return None
+        out.extend(cells)
+        out.append(pb)
     return out
 
 
@@ -822,20 +958,31 @@ def road_line(
                     # 但绕出来的线自己也得是干净的——「直线不好」不是「随便收下」的理由。
                     straight_bad = _leg_hits_building([here, there], blocks)
                     head, tail = _stub_skips(walk)
-                    if not (
-                        straight_bad or crow <= 1.0 or _polyline_length(walk) <= crow * MAX_DETOUR
-                    ) or _leg_hits_building(walk, blocks, skip_head=head, skip_tail=tail):
+                    limit = crow * (GRID_ESCAPE_DETOUR if straight_bad else MAX_DETOUR)
+                    if (crow > 1.0 and _polyline_length(walk) > limit) or _leg_hits_building(
+                        walk, blocks, skip_head=head, skip_tail=tail
+                    ):
                         walk = None
         # 路网是地图上真有的路，但快照里有些路段本身就压在楼轮廓上：整段拿「不穿楼」去卡，
         # 能用的路网也会被退成格子 A* 摸出来的绕楼线。所以只挡「从别人的楼里穿过去」——
         # 两头自己那栋楼不算（楼心就是 POI，出门必然穿自家楼）。
         graph = _graph_leg(here, there, crow)
-        if graph is not None and _foreign_block_hit(graph, (here, there)):
-            graph = None
+        if graph is not None and _foreign_block_crossing(graph, (here, there)) > FOREIGN_CROSS_PX:
+            # 路网折线自己抄了近道：先试着只修那一截，修不动才整条退掉。
+            graph = _repair_leg(graph, (here, there), grid)
+            if graph is not None and _foreign_block_crossing(graph, (here, there)) > FOREIGN_CROSS_PX:
+                graph = None
         if graph is not None:
             graph_len = _polyline_length(graph)
             if walk is None or graph_len <= _polyline_length(walk) * GRAPH_PREFER:
                 leg, mode = graph, "graph"
+        # 路网那条自己还压着别人的楼/水面、格子那条又是干净的时候，换格子这条：
+        # `FOREIGN_CROSS_PX` 是原谅「路网本身压在楼轮廓上」的足迹重叠，不是允许把水塘切开
+        # （实测博雅居→立功楼沿路网走，33 像素切进 block 34 的水面，最后一条穿水的线照发）。
+        # 两条都脏时不换：路网至少是地图上真有的路。
+        if mode == "graph" and walk is not None:
+            if _foreign_block_hit(leg, (here, there)) and not _foreign_block_hit(walk, (here, there)):
+                leg, mode = walk, "grid"
         if leg is None and walk is not None:
             leg, mode = walk, "grid"
         if detail is not None:
@@ -885,6 +1032,12 @@ def road_line(
                 if not cleaned or math.hypot(got[0] - cleaned[-1][0], got[1] - cleaned[-1][1]) >= 2.0:
                     cleaned.append(got)
             cleaned[-1] = [round(pts[-1][0], 1), round(pts[-1][1], 1)]
+        else:
+            # 两样都脏：只把穿楼那几截换成格子 A*，其余原样保留（`_repair_leg` 是路网那条腿
+            # 早就在用的同一把工具）。修不动才维持原样——丑可以，假装干净不行。
+            repaired = _repair_leg(cleaned, ends, grid)
+            if repaired is not None and not _foreign_block_hit(repaired, ends):
+                cleaned = [[round(p[0], 1), round(p[1], 1)] for p in repaired]
     return cleaned
 
 
