@@ -1,0 +1,25 @@
+# 镜像里只要跑服务需要的东西：代码、前端静态资源、依赖清单。
+# 数据、日志、虚拟环境、打包产物、测试与文档一律不进，避免把本机状态和几百 MB 一起拷进去。
+.venv/
+data/
+logs/
+release/
+packaging/dist/
+packaging/build/
+nh-tmp/
+zz-probe2/
+zz2dir/
+__pycache__/
+**/__pycache__/
+*.pyc
+tests/
+docs/
+android/
+miniprogram/
+assets/
+.github/
+.reports/
+*.log
+.env
+.env.*
+llm.key

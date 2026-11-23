@@ -1,0 +1,28 @@
+# 云主机上跑群务台：`docker compose up -d` 一条命令。
+# 令牌是必填项：没在 .env 里给 NOTICEHUB_WEB_TOKEN，compose 会直接拒绝启动，
+# 免得把没有门锁的服务挂到公网上。生成一个：
+#   echo "NOTICEHUB_WEB_TOKEN=$(openssl rand -hex 16)" >> .env
+services:
+  noticehub:
+    build: .
+    image: notice-hub:local
+    container_name: noticehub
+    restart: unless-stopped
+    ports:
+      - "${NOTICEHUB_WEB_PORT:-8766}:8766"
+    environment:
+      TZ: ${TZ:-Asia/Shanghai}
+      NOTICEHUB_WEB_HOST: 0.0.0.0
+      NOTICEHUB_WEB_PORT: "8766"
+      NOTICEHUB_WEB_TOKEN: ${NOTICEHUB_WEB_TOKEN:?请在 .env 里给 NOTICEHUB_WEB_TOKEN，见本文件开头}
+      # 对外地址：自己给了域名或反代就填它，日历订阅地址是 <这里>/calendar.ics；
+      # 留空则用公网通道当场给出的地址。
+      NOTICEHUB_WEB_BASE_URL: ${NOTICEHUB_WEB_BASE_URL:-}
+      # 模型是可选的：不给 key 也能跑，对话走本地规则（能查、能提、能改，行程和附近都真算）。
+      NOTICEHUB_LLM_API_KEY: ${NOTICEHUB_LLM_API_KEY:-}
+      NOTICEHUB_LLM_ENDPOINT: ${NOTICEHUB_LLM_ENDPOINT:-}
+      NOTICEHUB_LLM_MODEL: ${NOTICEHUB_LLM_MODEL:-}
+      NOTICEHUB_TUNNEL_PROVIDER: ${NOTICEHUB_TUNNEL_PROVIDER:-cloudflare}
+    volumes:
+      - ./data:/app/data
+      - ./logs:/app/logs
