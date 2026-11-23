@@ -1,0 +1,354 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>Noticehub-Agent 待办助手 · 项目计划书（智能体创新大赛）</title>
+<style>
+  @page { size: A4; margin: 17mm 16mm 15mm; }
+  @page :first { margin: 0; }
+  * { box-sizing: border-box; }
+  html { -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+  body {
+    margin: 0;
+    font-family: "Songti SC", "SimSun", "Source Han Serif SC", serif;
+    font-size: 10.5pt;
+    line-height: 1.72;
+    color: #23231C;
+    background: #fff;
+  }
+  h1, h2, h3, .sans { font-family: "Microsoft YaHei", "PingFang SC", sans-serif; }
+  h1 { font-size: 20pt; margin: 0 0 4mm; letter-spacing: .02em; }
+  h2 {
+    font-size: 13pt; margin: 9mm 0 3mm; padding-bottom: 1.6mm;
+    border-bottom: 1px solid rgba(58,58,40,.28);
+    page-break-after: avoid;
+  }
+  h2 .num { color: #5C6B44; margin-right: 3mm; font-variant-numeric: tabular-nums; }
+  h3 { font-size: 11pt; margin: 5mm 0 1.5mm; color: #3A3A28; page-break-after: avoid; }
+  p { margin: 0 0 2.4mm; text-align: justify; }
+  ul, ol { margin: 0 0 2.6mm; padding-left: 5.2mm; }
+  li { margin-bottom: 1.2mm; }
+  table { width: 100%; border-collapse: collapse; margin: 2mm 0 3.4mm; font-size: 9.5pt; }
+  th, td { border-bottom: 1px solid rgba(58,58,40,.18); padding: 1.6mm 2mm; text-align: left; vertical-align: top; }
+  th { font-family: "Microsoft YaHei", sans-serif; font-weight: 600; font-size: 9pt; color: #4E4B3A; border-bottom-color: rgba(58,58,40,.4); }
+  td.num, th.num { font-variant-numeric: tabular-nums; white-space: nowrap; }
+  code, .mono { font-family: Consolas, "Cascadia Mono", monospace; font-size: 9pt; background: rgba(58,58,40,.05); padding: 0 1px; }
+  .cover {
+    height: 297mm; padding: 62mm 22mm 22mm; background: #F4EFE3; color: #3A3A28;
+    display: flex; flex-direction: column; page-break-after: always;
+  }
+  .cover .kicker { font-family: "Microsoft YaHei", sans-serif; font-size: 9.5pt; letter-spacing: .32em; color: #7B8B5E; }
+  .cover h1 { font-size: 34pt; margin: 6mm 0 3mm; letter-spacing: .04em; }
+  .cover .sub { font-family: "Microsoft YaHei", sans-serif; font-size: 13pt; color: #4E4B3A; }
+  .cover .mark { display: block; width: 17mm; height: 17mm; margin: 0 0 4mm; }
+.cover .rule { width: 26mm; height: 2px; background: #7B8B5E; margin: 8mm 0; }
+  .cover .meta { margin-top: auto; font-family: "Microsoft YaHei", sans-serif; font-size: 10pt; line-height: 2.1; color: #4E4B3A; }
+  .cover .meta b { color: #23231C; font-weight: 600; }
+  .lead { font-size: 11pt; color: #3A3A28; }
+  .note { font-size: 9pt; color: #4E4B3A; border-left: 2px solid #C4B393; padding-left: 3mm; margin: 2mm 0 3mm; }
+  .tight li { margin-bottom: .6mm; }
+  .tight { page-break-inside: avoid; }
+  .kv { font-family: "Microsoft YaHei", sans-serif; font-size: 9.5pt; color: #4E4B3A; }
+  .pagebreak { page-break-before: always; }
+  .avoid { page-break-inside: avoid; }
+tr { page-break-inside: avoid; }
+  figure.dg { margin: 3mm 0 3.4mm; page-break-inside: avoid; font-family: "Microsoft YaHei", "PingFang SC", sans-serif; font-size: 8.3pt; line-height: 1.42; }
+  .dg-stage { display: flex; border: 1px solid rgba(58,58,40,.38); border-radius: 2px; }
+  .dg-k { flex: 0 0 27mm; padding: 1.1mm 2mm; background: #F4EFE3; border-right: 1px solid rgba(58,58,40,.22); font-weight: 600; color: #3A3A28; }
+  .dg-k em { display: block; font-style: normal; font-weight: 400; font-size: 7.4pt; color: #7B8B5E; letter-spacing: .04em; }
+  .dg-c { flex: 1; padding: 1.1mm 2.4mm; color: #2B2B22; }
+  .dg-c code { font-size: 8pt; background: rgba(58,58,40,.07); }
+  .dg-flow { padding: .45mm 0 .45mm 12mm; color: #7B8B5E; font-size: 8pt; line-height: 1.2; }
+  .dg-flow .arrow { font-size: 10pt; margin-right: 1.6mm; }
+  .dg-tag { display: inline-block; margin-left: 1.2mm; padding: 0 1.2mm; border: 1px dashed #7B8B5E; border-radius: 2px; color: #5C6B44; font-size: 7.4pt; }
+  .dg-legend { margin-top: 1.8mm; font-size: 7.8pt; color: #4E4B3A; }
+</style>
+</head>
+<body>
+
+<section class="cover">
+  <div class="kicker">智能体创新大赛 · 初赛提交材料</div>
+  <svg class="mark" viewBox="0 0 64 64" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Noticehub-Agent">
+    <rect x="1" y="1" width="62" height="62" rx="15" fill="#5C6B44"/>
+    <rect x="1.5" y="1.5" width="61" height="61" rx="14.5" fill="none" stroke="#F4EFE3" stroke-opacity=".22"/>
+    <path d="M19 45V19L45 45V19" fill="none" stroke="#F7F2E4" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"/>
+    <circle cx="19" cy="45" r="4" fill="#5C6B44" stroke="#F7F2E4" stroke-width="2.4"/>
+    <circle cx="45" cy="19" r="2.9" fill="#F7F2E4"/>
+  </svg>
+  <h1>Noticehub-Agent</h1>
+  <div class="sub">多渠道集成 · 一站式个人信息终端智能体</div>
+  <div class="rule"></div>
+  <div class="kv">赛道二 · 工具调度与自主任务</div>
+  <div class="meta">
+    <div>作品名称：<b>Noticehub-Agent 待办助手</b>（仓库 notice-hub，早前的名字是群务台）</div>
+    <div>参赛赛道：<b>赛道二　工具调度与自主任务</b></div>
+    <div>队伍：<b>2 人</b>　队长：何恺韬　队员：樊旭洋</div>
+    <div>所在学院：<b>计算机与人工智能学院</b>　专业班级：计算机261</div>
+    <div>提交类型：<b>项目计划书</b></div>
+    <div>日期：2026 年 11 月</div>
+  </div>
+</section>
+
+<h2><span class="num">一</span>项目概述</h2>
+
+<h3>1.1 这次做的是什么</h3>
+<p class="lead">Noticehub-Agent（早前的名字是群务台）原先是一个群通知聚合工具：把几十个群里的通知收敛进同一张待办表，不必再逐群回溯。这次改造的重点不在界面，而在「先做什么、什么时候出门」。它现在每天排出一份行程：把待办按楼的位置和课表时间分组，算出今天要走几趟、每趟先去哪后去哪、几点出发、路上花多久，装不下的明确说明并给出替代方案。</p>
+<p>用户只需要往池子里放事——群里转发过来的、自己随口说的、截图里的——排的事情交给程序。这套把消息消化成行程的内核，我们叫它 <b>Digester</b>；它是什么样的一条链、边界画在哪，第二章第一节拆开讲。</p>
+
+<h3>1.2 用户与场景</h3>
+<p>通常适用于事务繁多、来源分散、难以统一处理的人群：一天里要接十几条通知、跑三四个固定地点，而这些事又散在不同的群和不同的入口里。学生骨干与班委、实验室与项目组助理、行政与后勤的一线人员、同时兼顾多门课与多个组织的人，都落在这一范围里——共同点不是身份，而是「事多、来源杂、时间被课表或班表切碎」。以下取一位在校本科生骨干的一天作为具体场景：上午满课，中午在食堂刷到两条新通知，下午 15:40 在立德楼结课，之后到晚饭前大概两小时空档。这段时间里他要找同学在立德楼 512 拿材料、把班会材料送到立行楼 302、去武进楼 B203 交物理实验报告、到图书馆还书，回宿舍前还想取一趟生活用品。这些点散在教学区与生活区两头，楼与楼之间步行十分钟起，来回跑三趟会把空档用完。</p>
+<p>常见做法是把群消息截图存进相册，或记在手机备忘录里，临出门前翻一遍，凭记忆决定顺序。结果通常是当天只办掉距离最近的两件，其余顺延到下周；若遇上营业时间不符，还会出现一次无效往返。</p>
+
+<h3>1.3 三个能力</h3>
+<ul>
+  <li><b>收得进来</b>：群聊消息经协议端上报落库——QQ 走 OneBot、微信群走自己的接入、钉钉与学习通各有一条线——文本里抽出地点和截止，进同一个待办池。没写地点的先留白，单列一处等人补一个字。</li>
+  <li><b>排得出来</b>：读课表算今天剩下的整段空档，按楼分组，组内按距离最近邻排序，按截止时间和营业窗口校验。结果是一到三趟，每趟带出发时间和逐站到达时间。</li>
+  <li><b>办得掉</b>：出门后每站勾一下销账；没办成的回到池子。对话里说话就能改——加一件、改期、把某件标成已办。</li>
+</ul>
+<p>看得见的部分有两块。自绘的校园地图同时给 2D 和 3D 两种视图，切视图不重算行程；3D 里路线是一道立体弧带，楼有高度，弧从楼上跨过去，能切「绕楼」「直线」两种走法。地图挂在侧栏，可以展开也可以收成一条扁带；390 宽的手机上工具栏和图例重排，按钮缩到两行。右侧月历是一块能折起来的面板，折起只留标题栏，有事项的日期格画圆点、一格最多三个，点日期看当天全部事项和截止时刻。</p>
+
+<h3>1.4 与同类做法的差别</h3><table class="avoid">
+  <thead><tr><th style="width:26%">对比对象</th><th>它的做法</th><th style="width:34%">Noticehub-Agent 的做法</th></tr></thead>
+  <tr><td>群消息机器人</td><td>关键词提醒，把消息再发一遍</td><td>消息落成带地点和截止的事项，参与排程</td></tr>
+  <tr><td>待办清单 App</td><td>按截止或手动排序，不管人在哪</td><td>以「一趟出门」为单位，距离和时间窗是硬约束</td></tr>
+  <tr><td>课程表 App</td><td>只显示课，不接管课后的事</td><td>课表是排程的边界：只在最后一节课之后安排出门</td></tr>
+  <tr><td>通用大模型问答</td><td>问一次答一次，答案不留、不改数据</td><td>对话只是入口，结果落到行程表和数据库；模型挂了行程照排</td></tr>
+</table>
+<p>智能体不是挂在产品旁边的一个聊天框，而是这台机器的入口。一句话进来，它在产品里做的每件事，用的都是页面上那一套东西：</p>
+<table>
+  <thead><tr><th style="width:15%">集成点</th><th style="width:30%">对话里发生什么</th><th style="width:24%">界面那边同一件事</th><th>同源的位置</th></tr></thead>
+  <tr><td><b>同一批函数</b></td><td>工具直接调应用层：<code>plan_day</code>、<code>plan_route</code>、<code>poi_near</code>、改期待办……</td><td>行程卡上的站序与米数由同一个 <code>plan_day</code> 算出</td><td class="mono">agent_chat.py:25 从 route_tools 引入；agent_plan.py:168 调 trips.plan_day()</td></tr>
+  <tr><td><b>一份数据</b></td><td>提事、改期、完成、置顶、删除，都直接落库</td><td>待办表、地图、月历、浮球角标、「今况」那句话跟着一起变</td><td class="mono">application/tasks.py、infrastructure/sqlite/store.py；今况由 agent_brief.py 从待办算</td></tr>
+  <tr><td><b>一个入口到底</b></td><td>从「收下这件事」到「今天怎么走」都能用话问：认地点、看附近、比顺序、查课表、记住习惯</td><td>这些能力在界面上各有按钮，在对话里不用去找</td><td class="mono">agent_chat.py 工具白名单与参数表；_run_call() 在服务端分发</td></tr>
+  <tr><td><b>同一套状态</b></td><td>改完一件事，今天的行程当轮重排，返回的米数就是页面上的米数</td><td>刷新后还在：对话与页面读同一个数据库文件</td><td class="mono">单文件 digest.sqlite3；agent_plan.py 与页面共用 plan_day()</td></tr>
+  <tr><td><b>可换可拔的模型层</b></td><td>云端与本机量化模型随时切换；模型那边断线，对话自动换本机规则接着说</td><td>页面不受影响，行程与地图照常渲染</td><td class="mono">agent_chat.py _ask() → _local_fallback()；_no_model_turn()</td></tr>
+</table>
+<p>它能改真实数据，所以入口上有边界，一句话说完：模型只能说「调哪件工具、传什么参数」，执行在服务端，工具名与参数逐项校验；提示词注入按结构化协议挡——模型回的是 <code>{"say": … "calls": […]}</code>，正文只走展示，执行按 calls 逐项校验。决策链怎么走完四步（想、调、看结果、再说）在 2.5 里连着协议贴出来。</p>
+
+<h3>1.5 输入条件与预期输出</h3>
+<table class="avoid">
+  <thead><tr><th style="width:26%">项</th><th>内容</th></tr></thead>
+  <tr><td>输入条件</td><td>群聊里的通知文本（QQ 群经 OneBot 上报、微信群、钉钉、学习通）、用户口语一句话（提事 / 查事 / 改事）、一份课表、一份校园点位表（楼名、别名、坐标、营业时间）。课表可以贴文字，也可以选一张截图让本机多模态模型读。</td></tr>
+  <tr><td>预期输出</td><td>三样东西同时给：①「今天几趟」——每趟的出发时间、逐站顺序与到达时间、走路合计、装不下时的替代建议；②待办表的变化——新建 / 改期 / 完成落在库里，刷新后还在；③「它做了什么」——读了几件待办和几节课、这一跳的判断、每个工具的参数与结果。</td></tr>
+  <tr><td>再往前一步</td><td>现版本已打通「收消息 → 排今天 → 手机上可看」这条主链。往下三件事都不需要改架构：①导航级增强，接入实时路况与公交接驳，并按校历跳过节假日；②多人协同，一次通知即可为整组人生成待办，完成状态各自勾销、汇总可见；③多端多渠，邮件、企业微信与短信进入同一条处理管线，日程一键写入系统日历。地图层同样预留了替换底图的接口（高德、百度、OSM 三档；前两档需要密钥，OSM 不需要）。</td></tr>
+</table>
+
+<h2><span class="num">二</span>技术方案</h2>
+<h3>2.1 Digester：把消息消化成脚步</h3>
+<p class="lead">Noticehub-Agent 的技术内核叫 <b>Digester</b>。它吞进去的是几十个群里各行其是的聊天记录，排出来的是今天走得完的几趟路。整条链七段，段与段之间只交接三种形状的数据——<i>消息</i>、<i>事项</i>、<i>行程</i>——所以每一段都能单独跑、单独测，也能单独换掉。</p>
+<figure class="dg">
+  <div class="dg-stage"><div class="dg-k">① 采集<em>ingest</em></div><div class="dg-c">QQ 群（OneBot 上报 + NapCat 协议端）、微信群、钉钉、学习通、截图与文件——全部走本机进程，不经第三方服务器</div></div>
+  <div class="dg-flow"><span class="arrow">↓</span>原始消息</div>
+  <div class="dg-stage"><div class="dg-k">② 归一<em>normalize</em></div><div class="dg-c">统一成 <code>Message</code>（群、发言人、时刻、正文）；编码探测、HTML 转纯文本、时区与时间戳归一</div></div>
+  <div class="dg-flow"><span class="arrow">↓</span>一条消息</div>
+  <div class="dg-stage"><div class="dg-k">③ 判相关<em>eligibility</em></div><div class="dg-c">指令式通知，还是寒暄问句——只留「要人去做一件事」的那条，聊天中的寒暄不进入待办池</div></div>
+  <div class="dg-flow"><span class="arrow">↓</span>该办的事</div>
+  <div class="dg-stage"><div class="dg-k">④ 抽要素<em>extract</em></div><div class="dg-c">中文时间→截止（明天、周四下午三点、本周五前）；楼名加别名→地点（27 个点位）；相似度 0.88→同一条通知并进同一张单<span class="dg-tag">模型可插：把摘要写顺</span></div></div>
+  <div class="dg-flow"><span class="arrow">↓</span>事项</div>
+  <div class="dg-stage"><div class="dg-k">⑤ 成单<em>store</em></div><div class="dg-c">事项 + 状态机（待办 / 完成 / 忽略 / 过期）+ SQLite 单文件；重复的通知合并进同一张单，截止刷新成最新一条</div></div>
+  <div class="dg-flow"><span class="arrow">↓</span>今天要做的事</div>
+  <div class="dg-stage"><div class="dg-k">⑥ 排布<em>plan</em></div><div class="dg-c">用课表挖出时间窗 → 按片区分组 → 组内最近邻 → 逐站累加步行与停留 → 截止与营业窗口校验 → 装不下明说</div></div>
+  <div class="dg-flow"><span class="arrow">↓</span>几趟、几点出门</div>
+  <div class="dg-stage"><div class="dg-k">⑦ 交付<em>deliver</em></div><div class="dg-c">行程卡（每站为什么顺路）、2D / 3D 地图、月历、对话入口<span class="dg-tag">模型可插：口语 → say + calls</span></div></div>
+  <div class="dg-legend">实线框＝确定性代码：纯函数、可单测、同输入同输出。虚线标签＝模型层：可拔，拔掉流水线照跑，只是摘要朴素些、对话入口退成本地规则。</div>
+</figure>
+<p>这条链上有三处是刻意这么切的。</p>
+<p><b>一、确定性做主干。</b>认地点、抠时间窗、排顺序、算装不装得下，全是纯函数：同样的输入跑两遍出完全一样的结果，每一段都有用例盯着。需要「可核验」的部分正落在这一段：每个数字都能沿一行代码回溯到一个函数，而不依赖模型的自由生成。</p>
+<p><b>二、模型在边上。</b>模型承担两项职责：把口语读成意图，把摘要写顺。它被要求回一段 JSON（<code>{"say": … "calls": […]}</code>），服务端拆开、校验、再执行；模型只能「要求调什么」，真执行在代码里。接口报错、超时或未配置密钥时，统一降级到本地规则：行程照排、地图照画，对话侧切换为本机规则引擎并标注原因。</p>
+<p><b>三、每个对外数字都有出处。</b>计划书里的用例数、代码行数、行程米数，由 <code>tools/gen_facts.py</code> 从代码里量出来写进 <code>docs/contest/facts.json</code>，再由 <code>tests/test_docs_facts.py</code> 对着比；改了代码不改数字，门禁会红。这一条是留给评委的：不信我们写的数，跑那两条命令。</p>
+
+<h3>2.2 分层与依赖</h3>
+<p>单进程 Python 程序，本地运行，数据落 SQLite 单文件（<code>digest.sqlite3</code>）。上面那条链按职责落成四层：</p>
+<table class="avoid">
+  <thead><tr><th style="width:17%">层</th><th style="width:40%">负责什么</th><th>代表文件</th></tr></thead>
+  <tr><td>接入层</td><td>接 QQ 协议端上报、探测与启停、写配置</td><td class="mono">noticehub/adapters/receiver.py、napcat_admin.py</td></tr>
+  <tr><td>领域层</td><td>事项模型、状态流转、去重合并、截止推算</td><td class="mono">noticehub/domain/</td></tr>
+  <tr><td>应用层</td><td>行程排程、校园地点与课表、智能体对话、说明生成</td><td class="mono">application/trips.py、campus.py、agent_plan.py、agent_chat.py</td></tr>
+  <tr><td>界面层</td><td>网页界面、等距校园图、对话卡片</td><td class="mono">web_static/page.html、web_static/js/trip.js</td></tr>
+</table>
+<p>界面是原生 HTML/CSS/JS，没有前端框架，也没有打包步骤；后端用标准库的 HTTP 服务。整个产品不带前端构建链，装完即用。</p>
+
+<h3>2.3 技术栈</h3>
+<p>选型原则只有一条：能少一层就少一层。产品自带 Python 运行时，不需要 Node 构建链，不需要包管理器，断网也能完整跑。</p>
+<table class="avoid">
+  <thead><tr><th style="width:16%">位置</th><th style="width:30%">用了什么</th><th>为什么是它</th></tr></thead>
+  <tr><td>语言与运行时</td><td>Python 3.14（虚拟环境），打包后是自带运行时的独立 exe</td><td>标准库就够：HTTP 服务、SQLite、JSON、正则、并发、zip 全在里面</td></tr>
+  <tr><td>Web 服务</td><td>标准库 <code>ThreadingHTTPServer</code> + 手写路由表，<b>92 条</b> <code>/api</code>（GET 51 / POST 43）</td><td>不引 Flask/Django：一个本地单用户服务，框架只会多一层依赖和一条要交代的攻击面</td></tr>
+  <tr><td>存储</td><td>SQLite 单文件 <code>digest.sqlite3</code>（标准库 <code>sqlite3</code>）</td><td>一个文件可备份、可搬、可离线；不装数据库服务</td></tr>
+  <tr><td>前端</td><td>原生 HTML/CSS/ES5+ JS，无框架无构建：<code>page.html</code> 600,836 字节 + 12 个手写 js 共 8,637 行</td><td>手机端要的是首屏快和离线可用；构建链一上，改一行要等一遍编译</td></tr>
+  <tr><td>三维地图</td><td>three.js（min 版 670 KB 随包内置）</td><td>等距白模、立体弧带路线；本地内置，断网也能看图</td></tr>
+  <tr><td>在线底图</td><td>Leaflet 1.9.4（unpkg 动态加载，只挂在「OSM 瓦片」这一档）</td><td>默认自绘不联网；想换真底图时才去取，不填也完整可用</td></tr>
+  <tr><td>离线外壳</td><td>Service Worker（壳缓存 v8）+ <code>webmanifest</code></td><td>加到桌面后全屏进、断网能开壳；只缓存页面壳，个人数据不进 Cache Storage</td></tr>
+  <tr><td>模型接入</td><td>OpenAI 兼容 HTTP：云端 key / 本机 Ollama / CodeBuddy CLI 三选一</td><td>同一层协议三个后端，换模型不改代码；本机模型零调用成本、数据不出机器</td></tr>
+  <tr><td>协议接入</td><td>OneBot（NapCat 协议端）、微信本地库、钉钉、学习通</td><td>全部本机进程，不租服务器、不用公网回调</td></tr>
+  <tr><td>测试</td><td><code>unittest</code> 分模块跑；Playwright 驱动本机 Edge 跑浏览器级用例；node 跑 PWA 用例</td><td>浏览器用例用系统已装的 Edge，不下载浏览器；界面行为（遮挡、折行、点击命中）有真浏览器盯着</td></tr>
+  <tr><td>分发</td><td>PyInstaller 双 spec（启动器 + 主程序）→ 离线演示包 zip</td><td>评委机器上不用装 Python，解压双击就起</td></tr>
+</table>
+
+<h3>2.4 功能清单</h3>
+<table class="avoid">
+  <thead><tr><th style="width:30%">功能</th><th>说明</th></tr></thead>
+  <tr><td>群通知聚合</td><td>接收上报、落库、按群归类；重复通知合并到同一张单，截止跟着最新一条走</td></tr>
+  <tr><td>待办池</td><td>新建、改标题、改期、置顶、标紧急、完成、忽略、删除；删除与清空已完成要二次确认</td></tr>
+  <tr><td>今天几趟</td><td>左侧校园等距图，右侧两到三趟行程卡；每站带到达时间、楼名房间、留几分钟、为什么顺路</td></tr>
+  <tr><td>课表</td><td>粘贴文本或选一张截图，都解析成结构化课表（周一 08:00-09:40 高等数学 立德楼302），坏行原样回显让人改；截图只出草稿，核对后点保存才落盘</td></tr>
+  <tr><td>常做的事</td><td>食堂吃饭、取生活用品这类固定差事，存成一条，一键插进今天</td></tr>
+  <tr><td>对话</td><td>一句话提事、查事、改事；回复下面可展开「它做了什么」</td></tr>
+  <tr><td>手机端</td><td>390px 单列布局，可加到主屏幕（PWA），弱网与断网有提示与重试</td></tr>
+</table>
+
+<h3>2.5 智能体调度：模型与工具</h3>
+<p>模型接 OpenAI 兼容接口：云端只要一把钥匙加三个环境变量（端点、模型名、钥匙），没有钥匙时可切本机 Ollama 跑量化模型，演示版按有没有 <code>demo\llm.key</code> 自己选。产品不使用各家互不兼容的 tool-calling 字段，而是要求模型在正文里回一段 JSON：</p>
+<p class="mono" style="margin-left:4mm">{"say": "一句中文", "calls": [{"name": "create", "summary": "…", "deadline": "明天下午"}]}</p>
+<p>服务端解析后执行，把执行结果作为一条消息回喂模型，最多两跳。当前开放的工具十五个：会写数据的十二个（新建、改标题、改期、改状态、置顶、标紧急、清空已完成、改某件事在哪栋楼、标「我现在在哪」、常做事项、记住一句话、忘掉某条），另有三个只读工具（看今天怎么排、看路线、看附近）。</p>
+<p><b>决策链走四步，每一步都看得见。</b>一句话进来先做<b>意图识别</b>（提事、查事还是改事），再<b>计划</b>（这一跳调哪几件工具、参数填什么），然后<b>工具调用</b>（模型提要求，执行落在服务端），最后<b>结果回流</b>（工具的返回值回喂模型，最多两跳，再写答案）。对话的门是 <code>/api/agent/chat</code>，流式是同路径的 <code>/api/agent/chat/stream</code>；行程与地点由 <code>/api/agent/plan</code> 现算。这条链在页面上不是黑盒：回复下面那块「它做了什么」按「读 → 想 → 调」逐条摊开（读了 5 件待办、今天 3 节课、最后一节 15:40 下课；这一跳打算干什么；调了哪件工具、参数是什么、结果成没成），行程卡底部再把排程依据写成一句话。</p>
+<table class="avoid">
+  <thead><tr><th style="width:24%">工具</th><th style="width:26%">参数</th><th>作用</th></tr></thead>
+  <tr><td class="mono">create</td><td class="mono">summary, deadline</td><td>新建事项，截止没有钟点时按上午 09:00 / 下午 15:00 / 晚上 20:00 兜底</td></tr>
+  <tr><td class="mono">rename</td><td class="mono">task_id, summary</td><td>改标题</td></tr>
+  <tr><td class="mono">reschedule</td><td class="mono">task_id, deadline</td><td>改截止</td></tr>
+  <tr><td class="mono">act</td><td class="mono">task_id, action</td><td>完成 / 确认 / 忽略 / 恢复 / 稍后 / 删除</td></tr>
+  <tr><td class="mono">pin / urgent</td><td class="mono">task_id</td><td>置顶、标紧急</td></tr>
+  <tr><td class="mono">clear_finished</td><td class="mono">—</td><td>清空已完成，需再确认一次</td></tr>
+  <tr><td class="mono">set_place / here</td><td class="mono">task_id 或 title + place；place</td><td>改某件事在哪栋楼，地点不进 summary；记下我现在在哪栋楼，起点随之改、排程立刻重算</td></tr>
+  <tr><td class="mono">routine / remember / forget</td><td class="mono">title+place；text+kind；text 或 id</td><td>常做事项（「每周三下午组会」这类固定要办的）、长期记住的一句话、忘掉某条；不进待办池</td></tr>
+  <tr><td class="mono">day_plan / plan_route / poi_near</td><td class="mono">—；points+start；place+radius_m</td><td>只读三件：今天的行程、多点最优顺序、附近还有什么没办。都不改待办，失败也不写库</td></tr>
+</table>
+<p>模型轮流失效时的处理：<b>正文不是 JSON</b> 就当闲聊回一句，不动数据；<b>该调用没调用</b>，服务端补一跳，在消息里明说「上一次没调用工具」，让模型改；<b>接口报错</b>不退回页面写死的固定说法（否则同一句话会改两遍），直接把错误原因说给用户。</p>
+<p><b>模型与代码怎么分工。</b>模型做两件事：听懂这句话要干什么、从工具表里挑一件并把参数填对。排程、认地点、抠时间窗、校验装不装得下、写库，都是本项目自己的确定性代码——同一份输入永远给同一份结果，也能一条条写用例锁住。模型侧不可用时，行程照排、地图照画，对话改为本机规则引擎继续应答。这样切分的收益是明确的：要「可核验」的部分在代码里，要理解语言的部分在模型里，两边各自能替换。同一轮里同样的工具加同样的参数只执行一次，同一件事永远只落一张单。</p>
+
+<h3>2.6 关键技术</h3>
+<p><b>地点识别。</b>校园地点表内置 27 个点位，每条带名称、别名、分区、平面坐标和营业时间。匹配时按别名长度倒序，长的先试，避免短别名提前命中；无法识别时留空，由用户补录。</p>
+<p><b>时间窗。</b>把今天的课按开始结束时间在白天（08:00–19:00）里挖掉，剩下的整段空档短于 25 分钟就丢弃，因为一次出门只够走一趟。起点取今天最后一节课所在的楼——下课直接走，省掉回宿舍再出发的一次往返。</p>
+<p><b>排序与校验。</b>先按楼的分区把事项分组（同一片区一趟办完），组内用最近邻贪心排顺序，逐站累加步行时间（70 米/分钟，含进楼找教室，比纯步行保守）和停留时间（每站 10 分钟）。任何一站超出当天截止或超出窗口末，就移到「今天塞不下」并给出替代说法；如果某栋楼的关门时间早于离开时间，直接给告警「这趟可能会白跑」。</p>
+<p><b>地图。</b>底图默认自己画，离线也能用：等距投影 <code>iso(x,y)=((x-y)·cos30,(x+y)/2)</code>，楼按 x+y 升序做画家排序，画顶面和两个侧面。路线画在楼之上——挡住就看不出「顺路」这件事。楼名先到先占位，后来的名字跳过；地方不够时先让行程外的楼名，行程里那几栋始终留着。编号最后画，保证不被名字盖住。底图可换：OSM 在线瓦片不要 key（Leaflet 加载，署名 © OpenStreetMap contributors 常驻在图上），高德与百度要自己在设置里填 key，没填之前这两档是灰的、点一下会弹出填 key 的面板，注册表写在 <code>docs/wiki/map-providers.md</code>，不填就还是自绘那一档，算路与画线都不经过网络。</p>
+<p><b>3D 视图。</b>同一份坐标和路线再画一遍就是 3D：<code>js/map3d.js</code> 用 three.js 起场景，楼按坐标拉出高度，路线在 3D 里是一道立体弧带——二次贝塞尔曲线沿参数采 28 段，生成一条竖直面内的四边形带（<code>arcRibbon</code>），两头的粗细按 sin 收到零、中段最粗，视觉上呈现为一条由细到粗再收束的弧带，而非等粗管路。不用 TubeGeometry 是因为管子横截面恒等、光照一打就成了塑料。2D 与 3D 共用同一份坐标和同一套「绕楼 / 直线」走法，切视图不重算行程。</p>
+<p><b>月历面板。</b>右侧月历是一块可折起的面板：折叠靠 <code>.calendar-collapsed</code>，样式层真的把星期行和格子藏掉，标题按钮在「查看月历 / 收起月历」之间切，展开时有一段展开动画。有事项的日期格画圆点，一格最多三个，文字和「+N」进当天的详情面板，点日期格看当天全部事项和截止时刻。</p>
+<p><b>过程可见。</b>每次回复下面直接把「它做了什么」摆出来，不藏在折叠里，分三类记录：读了 N 件待办和几节课、模型这一跳的判断、每个工具的名字与参数和结果（失败的置红）。判分里要求的「中间结果可核验」就落在这里，行程卡底部还把排程依据直接写出来：「今天的课：3 节，最晚一节 15:40 下课」「起点用最后一节课的 立德楼，不用先回宿舍」。</p>
+
+<h2><span class="num">三</span>项目计划</h2>
+
+<h3>3.1 可行性</h3>
+<p>当前分支上是一套可运行的系统：<code>noticehub/</code> 94 个 Python 文件、39,490 行；<code>tests/</code> 下 103 个测试文件，用例 2728 条（全量门禁实跑口径，只报这一个数）；前端 <code>page.html</code> 600,836 字节，加 12 个手写 js 共 8,637 行。数法：按 <code>git ls-files</code> 取各路径下的文件，逐文件数物理行（含空行）。代码与用例的机器可核对版本在 <code>docs/contest/facts.json</code>（由 <code>tools/gen_facts.py</code> 生成，<code>tests/test_docs_facts.py</code> 对着它比）。演示版一键启动（<code>demo\启动演示.cmd</code>），跑起来自带 5 件待办、3 节课、1 条常做的事，直接看到两趟行程和地图。</p>
+<p>排程是纯函数：同样的输入，两次输出完全一致，有测试盯着。它不依赖网络，也不依赖模型。</p>
+
+<h3>3.2 团队分工</h3>
+<p>两个人都是<b>交叉全栈</b>：不分「前端 / 后端」，谁接到哪一段就从前端改到后端改到部署。所以分工按<b>提交落点</b>算，不按层切。</p>
+<table class="avoid">
+  <thead><tr><th style="width:13%">成员</th><th style="width:13%">角色</th><th style="width:12%">分支提交</th><th>负责内容（按提交落点）</th></tr></thead>
+  <tr><td>何恺韬（队长）</td><td>交叉全栈</td><td class="num">346</td><td>产品定位与形态；Digester 主干——采集接入、归一、判相关、抽要素、去重合并、事项状态机；排程与校验（时间窗、分组、最近邻、关门告警）；校园地点表与路网；2D / 3D 地图；网页界面与手机端；离线外壳与打包发布；用例与提交材料</td></tr>
+  <tr><td>樊旭洋</td><td>交叉全栈</td><td class="num">9</td><td>智能体壳与「今况」：今况句子的算法、<code>NOTICEHUB_AGENT_SHELL</code> 开关、今况接口、网页浮岛与浮球角标（<code>agent_brief.py</code>、<code>floatball_page.py</code>）；待办页接上对话与详情折叠（<code>agent_chat.py</code> 首版 418 行 + <code>page.html</code> 865 行）；待办页左栏布局重构；扫码登录二维码显示；多端方案文档</td></tr>
+</table>
+<p>统计口径如下：两个数均为 <code>git rev-list --count --no-merges --author=&lt;邮箱&gt; main..agent/unified-shell</code> 现数的，合计 354 个提交、229 个文件、42,801 行新增。之所以差这么多，是因为这个仓库从 2026-10-06 的第一个提交起就是一条线做到现在，樊旭洋是 11 月中旬进来的。</p>
+<p>「交叉全栈」具体长什么样，看两笔提交就明白：樊旭洋那一笔 <code>e444d0a</code> 同时动了 <code>application/agent_chat.py</code>（服务端）、<code>application/tasks.py</code> 与 <code>infrastructure/sqlite/store.py</code>（存储）、<code>web_static/page.html</code>（界面）、<code>webapp.py</code>（路由）和用例；何恺韬那一笔 <code>9c8cdf0</code> 同时改了窄窗口下的对话上限、对应用例和更新日志。没有「只写文档」或「只画图」的角色。</p>
+<p>协作方式：单一分支 <code>agent/unified-shell</code>，不并行开分支；每批改动先跑对应模块用例，再跑一轮全量门禁，<b>两次都绿才算过</b>；每次改动落一条 <code>docs/wiki/changelog.md</code>，谁改的、为什么改、验证了什么都在里面。</p>
+
+<h3>3.3 当前完成情况</h3>
+<table>
+  <thead><tr><th style="width:34%">模块</th><th style="width:16%">状态</th><th>证据</th></tr></thead>
+  <tr><td>群消息采集与落库</td><td>已在用</td><td>正式版 1.1.0 已在本人电脑上跑了数月，日常 20 余个群</td></tr>
+  <tr><td>待办池与状态流转</td><td>已在用</td><td>同上</td></tr>
+  <tr><td>行程排程（时间窗 / 分组 / 校验）</td><td>完成</td><td>106 项用例（排程 57、行程 49）覆盖认地点、课间空隙、装不下、关门告警、确定性</td></tr>
+  <tr><td>校园地点表与课表解析</td><td>完成</td><td>27 个内置点位可被数据目录里的 JSON 覆盖；坏行原样回显</td></tr>
+  <tr><td>界面集成（地图 + 行程 + 对话）</td><td>完成</td><td>1280 与 390、亮色与暗色各截图核对</td></tr>
+  <tr><td>对话与工具调用、过程可见</td><td>完成</td><td>「它做了什么」默认摊开；契约用例锁住三段结构</td></tr>
+  <tr><td>演示版（独立数据、预置数据、一键启动）</td><td>完成</td><td><code>demo/启动演示.cmd</code>，端口 8899，9 项用例</td></tr>
+  <tr><td>手机端加到主屏幕、离线壳</td><td>完成</td><td>清单、位图图标、断网浮条与重试；本机地址也能装</td></tr>
+  <tr><td>截图识别课表</td><td>完成</td><td>本机多模态模型读图，实测九节课的截图九节全对、72–90 秒；只出草稿不落盘，坏图与认不出的行都有明确回话</td></tr>
+</table>
+
+<h3>3.4 到截稿前</h3>
+<ol class="tight">
+  <li>演示视频 3–5 分钟配旁白：按 4.5 那四段走一遍（说一句话 → 看它读、想、调 → 待办和地图跟着变 → 行程结果）；另录一段异常场景——模型不可用、地点无法识别、当日容量不足——这三处均须给出明确反馈。</li>
+  <li>提交物收口：计划书 PDF、演示视频、可运行作品（离线包 + 冷装记录）按附件 1 逐项核对补齐。</li>
+  <li>冷装复验：找一台没装过 Python 的机器，解压离线包、双击启动，确认能出两趟行程、能对话、能加到手机桌面。</li>
+</ol>
+
+<h3>3.5 实测记录</h3>
+<p>下面两组均为实测：2026-11-16 在合并后的演示版上发出真实请求、读取返回并核对库内结果，每一组 5 句全部达成预期，人工干预 0 次。第一组打本机模型（Qwen3.6 35B 量化版，Ollama），平均 14 秒一句，表格在下面；第二组换云端 OpenAI 兼容接口（deepseek-flash），同样的五件事平均 4.6 秒，写在表后。</p>
+<table class="avoid">
+  <thead><tr><th style="width:30%">说的话</th><th style="width:12%">耗时</th><th>结果</th></tr></thead>
+  <tr><td>我今天还有哪些事没办</td><td class="num">14.5 秒</td><td>列出 5 件；过程只有一步「读了 5 件待办、今天的课都上完了」</td></tr>
+  <tr><td>周四下午三点去基础实验楼 B203 交物理实验报告</td><td class="num">12.9 秒</td><td>建单成功，标题保留原话里的楼名和房间，截止落在 11-19 15:00</td></tr>
+  <tr><td>把取生活用品那件事改到明天</td><td class="num">13.7 秒</td><td>认到第 5 件，改截止；过程三步：读 → 想 → 调 reschedule（参数与结果都显示出来）</td></tr>
+  <tr><td>帮我记一件：去立行楼交班会材料</td><td class="num">13.8 秒</td><td>建单成功，地点被认出来，能排进行程</td></tr>
+  <tr><td>帮我记一件：去西门的打印店取材料</td><td class="num">15.5 秒</td><td>地点认不出，照样建单，进「地点未知」一栏，不硬塞进行程</td></tr>
+</table>
+<p class="note">表里那句「基础实验楼」是当天跑的时候地点表里的楼名。之后地点表换成平面图上量出来的一版，同一栋叫「武进楼」，演示与文档都按新名字写。</p>
+<p>云端那组按最常用的五种意图各挑一句：排今天的事 3.2 秒；问取快递顺不顺路 11.9 秒（中间多调了一轮工具）；把还书挪到明天 2.8 秒；在立德楼问附近还有什么没办 2.4 秒；问今天几件、走多少路 2.6 秒。最后一句答的是当时那张行程：2 趟、5 站、1044 米、走路 16 分钟；同一份待办里把还书挪到明天再问一遍，数字跟着变成 4 站、762 米、走路 12 分钟——上一句改的东西这一句回得来，不是每轮从头猜。那两个数是按楼间直线距离算的；之后路网改成沿实际步道绕行（<code>campus_roads.py</code>），同一份种子重算是 2 趟、5 站、<b>1684 米</b>、走路 <b>26 分钟</b>，挪走还书后 4 站、1078 米、16 分钟。行程卡上现在显示的是后者，与 <code>facts.json</code> 同源。</p>
+<p style="text-align:left">异常路径均有专门用例覆盖：同一句里重复调用只执行一次（<code>test_the_same_call_is_not_run_twice_in_one_turn</code>）、模型超时返回一句话说明（<code>test_read_timeout_becomes_one_sentence</code>）、未接模型时明说降级（fallback 与断网浮条各一条）、认不出地点仍建单并单列。跑一遍 <code>tests.test_application_agent_chat</code> 是 66 项。</p>
+<p class="note">耗时含本机模型自己思考的时间；第一次说话还要等模型装进显存（约一分钟），之后每句如上。此处有一个实测问题：通用的读超时是 60 秒，第一句话正好卡在装显存那一段（实测 60.6 秒被判超时，失败），现在本机模型一律给足 90 秒；把模型从显存里卸掉再复测，冷启动第一句 59.9 秒成功、返回完整清单。第五句那个「打印店」是故意设计的：校园点位表里没有它，程序不作猜测。云端那组单次调用给 25 秒上限，超了按降级处理，不会无限等。</p>
+
+<p><b>已经在用的人。</b>GitHub 仓库 104 star、9 fork；现存 20 个 Release（v1.0.0 到 v1.1.0）附件累计下载 <b>1639 次</b>，拆开是电脑版 zip 1232、手机 APK 407，正式版 492、测试版 1147；单版最高 460 次（beta.2）、454 次（v1.0.0）。近两周仓库浏览 988 次、克隆 1192 次。另有 20 个日期版（<code>v2026.10.8</code> 到 <code>v2026.10.27</code>）当初发过 Release，本地还留着那份发版记录与 16 份发版说明，后来 Release 被删、现在按 tag 查全是 404，那批计数跟着没了——所以 1639 是下限不是上限。抖音两条演示视频 21.9 万播放、收藏 5284（1830 + 3454）。Gitee 镜像同步 17 个版本，接口与页面都不给下载次数，因此只报 GitHub 一个数。取数方式：<code>gh api repos/ExpertKT/notice-hub/releases --paginate</code> 里每个附件的 <code>download_count</code> 逐个相加，流量走 <code>traffic/views</code> 与 <code>traffic/clones</code>（GitHub 只留 14 天），逐条底表随材料一起交。下载不等于在用，也不拿没有埋点的留存率充数。</p>
+
+<h3>3.6 稳在哪儿：六种情况怎么接住</h3>
+<table class="avoid">
+  <thead><tr><th style="width:30%">情形</th><th>处理</th></tr></thead>
+  <tr><td>地点没认出来</td><td>照样建单，列进「地点未知」等人补一句；对话里一句话就能补上，补完立刻进排程</td></tr>
+  <tr><td>今天装不下</td><td>明说塞不下，给「明天上午」或「提前出发」两个替代，事情留在池子里</td></tr>
+  <tr><td>营业窗口不够</td><td>行程里带告警「某楼 20:00 关门，本趟到访可能无效」</td></tr>
+  <tr><td>模型不可用</td><td>行程照排、地图照画，对话切换为本机规则引擎继续应答，并给出原因</td></tr>
+  <tr><td>课表写错</td><td>解析不了的行原样回显，改完立刻重排</td></tr>
+  <tr><td>误删数据</td><td>删除与清空已完成要二次确认；群来源的未完成事项先忽略留档，随时能恢复</td></tr>
+</table>
+
+<h2><span class="num">四</span>来源标注与运行方式</h2>
+
+<h3>4.1 第三方与开源来源</h3>
+<p>下面这些按各自许可证使用，随安装包分发或作为外部程序调用：</p>
+<table>
+  <thead><tr><th style="width:22%">名称</th><th style="width:16%">版本</th><th style="width:22%">许可证</th><th>用途</th></tr></thead>
+  <tr><td>Python</td><td class="num">3.14.7</td><td>PSF License</td><td>运行时与标准库（HTTP 服务、SQLite、JSON、正则、并发）</td></tr>
+  <tr><td>qq-botpy</td><td class="num">1.2.1</td><td>Tencent 许可（见其仓库）</td><td>QQ 机器人 SDK</td></tr>
+  <tr><td>NapCatQQ</td><td>—</td><td>按 NapCatQQ 自身许可证</td><td>外部 QQ 协议端，独立进程、独立资料目录，由它探测与启停</td></tr>
+  <tr><td>openpyxl</td><td class="num">3.1.x</td><td>MIT</td><td>导出表格</td></tr>
+  <tr><td>Pillow</td><td class="num">12.x</td><td>见其仓库（HPND 系）</td><td>图片处理</td></tr>
+  <tr><td>pystray</td><td class="num">0.19.5</td><td>LGPLv3</td><td>托盘图标</td></tr>
+  <tr><td>pypdf / pypdfium2</td><td class="num">6.x / 5.x</td><td>BSD-3-Clause / BSD-3-Clause 与 Apache-2.0</td><td>PDF 读取与渲染</td></tr>
+  <tr><td>DeepSeek 开放平台</td><td class="num">deepseek-flash</td><td>按其服务条款调用（托管服务）</td><td>云端推理：把一句话翻成工具调用，实测一句 2.4~3.2 秒；可选，不联网就用本机 Ollama</td></tr>
+<tr><td>Ollama</td><td>—</td><td>MIT</td><td>本地模型运行时（可选，不装也能用，改走云端接口）</td></tr>
+  <tr><td>Qwen 系列模型</td><td>量化版</td><td>Apache-2.0</td><td>意图理解与参数抽取</td></tr>
+  <tr><td>three.js</td><td class="num">r160</td><td>MIT</td><td>三维校园地图渲染（<code>three.module.min.js</code> 随包内置，不联网加载）</td></tr>
+  <tr><td>PyInstaller</td><td class="num">6.22.3</td><td>GPL-2.0 附 bootloader 例外</td><td>打离线演示包（仅打包期使用，不参与运行）</td></tr>
+  <tr><td>OpenStreetMap 数据</td><td>—（2026-11 抓取）</td><td>ODbL 1.0（© OpenStreetMap contributors）</td><td>校园底图与楼栋轮廓按 z18 楼体填充重绘，不是原始瓦片</td></tr>
+</table>
+<p class="note">自研部分：采集与去重、待办状态机、行程排程、校园地点表与课表解析、等距地图渲染、对话协议与工具执行、界面与演示版。地图不依赖任何地图厂商服务。楼栋轮廓与相对坐标据 OpenStreetMap 数据重绘（© OpenStreetMap contributors，ODbL 1.0），不是原始瓦片；楼层高度为示意值。换学校只改数据目录里的 <code>campus_poi.json</code>，不改代码。</p>
+
+<h3>4.2 数据与隐私</h3>
+<p>全部数据在本地：SQLite 单文件加几个 JSON，进程退出即停，没有账号体系也没有云端同步。调用云端模型时只发待办的标题与状态，不发群号、昵称和消息原文；钥匙只存在服务端，随请求走请求头，不回传浏览器也不写日志。用本机模型时数据不出机器。</p>
+
+<h3>4.3 运行成本</h3>
+<table class="avoid">
+  <thead><tr><th style="width:22%">项</th><th>实际情况</th></tr></thead>
+  <tr><td>运行环境</td><td>一台 Windows 电脑（10/11）。演示包自带运行时，双击一个脚本就起；从源码跑要 Python 3.12 以上。都不需要数据库服务、不需要前端构建、不需要装地图 SDK。</td></tr>
+  <tr><td>模型依赖</td><td>可选。接云端 OpenAI 兼容接口只要一把钥匙，一句话实测 2.4~3.2 秒；不想联网就本机 Ollama 跑量化模型，零调用成本、数据不出机器；一句输入约 900 字符、输出不到 200 字。</td></tr>
+  <tr><td>人工干预</td><td>日常不需要：群消息自动落库、行程自动重排。人手只花在两件事上——补一句「这栋楼在哪」、改课表。</td></tr>
+</table>
+<p><b>换一所学校要改什么。</b>仅需替换数据，不涉及代码改动：<code>campus_poi.json</code> 里换成自己学校的楼（名称、别名、相对坐标、营业时间），课表贴一段文字或者选一张截图导一份。<code>campus_poi.json</code> 与课表都在数据目录里，覆盖内置值就生效。排程、校验、地图渲染都不绑定具体校区。</p>
+<p><b>往下还能做。</b>把行程分享成一张图发到群里、群通知自动抽出地点而不只是标题、多学期课表并存。这三件事都有明确落点，不需要改架构。</p>
+
+<h3>4.4 运行与部署</h3>
+<ol class="tight">
+  <li>解压后双击 <code>启动演示.cmd</code>（Windows 10/11，不用装 Python，也不用装任何运行库）。</li>
+  <li>脚本自动写好演示数据并打开浏览器：<code>http://127.0.0.1:8899/?token=demo&amp;demo=1&amp;nowiz=1</code>，关闭命令行窗口即停止。演示包里不带钥匙：自己把一行 key 写进包根目录的 <code>llm.key</code> 才有真对话，启动窗口会打印「模型：云端接口」，输入框里说话就是真模型在决定调哪个工具，一句两三秒；没放就退成固定说法并在页面上说明，行程和地图不受影响。</li>
+  <li>顶部是今天几趟：右栏上面是校园地图，下面两趟行程，每站有到达时间与理由；窗口拉窄就并成一栏。</li>
+  <li>点底部输入条跟它说话：「武进楼还有个物理报告周四要交，回宿舍前帮我把生活用品取了」。回复下面就是「它做了什么」，不用再点：读了哪几件、调了哪个工具、参数是什么、成没成。</li>
+  <li>手机：同一局域网内用手机打开地址，浏览器菜单里「添加到主屏幕」，之后从桌面图标进，全屏无地址栏。</li>
+</ol>
+
+<h3>4.5 演示脚本（对应评分四段）</h3>
+<table class="avoid">
+  <thead><tr><th style="width:22%">环节</th><th>屏幕上看到什么</th></tr></thead>
+  <tr><td>任务理解</td><td>说一句话，它把要做的事复述回来；说了地点和时间就原样保留，不自己缩写</td></tr>
+  <tr><td>步骤规划</td><td>「它做了什么」里依次出现：读了 5 件待办、今天还有 3 节课（最后一节 15:40 下课）→ 这一跳的打算 → 调了哪个工具</td></tr>
+  <tr><td>工具执行</td><td>工具名、参数、结果逐条列出（参数里的时间是「11 月 19 日 15:00」这种人话）；待办池多出这一件，地图上多一个点，行程重排</td></tr>
+  <tr><td>结果输出</td><td>行程卡里出现出发时间与逐站到达时间；底部依据行写清「今天的课 3 节，最晚一节 15:40 下课」「起点用最后一节课的立德楼」</td></tr>
+</table>
+
+</body>
+</html>
+
+
+
+
+

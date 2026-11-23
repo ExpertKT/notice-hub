@@ -12,20 +12,20 @@
   "source": "noticehub/version.py:18 · APP_PATCH"
  },
  "test_defs": {
-  "value": 2735,
+  "value": 2787,
   "method": "static",
   "files": 103,
   "source": "tests/test_*.py 里 ^def test_ 的行数（静态计数，不执行用例）"
  },
  "code_lines": {
   "python": {
-   "value": 38678,
-   "files": 93,
+   "value": 39490,
+   "files": 94,
    "includes_blank": true,
    "source": "noticehub/**/*.py 行数（含空行）"
   },
   "web_static": {
-   "value": 17900,
+   "value": 18640,
    "files": 16,
    "includes_blank": true,
    "source": "noticehub/web_static/** 的文本文件行数（含空行；不含图标 PNG 与三方库 three.module.min.js）"
@@ -147,55 +147,55 @@
  },
  "trip_count": {
   "value": 2,
-  "source": "noticehub/application/trips.py:404 · plan_day + demo/seed.py 的样本数据（2026-11-18 15:00 起排）"
+  "source": "noticehub/application/trips.py:460 · plan_day + demo/seed.py 的样本数据（2026-11-18 15:00 起排）"
  },
  "trip_stops": {
   "value": 5,
-  "source": "noticehub/application/trips.py:404 · plan_day + demo/seed.py 的样本数据（2026-11-18 15:00 起排）"
+  "source": "noticehub/application/trips.py:460 · plan_day + demo/seed.py 的样本数据（2026-11-18 15:00 起排）"
  },
  "trip_meters": {
-  "value": 1044,
-  "source": "noticehub/application/trips.py:404 · plan_day + demo/seed.py 的样本数据（2026-11-18 15:00 起排）"
+  "value": 1684,
+  "source": "noticehub/application/trips.py:460 · plan_day + demo/seed.py 的样本数据（2026-11-18 15:00 起排）"
  },
  "trip_minutes": {
-  "value": 16,
-  "source": "noticehub/application/trips.py:404 · plan_day + demo/seed.py 的样本数据（2026-11-18 15:00 起排）"
+  "value": 26,
+  "source": "noticehub/application/trips.py:460 · plan_day + demo/seed.py 的样本数据（2026-11-18 15:00 起排）"
  },
  "trip_moved_stops": {
   "value": 4,
-  "source": "noticehub/application/trips.py:404 · plan_day + demo/seed.py 的样本数据（2026-11-18 15:00 起排）；还书挪到明天之后"
+  "source": "noticehub/application/trips.py:460 · plan_day + demo/seed.py 的样本数据（2026-11-18 15:00 起排）；还书挪到明天之后"
  },
  "trip_moved_meters": {
-  "value": 762,
-  "source": "noticehub/application/trips.py:404 · plan_day + demo/seed.py 的样本数据（2026-11-18 15:00 起排）；还书挪到明天之后"
+  "value": 1078,
+  "source": "noticehub/application/trips.py:460 · plan_day + demo/seed.py 的样本数据（2026-11-18 15:00 起排）；还书挪到明天之后"
  },
  "trip_moved_minutes": {
-  "value": 12,
-  "source": "noticehub/application/trips.py:404 · plan_day + demo/seed.py 的样本数据（2026-11-18 15:00 起排）；还书挪到明天之后"
+  "value": 16,
+  "source": "noticehub/application/trips.py:460 · plan_day + demo/seed.py 的样本数据（2026-11-18 15:00 起排）；还书挪到明天之后"
  },
  "trip1_meters": {
-  "value": 586,
-  "source": "noticehub/application/trips.py:404 · plan_day + demo/seed.py 的样本数据（2026-11-18 15:00 起排）；第 1 趟"
+  "value": 1053,
+  "source": "noticehub/application/trips.py:460 · plan_day + demo/seed.py 的样本数据（2026-11-18 15:00 起排）；第 1 趟"
  },
  "trip1_minutes": {
-  "value": 9,
-  "source": "noticehub/application/trips.py:404 · plan_day + demo/seed.py 的样本数据（2026-11-18 15:00 起排）；第 1 趟"
+  "value": 16,
+  "source": "noticehub/application/trips.py:460 · plan_day + demo/seed.py 的样本数据（2026-11-18 15:00 起排）；第 1 趟"
  },
  "trip1_stops": {
   "value": 3,
-  "source": "noticehub/application/trips.py:404 · plan_day + demo/seed.py 的样本数据（2026-11-18 15:00 起排）；第 1 趟"
+  "source": "noticehub/application/trips.py:460 · plan_day + demo/seed.py 的样本数据（2026-11-18 15:00 起排）；第 1 趟"
  },
  "trip2_meters": {
-  "value": 458,
-  "source": "noticehub/application/trips.py:404 · plan_day + demo/seed.py 的样本数据（2026-11-18 15:00 起排）；第 2 趟"
+  "value": 631,
+  "source": "noticehub/application/trips.py:460 · plan_day + demo/seed.py 的样本数据（2026-11-18 15:00 起排）；第 2 趟"
  },
  "trip2_minutes": {
-  "value": 7,
-  "source": "noticehub/application/trips.py:404 · plan_day + demo/seed.py 的样本数据（2026-11-18 15:00 起排）；第 2 趟"
+  "value": 10,
+  "source": "noticehub/application/trips.py:460 · plan_day + demo/seed.py 的样本数据（2026-11-18 15:00 起排）；第 2 趟"
  },
  "trip2_stops": {
   "value": 2,
-  "source": "noticehub/application/trips.py:404 · plan_day + demo/seed.py 的样本数据（2026-11-18 15:00 起排）；第 2 趟"
+  "source": "noticehub/application/trips.py:460 · plan_day + demo/seed.py 的样本数据（2026-11-18 15:00 起排）；第 2 趟"
  },
  "poi_near_places": {
   "value": 15,
@@ -206,19 +206,19 @@
   "source": "noticehub/application/route_tools.py poi_near('立德楼', 500) + 演示待办"
  },
  "route_meters": {
-  "value": 611.8,
+  "value": 1122.7,
   "source": "noticehub/application/route_tools.py plan_route(['图书馆','立行楼','武进楼'], start='立德楼')"
  },
  "route_minutes": {
-  "value": 8.74,
+  "value": 16.04,
   "source": "noticehub/application/route_tools.py plan_route(['图书馆','立行楼','武进楼'], start='立德楼')"
  },
  "route_input_meters": {
-  "value": 1139.8,
+  "value": 1976.1,
   "source": "noticehub/application/route_tools.py plan_route(['图书馆','立行楼','武进楼'], start='立德楼')"
  },
  "route_saved_meters": {
-  "value": 528.0,
+  "value": 853.4,
   "source": "noticehub/application/route_tools.py plan_route(['图书馆','立行楼','武进楼'], start='立德楼')"
  },
  "route_algorithm": {
