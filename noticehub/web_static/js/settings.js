@@ -1504,6 +1504,10 @@ document.getElementById('wx-save').onclick=function(){var boxes=document.querySe
     +'<label class="theme-option"><input name="pref-theme" type="radio" value="dark"><span class="theme-option-body"><strong>深色</strong><small>固定使用深色橄榄</small></span></label>'
     +'<p id="pref-theme-note" class="setting-note">仅保存在此浏览器</p></fieldset>'
     +'<fieldset class="preference-list local-preferences"><legend>界面动效</legend><label class="preference"><input id="pref-motion-enabled" type="checkbox"><span><strong>轻微动效</strong><small id="pref-motion-note"></small></span></label></fieldset>'
+    +'<fieldset class="preference-list local-preferences" id="pref-proc-mode"><legend>对话过程</legend>'
+    +'<label class="preference"><input name="pref-proc-mode" type="radio" value="simple"><span><strong>只看一行</strong><small>思考和调用工具折成一行，点开看全过程</small></span></label>'
+    +'<label class="preference"><input name="pref-proc-mode" type="radio" value="full"><span><strong>全部展开</strong><small>每一步都摊在对话里</small></span></label>'
+    +'<p class="setting-note">只影响这一台设备的浏览器</p></fieldset>'
     +'<fieldset id="pref-accent" class="theme-choice-list"><legend>强调色</legend>'
     +'<div class="accent-swatches" role="radiogroup" aria-label="强调色">'
     +'<button type="button" class="accent-swatch" role="radio" aria-checked="true" data-accent="#5C6B44" data-accent-soft="#E4E8DA" aria-label="鼠尾草" title="鼠尾草" style="background:#5C6B44"></button>'
@@ -1556,6 +1560,18 @@ document.getElementById('wx-save').onclick=function(){var boxes=document.querySe
   motionToggle.checked = !motionPreferencePaused;
   motionToggle.addEventListener('change', function () { setMotionPreference(motionToggle.checked); });
   updateMotionNote();
+  // 对话过程的显示方式：读写都在页面里的 nhProcMode（localStorage 只有它一处），这里只做单选与回显。
+  var procRadios = document.querySelectorAll('#pref-proc-mode input[name="pref-proc-mode"]');
+  if (procRadios.length && typeof window.nhProcMode === 'function') {
+    var procNow = window.nhProcMode();
+    Array.prototype.forEach.call(procRadios, function (radio) {
+      radio.checked = radio.value === procNow;
+      radio.addEventListener('change', function () {
+        if (!radio.checked) return;
+        window.nhProcMode(radio.value);
+      });
+    });
+  }
   // 桌面浮球开关：勾选即存（POST /api/settings {floatball_enabled}），存进本机 .env 并热生效。
   // 契约归后端（webapp.py 的 settings 路由），这里只按字段名读写；不进 preferenceNames 批处理
   // （那套带「保存设置」按钮语义，和勾选即存冲突）。失败走 showFeedback，不再占独立一行。

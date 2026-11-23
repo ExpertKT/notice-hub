@@ -517,7 +517,16 @@
   // rowsOf(trip) 只是「把整趟的站全部连起来」的旧入口，仍给别处用。
   function stopRow(stop) {
     var where = [stop.place, stop.room].filter(Boolean).join(' · ') || stop.title;
-    var sub = stop.place ? stop.title : '';
+    // 小文案只讲这件事本身：地点和房间号上面那行已经念过，标题里再抄一遍（「第一餐厅 吃饭」
+    // 「找同学拿材料 立德楼512」）就会把后半句真正的事务挤到看不见。
+    var sub = '';
+    if (stop.place) {
+      sub = String(stop.title || '');
+      [stop.place, stop.room].forEach(function (part) {
+        if (part) sub = sub.split(part).join(' ');
+      });
+      sub = sub.replace(/\s+/g, ' ').trim();
+    }
     var detail = [stop.arrive, stop.title, stop.room, stop.minutes ? '留 ' + stop.minutes + ' 分钟' : '', stop.why]
       .filter(Boolean).join(' · ');
     // 标了「没接上路网」的这一站整行铺满、解释落到地点名下面一行：

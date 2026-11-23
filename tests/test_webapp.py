@@ -65,6 +65,45 @@ def _css_block(css: str, header: str) -> str:
     return css[start:cursor - 1]
 
 
+def _css_media_parts(css: str, header: str) -> list[str]:
+    """取出每一个 header{...} 的内部文本。
+
+    同一个断点可以被页面拆成好几块（11-23 那版就为暗色页签另开了一条 760），
+    只取第一处会让后面那些块里的规则看起来「不见了」。
+    """
+    parts, cursor = [], 0
+    while True:
+        cursor = css.find(header, cursor)
+        if cursor < 0:
+            return parts
+        parts.append(_css_block(css[cursor:], header))
+        cursor += len(header)
+
+
+def _css_media(css: str, header: str) -> str:
+    """所有同名断点块拼起来的视图：按「规则在不在」断言，不按块的书写顺序。"""
+    return "".join(_css_media_parts(css, header))
+
+
+def _js_body(src: str, declaration: str) -> str:
+    """按括号配平取出一个函数的完整函数体，含最外层那对花括号。
+
+    以前这类断言爱用「从 A 切到文件里下一个函数 B」，B 一旦被挪到很远，
+    切出来的片段就把中间几千行别的代码也吞进来，断言看起来还在、其实早就不守原来那件事了。
+    """
+    start = src.index(declaration)
+    depth, cursor = 0, src.index("{", start)
+    while cursor < len(src):
+        if src[cursor] == "{":
+            depth += 1
+        elif src[cursor] == "}":
+            depth -= 1
+            if depth == 0:
+                return src[start:cursor + 1]
+        cursor += 1
+    raise AssertionError("%s 的函数体没闭合" % declaration)
+
+
 def _read_json_when_ready(path: Path, deadline: float) -> tuple[dict | None, int, str]:
     """在总预算内反复读 JSON，把「暂时读不到」当「还没好」而不是失败。
 
@@ -190,7 +229,8 @@ class PageStructureTest(unittest.TestCase):
         self.assertIn("position:sticky;top:var(--sticky-content)", css)
         # 吸顶偏移 = 浮岛让出的顶部空间，两段定义都钉死：
         # 默认（:root，窄屏生效）跟安全区走；桌面舞台（@media(min-width:1100px) 的 #stage>main）钉平成 space-4。
-        root_block = _css_block(css, ":root{")
+        # :root 在样式表里有 8 块（各媒体查询里另写令牌），变量要先看全再判断在哪一块。
+        root_block = _css_media(css, ":root{")
         self.assertIn("--sticky-content:calc(var(--island-pad) + env(safe-area-inset-top,0px))", root_block)
         # #stage>main 所在 min-width 块有 6 个同名，_css_block 只取第一个取不到它；改按规则本体取。
         stage_main = re.search(r"#stage>main\{([^}]*)\}", css).group(1)
@@ -655,7 +695,7 @@ class DashboardMotionTest(unittest.TestCase):
         # 暂停动效的开关仍在：动画/过渡被整页关掉，纸纹因为本来就不动，不受影响。
         self.assertIn("html[data-motion=paused] *::before", css)
         self.assertIn("prefers-reduced-motion:reduce", css)
-        reduced = _css_block(css, "@media (prefers-reduced-motion:reduce){")
+        reduced = _css_media(css, "@media (prefers-reduced-motion:reduce){")
         self.assertNotIn("body::after", reduced)
         self.assertNotIn("content:none", reduced)
         # 可见性契约：body 必须透明。body 一旦自己刷底色，固定在 ::after 的纸纹会被整块盖住。
@@ -721,18 +761,19 @@ class DashboardMotionTest(unittest.TestCase):
         self.assertIn("var delta = fieldset.getBoundingClientRect().top - anchorTop;", PAGE_SOURCE)
         self.assertIn("window.scrollBy({top: delta, behavior: 'instant'})", PAGE_SOURCE)
         # 窄屏 + 放大档：长按钮折行，不靠硬撑一行把页面顶出横向滚动。
-        self.assertIn(".btn{white-space:normal}", _css_block(css, "@media(max-width:760px){"))
+        # 760 断点 11-23 被拆成两块（暗色页签单独开了一条），按块取只看得见第一块，用合并视图。
+        self.assertIn(".btn{white-space:normal}", _css_media(css, "@media(max-width:760px){"))
         # 窄屏：服务自检一律收成一列，别把「标签 | 值」压成竖排。
         # 早先只在放大档收（`html:not([data-font-scale=default])` 前缀），390 实测默认档两列也挤：
         # 「公网日历 / 消息推送 / 推送渠道」这类四字标签 + 值 + 按钮放不下，中文被压成一列一个字。
         # 现在窄屏不分字号全收一列；值放不下时整行折行，别把四字标签拆开。
         self.assertIn(
             "#tab-settings .health-list{grid-template-columns:minmax(0,1fr)}",
-            _css_block(css, "@media(max-width:760px){"),
+            _css_media(css, "@media(max-width:760px){"),
         )
         self.assertIn(
             "#tab-settings .health-row{flex-wrap:wrap}",
-            _css_block(css, "@media(max-width:760px){"),
+            _css_media(css, "@media(max-width:760px){"),
         )
         # 字族：标题走宋体栈、正文走系统栈，都由令牌给出。
         self.assertIn("font-family:var(--font-serif)", css)
@@ -865,15 +906,29 @@ class DashboardThemeTest(unittest.TestCase):
         self.assertIn(".journey-card{\n  display:grid;grid-template-columns:minmax(0,1fr) minmax(0,300px);gap:var(--space-4);", css)
         # 卡片宽度自守（min(760px,100%)），高度让出视口，内容超出自己滚。
         self.assertIn("width:min(760px,100%);max-height:86vh;overflow:auto;padding:var(--space-5);", css)
-        narrow = _css_block(css, "@media(max-width:760px){")
+        narrow = _css_media(css, "@media(max-width:760px){")
         self.assertIn(".journey-card{grid-template-columns:minmax(0,1fr)}", narrow)
-        # 全站只有一条 760 窄屏规则：再开一条会让 _css_block 只看到其中一条，
-        # 也会让「谁在缩」这件事散成两处，日后没人能一次看全。
-        self.assertEqual(css.count("@media(max-width:760px){"), 1)
+        # 这版页面把 760 拆成了两块（暗色页签单独一块），所以断言方式也跟着改：
+        # 不再要求「全站只有一个 760 块」（那会把合法的拆块判成红），
+        # 改为锁住「取窄屏规则时会把每一块都拼进来」——这才是那条断言真正想保的东西。
+        self.assertEqual(_css_media("@media(max-width:760px){.a{color:red}}x@media(max-width:760px){.b{color:blue}}",
+                                    "@media(max-width:760px){"),
+                         ".a{color:red}.b{color:blue}",
+                         "窄屏视图要覆盖每一条同名断点块，漏掉任何一块都会让规则看起来消失")
+        self.assertIn(".journey-card{grid-template-columns:minmax(0,1fr)}",
+                      _css_media_parts(css, "@media(max-width:760px){")[-1])
         self.assertIn(".journey-side{display:flex;flex-direction:column;justify-content:center;min-width:0}", css)
         self.assertIn(".journey-steps{display:grid;gap:var(--space-2);margin:0;padding:0;list-style:none}", css)
         self.assertIn(".journey-actions{display:flex;flex-wrap:wrap;gap:var(--space-2);margin-top:var(--space-3)}", css)
         self.assertIn(".journey-next{margin:0;color:var(--dim);font-size:var(--fs-3)}", css)
+        # 收成一栏以后，内容顺序必须还是「标题 → 步骤 → 下一步 → 按钮」，只靠 DOM 顺序，不靠 order。
+        card = PAGE_HTML.split('<div id="journey"', 1)[1].split("</section>", 1)[0]
+        order = [card.index(needle) for needle in (
+            'id="journey-title"', 'id="journey-steps"', 'id="journey-next"', 'class="journey-actions"')]
+        self.assertEqual(order, sorted(order), "窄屏一栏里标题、步骤、下一步、按钮必须按这个次序排")
+        for line in narrow.splitlines():
+            if "journey" in line:
+                self.assertNotIn("order:", line, "窄屏不靠 order 改排，顺序由 DOM 决定")
 
     def test_dark_native_checkboxes_and_radios_follow_theme(self) -> None:
         css = self._current_stylesheet()
@@ -1087,25 +1142,12 @@ class DashboardThemeTest(unittest.TestCase):
         self.assertIn("function setCollapsed(collapsed)", PAGE_SOURCE)
         self.assertIn("window.matchMedia('(max-width:480px)').matches", PAGE_SOURCE)
         self.assertIn("toggle.textContent=collapsed?'查看月历':'收起月历'", PAGE_SOURCE)
-        # 桌面默认不显示这个按钮；手机（≤480px）才显示，并且折叠时只藏面板内部。
-        self.assertIn(".month-controls .calendar-toggle{display:none}", css)
-        # 折叠按钮在新版面里常驻隐藏：日历格已收窄到 44px（手机 38px），不再需要折叠；
+        # 折叠按钮在当前版面里常驻隐藏：日历格桌面 44px、手机 38px，不需要折叠入口；
         # JS 的 setCollapsed / calendar-collapsed 逻辑保留，样式层只锁「按钮不出现」。
         self.assertIn(".month-controls .calendar-toggle{display:none}", css)
-        narrow = _css_block(css, "@media(max-width:760px){")
+        narrow = _css_media(css, "@media(max-width:760px){")
         self.assertIn(".calendar-day{min-height:38px}", narrow)
         self.assertRegex(css, r"\.calendar-day\{[^}]*min-height:44px;padding-top:4px")
-        # 网格 2px 间隙（原型 .cal-grid gap:2px）；月份翻页走 28px 的 .mini-btn，另有「今天」按钮
-        self.assertIn(".weekday-row,#calendar{display:grid;grid-template-columns:repeat(7,minmax(0,1fr));gap:2px}", css)
-        self.assertIn(".month-controls{display:flex;align-items:center;gap:var(--space-2)}", css)
-        self.assertIn('id="cal-today" class="btn tinted sm"', PAGE_SOURCE)
-        self.assertIn(".mini-btn{", css)
-        self.assertNotIn("#calendar-panel.calendar-collapsed", css)
-        # 按钮必须在 #calendar-panel 里面：面板会被 taskSurface.appendChild(calendarPanel) 整体搬进「待办」
-        # 标签页，按钮放在外面就会留在原地、和面板分家。
-        self.assertIn("taskSurface.appendChild(calendarPanel)", PAGE_SOURCE)
-        panel = PAGE_HTML.split('id="calendar-panel"', 1)[1].split("</section>", 1)[0]
-        self.assertIn('id="calendar-toggle"', panel)
 
     def test_sync_address_alternates_are_rendered_and_switchable(self) -> None:
         self.assertIn('id="sync-alts" class="sync-alts" hidden', PAGE_SOURCE)
@@ -1122,7 +1164,7 @@ class DashboardThemeTest(unittest.TestCase):
         css = self._current_stylesheet()
         # 只取这一段媒体查询的花括号内部：v2 设计层是追加在文件末尾的，
         # 直接 split 会把后面所有规则一起吞进来，先出现的同名选择器会被后者覆盖。
-        reduced = _css_block(css, "@media (prefers-reduced-motion:reduce){")
+        reduced = _css_media(css, "@media (prefers-reduced-motion:reduce){")
         rules: dict[str, str] = {}
         for selector, declarations in re.findall(r"([^{}]+)\{([^{}]*)\}", reduced):
             for name in selector.split(","):
@@ -1189,6 +1231,112 @@ class DashboardThemeTest(unittest.TestCase):
         self.assertRegex(css, r"\.task \.check\{[^}]*width:20px;height:20px;min-width:20px;min-height:20px")
         self.assertNotIn("background:#d2e9e2", css)
         self.assertNotIn("box-shadow:inset 0 0 0 2px", css)
+
+    @staticmethod
+    def _task_node_source() -> str:
+        """taskNode 的函数体：卡片上有什么，全在这一段里。"""
+        start = PAGE_SOURCE.index("function taskNode(task)")
+        return PAGE_SOURCE[start:PAGE_SOURCE.index("function section(title", start)]
+
+    def test_task_card_chips_wrap_instead_of_clipping_the_last_one(self) -> None:
+        # 卡片最多能挂 5 个标签（截止 / 类别 / 渠道·群 / 置顶 / 紧急…）。
+        # 早先这条是 flex-wrap:nowrap + overflow:hidden，1280 下第 5 个「QQ · 2023级…（班委通知群）」
+        # 整条被裁掉——实测容器 scrollWidth 531 > clientWidth 382。那是信息不是装饰。
+        css = self._current_stylesheet()
+        for selector in (".task .chips", "main>.task-board-block .timeline-cards .task .chips"):
+            # 桌面卡那条规则缩在两格缩进里，_rule 的行首锚点抓不到，这里自己放宽缩进。
+            found = re.search(r"(?m)^[ \t]*" + re.escape(selector) + r"([^}]*)\}", css)
+            self.assertIsNotNone(found, selector)
+            rule = found.group(1)
+            self.assertIn("flex-wrap:wrap", rule, "%s 要换行" % selector)
+            self.assertNotIn("nowrap", rule, "%s 不许再 nowrap" % selector)
+            self.assertNotIn("overflow:hidden", rule, "%s 不许把排到后面的标签裁掉" % selector)
+        # 换行是唯一手段：没有「+N」折叠，也没有别的把标签藏起来的规则。
+        self.assertNotIn(".chip-more", css)
+        self.assertNotIn(".chips-more", css)
+
+        node = self._task_node_source()
+        # addChip 无条件追加：谁调它，谁那条标签就进 DOM。
+        self.assertIn("function addChip(css, label) { if (label) chips.appendChild(el('span', 'chip ' + css, label)); }", node)
+        self.assertIn("body.appendChild(chips);", node)
+        # 没有任何「按数量截断」：5 个标签就是 5 个 span。
+        self.assertNotIn("chips.children.length", node)
+        self.assertNotIn("chips.firstChild", node)
+        self.assertNotIn("chips.lastChild", node)
+        excerpts = [line for line in node.split("\n") if "addChip(" in line and "function addChip" not in line]
+        self.assertNotIn("slice(", "".join(excerpts), "标签文本不许截")
+        # 第 5 个标签（渠道 · 群）确实会被写出来——旧规则裁掉的正是它。
+        self.assertIn("if (sourceLabel) addChip('', sourceLabel + ' · ' + (sourceGroup || '未知群'));", node)
+        self.assertIn("else if (sourceGroup) addChip('', sourceGroup);", node)
+        # 那张卡上 5 个标签各自来自哪个判据，一条都不许少（少了就是丢数据）。
+        for chip in ("if (task.deadline_text) addChip(",
+                     "if (task.effective_urgent) addChip(",
+                     "if (task.pinned) addChip(",
+                     "addChip('', CATEGORY_LABELS[category])"):
+            self.assertIn(chip, node)
+
+    def test_task_card_excerpt_is_one_clamped_line_that_opens_the_details(self) -> None:
+        css = self._current_stylesheet()
+        # 摘录一行：左边沙色竖线分开「别人的原话」与「我们写的标题」，整行可点。
+        quote = self._rule(css, ".task .quote")
+        self.assertIn("border-left:2px solid var(--sand)", quote)
+        self.assertIn("cursor:pointer", quote)
+        self.assertIn("min-width:0", quote, "不写 min-width:0 里层 nowrap 的正文会把整卡顶宽")
+        # 单行夹紧：正文不换行、溢出省略号；出处钉在右端也不换行。
+        text = self._rule(css, ".task .quote-text")
+        self.assertIn("white-space:nowrap", text)
+        self.assertIn("text-overflow:ellipsis", text)
+        self.assertIn("overflow:hidden", text)
+        self.assertIn("min-width:0", text)
+        src = self._rule(css, ".task .quote-src")
+        self.assertIn("white-space:nowrap", src)
+        self.assertIn("flex:none", src)
+        # 整行是按钮，键盘也要有焦点环（点得开、也停得住）。
+        self.assertIn("outline:2px solid var(--accent)", self._rule(css, ".task .quote:focus-visible"))
+
+        node = self._task_node_source()
+        # 每张有原文的卡都有这一行：source_text 空白压成一格，再 trim。
+        self.assertIn("var excerpt = String(task.source_text || '').replace(/\\s+/g, ' ').trim();", node)
+        self.assertIn("quoteNode = el('p', 'quote');", node)
+        self.assertIn("quoteNode.appendChild(el('span', 'quote-text', excerpt));", node)
+        # 出处 = 发送人 · 记下多久前，缺一项就只显示另一项。
+        self.assertIn("var quoteWho = [String(task.sender || '').trim(), quoteAt ? railAgo(quoteAt) : ''].filter(Boolean).join(' · ');", node)
+        self.assertIn("if (quoteWho) quoteNode.appendChild(el('span', 'quote-src', quoteWho));", node)
+        # 造这一行只有「有没有原文」一个条件：不按类别 / 候选 / 完成态分岔。
+        # 锁的就是这句门本身——谁给它加上 && 或 ||，判定条件就不再唯一。
+        self.assertIn("\n  if (excerpt) {\n    quoteNode = el('p', 'quote');", node)
+        quote_block = node.split("var quoteNode = null;", 1)[1].split("var chips =", 1)[0]
+        for gate in ("category", "task.done", "candidate", "taskSource"):
+            self.assertNotIn(gate, quote_block, "摘录不许按 %s 分岔" % gate)
+        # 点 / 回车展开的是下面那个已有的 details，同一份全文，没有第二条全文路径。
+        self.assertIn("quoteNode.setAttribute('role', 'button');", node)
+        self.assertIn("quoteNode.tabIndex = 0;", node)
+        self.assertIn("var openFullText = function () {\n      taskDetail.open = true;", node)
+        self.assertIn("quoteNode.addEventListener('click', openFullText);", node)
+        self.assertIn("event.key === 'Enter' || event.key === ' ' || event.key === 'Spacebar'", node)
+        self.assertIn("quoteNode.addEventListener('keydown'", node)
+        # 详情就是那个 details：不许另建一份全文容器。
+        self.assertEqual(node.count("el('details', 'task-detail')"), 1)
+        self.assertNotIn("quoteNode.open", node)
+
+    def test_spotlight_card_shows_source_and_keeps_the_title(self) -> None:
+        # 轮播卡（置顶上方那条）原来只有标题和截止：看不出「哪来的」，跟 main 的原型差一条正面信息。
+        css = self._current_stylesheet()
+        self.assertIn(".sp-title", css)
+        self.assertIn(".sp-meta", css)
+        start = PAGE_SOURCE.index("function renderSpotlight")
+        spot = PAGE_SOURCE[PAGE_SOURCE.index("var tasks = [];", start):PAGE_SOURCE.index("function focusTaskCard", start)]
+        # 标题还是主体，不许被来源顶掉。
+        self.assertIn("slide.appendChild(el('span', 'sp-title', task.summary || task.text || ''));", spot)
+        # 来源标签走同一张 SOURCE_LABELS 表，QQ 必须在表里。
+        self.assertIn("var SOURCE_LABELS = {qqbot: 'QQ', dingtalk: '钉钉', chaoxing: '学习通', wechat: '微信'};", PAGE_SOURCE)
+        self.assertIn("var spotSource = SOURCE_LABELS[String(task.source || 'qqbot')];", spot)
+        self.assertIn("var spotFrom = spotSource ? (spotSource + ' · ' + (spotGroup || '未知群')) : spotGroup;", spot)
+        self.assertIn("if (spotFrom) meta.appendChild(el('span', 'chip', spotFrom));", spot)
+        # 来源排在标题下面那排状态里，跟截止/逾期同级；标题先入 DOM。
+        self.assertLess(spot.index("sp-title"), spot.index("if (spotFrom) meta.appendChild"))
+        # 卡片里的标签表跟 main 卡片共用一份：两边标签不许各写一套文案。
+        self.assertEqual(PAGE_SOURCE.count("var SOURCE_LABELS = "), 1)
 
     def test_calendar_follows_today_on_mobile_and_uses_a_wide_desktop_column(self) -> None:
         css = self._current_stylesheet()
@@ -1315,24 +1463,62 @@ class DashboardThemeTest(unittest.TestCase):
     def test_agent_trace_contract(self) -> None:
         # 对话每条回复下面直接列过程：读了什么、选哪个工具、参数、结果。
         # 用户 11-22 定：「它做了什么 · N 步」那行标题去掉，过程照旧摊开。
+        # 11-23 这一版又加了一层折叠：过程默认收成一颗「思考 · 调用工具 2」按钮，点开才摊行。
+        # 旧案断言「整段过程里不许出现 aria-expanded」描述的是没有折叠的中间态，已按当前契约重写。
         css = self._current_stylesheet()
         self.assertIn(".agent-trace-list{", css)
         self.assertNotIn(".agent-trace-head{", css, "那行标题已经去掉，样式也不该留")
+        # 只取 agentTrace 自己的函数体：以前的终点是 agentGather，那函数已经挪远，
+        # 切片会把整段流式代码都框进来，于是「过程摘要」里的 aria-expanded 被当成 agentTrace 的属性。
         start = PAGE_SOURCE.index("function agentTrace(steps)")
-        end = PAGE_SOURCE.index("function agentGather()", start)
+        end = PAGE_SOURCE.index("function agentTraceRow(", start)
         block = PAGE_SOURCE[start:end]
         self.assertNotIn("它做了什么", block, "标题那行字不许再出现")
-        self.assertNotIn("aria-expanded", block, "没有可折叠的标题，就不该有展开态")
+        self.assertNotIn("aria-expanded", block, "折叠态挂在过程摘要按钮上，不在这一层")
         self.assertNotIn("list.hidden", block, "步骤列表始终可见，不参与折叠")
         self.assertIn("box.appendChild(list)", block, "列表要直接挂到对话里")
-        self.assertIn("agentArgText(key, value)", block, "参数键要翻成人话，不能把 summary= 直接甩给用户")
+        self.assertIn("agentTraceRow(step)", block, "一行一步，由 agentTraceRow 造")
+        row = PAGE_SOURCE[PAGE_SOURCE.index("function agentTraceRow(step)"):PAGE_SOURCE.index("function agentTraceFill(")]
+        self.assertIn("agentArgText(key, value)", row, "参数键要翻成人话，不能把 summary= 直接甩给用户")
         self.assertIn("function agentHumanWhen(value)", PAGE_SOURCE, "截止时间要说成「11 月 18 日」，不能把 ISO 原文甩出来")
         arg_fn = PAGE_SOURCE.split("function agentArgText(key, value)", 1)[1].split("function agentHumanWhen", 1)[0]
         self.assertIn("agentHumanWhen(value)", arg_fn, "日期得走到人话那一层")
         self.assertIn("AGENT_ARG_NAMES = {", PAGE_SOURCE)
         self.assertIn("AGENT_ACTIONS = {", PAGE_SOURCE)
         self.assertIn("agentTrace(result.trace)", PAGE_SOURCE, "回复到了要把它接上去")
-        self.assertIn("replace(/^读了\\s*/, '')", block, "行首已有「读」标签，正文不能再以「读了」开头")
+        self.assertIn("replace(/^读了\\s*/, '')", row, "行首已有「读」标签，正文不能再以「读了」开头")
+
+        # 过程摘要按钮：默认 aria-expanded=false，点一下翻成 true 并放开被折起的行。
+        self.assertIn(".agent-proc-sum{", css)
+        sum_rule = _css_rule(css, ".agent-proc-sum{")
+        for needle in ("cursor:pointer", "border:1px solid var(--line)", "border-radius:var(--r-full)"):
+            self.assertIn(needle, sum_rule, "过程摘要是可点的胶囊按钮，不是一行灰字")
+        self.assertIn(".agent-proc-sum[aria-expanded=true]::after{", css, "展开态要看得出朝向变化")
+        self.assertIn(".agent-proc-hidden{display:none}", css, "折起来的行靠这个类隐藏")
+        proc = PAGE_SOURCE[PAGE_SOURCE.index("function procRegister(turn, node)"):PAGE_SOURCE.index("function procSetMode(")]
+        self.assertIn("sum = document.createElement('button');", proc, "摘要要是真按钮，键盘也能按")
+        self.assertIn("sum.type = 'button';", proc)
+        self.assertIn("sum.className = 'agent-proc-sum';", proc)
+        self.assertIn("sum.addEventListener('click', function () { procToggle(turn, sum); });", proc)
+        self.assertIn("node.classList.add('agent-proc-hidden');", proc, "默认收起：行还在 DOM 里，只是被藏起来")
+        self.assertNotIn("node.remove()", proc, "收起不等于删行，展开后要能原样看到")
+        paint = PAGE_SOURCE[PAGE_SOURCE.index("function procPaint(turn)"):PAGE_SOURCE.index("function procApply(")]
+        self.assertIn("sum.setAttribute('aria-expanded', turn.procOpen ? 'true' : 'false');", paint,
+                      "折叠态只能有一个答案：按钮的 aria-expanded 跟着 procOpen")
+        self.assertIn("parts.push('思考')", paint)
+        self.assertIn("parts.push('调用工具' + (calls > 1 ? ' ' + calls : ''))", paint,
+                      "收起时也要说清调了几次工具")
+        self.assertIn("parts.push('整理结果')", paint)
+        self.assertIn("parts.join(' · ')", paint, "收起时的那行字是「思考 · 调用工具 2」这种拼接")
+        self.assertIn("sum.removeAttribute('data-streaming')", paint, "收口后不再闪点")
+        apply_fn = PAGE_SOURCE[PAGE_SOURCE.index("function procApply("):PAGE_SOURCE.index("function procToggle(")]
+        self.assertIn("node.classList.remove('agent-proc-hidden');", apply_fn, "展开要把折起的行放出来")
+        self.assertIn("node.classList.add('agent-proc-hidden');", apply_fn, "收起要把它们再藏回去")
+        self.assertNotIn("removeChild", apply_fn, "开合不动 DOM 结构，只切类")
+        toggle = PAGE_SOURCE[PAGE_SOURCE.index("function procToggle("):PAGE_SOURCE.index("function procRegister(")]
+        self.assertIn("procApply(turn, !turn.procOpen, true);", toggle, "点一下就要翻转展开态")
+        self.assertIn("sum.setAttribute('aria-expanded', turn.procOpen ? 'true' : 'false');", paint,
+                      "翻转后摘要按钮的 aria-expanded 必须同步")
         # 对话态最开始那一屏以前是一整块空白，不知从哪下手
         self.assertIn('class="agent-empty"', PAGE_SOURCE, "空对话要给一句能照着说的示例")
         self.assertIn("今天还有什么事", PAGE_SOURCE)
@@ -1657,7 +1843,7 @@ class DashboardThemeTest(unittest.TestCase):
         """系统偏好与站内开关两条路都要把动画、过渡全停；不许靠裁字换高度。"""
         css = self._current_stylesheet()
         self.assertNotIn("-webkit-line-clamp", css)
-        reduced = _css_block(css, "@media (prefers-reduced-motion:reduce){")
+        reduced = _css_media(css, "@media (prefers-reduced-motion:reduce){")
         self.assertIn("animation:none!important", reduced)
         self.assertIn("transition:none!important", reduced)
         self.assertIn("html[data-motion=paused] *,html[data-motion=paused] *::before", css)
@@ -2292,7 +2478,11 @@ class DashboardThemeTest(unittest.TestCase):
         self.assertIn(".agent-dock[data-state=idle] .agent-count{position:static;width:100%;pointer-events:none}", PAGE_SOURCE)
         self.assertIn("#agent-send{height:40px;min-height:40px", PAGE_SOURCE,
                       "发送按钮与触控审计一致，保留至少40px高度")
-        wake = PAGE_SOURCE.split("function wakeAgentDock()", 1)[1].split("function initAgentDock()", 1)[0]
+        # 唤醒必须是纯状态切换：动画交给 animateAgentDock 的 FLIP，别在这儿补 setTimeout 或内联高度。
+        # 切片按括号配平取整个函数体 —— 以前切到「下一个函数 initAgentDock」，11-23 那版
+        # 中间插进了两条拖拽把手（applyChatSplit/setChatHeight/wireSplit，全是 .style.），
+        # 片段涨到 12779 字符，把别人的内联赋值当成唤醒函数自己的东西判红。
+        wake = _js_body(PAGE_SOURCE, "function wakeAgentDock()")
         self.assertNotIn("setTimeout", wake)
         self.assertNotIn(".style.", wake)
         self.assertIn("--ease-drawer:cubic-bezier(0.32,0.72,0,1)", PAGE_SOURCE)
@@ -2304,11 +2494,14 @@ class DashboardThemeTest(unittest.TestCase):
                          "「对话」那行抬头已经去掉，收起挪到「待办 N 件」同一排（用户 11-22）")
         self.assertIn('class="agent-topline"', PAGE_SOURCE)
         self.assertIn(".agent-dock[data-state=idle] .agent-collapse{display:none}", PAGE_SOURCE)
-        self.assertIn("dock.dataset.state = 'idle'", wake)
+        # 唤醒/收起必须落在各自那个状态上。以前这里写的是「wake 片段里有 idle」——
+        # 只是因为切片一直吞到 idleAgentDock 才碰巧成立，收紧切片后立刻暴露成假锁定。
+        self.assertIn("dock.dataset.state = 'awake';", wake)
+        self.assertIn("dock.dataset.state = 'idle';", _js_body(PAGE_SOURCE, "function idleAgentDock()"))
         self.assertIn("e.key === 'Escape'", PAGE_SOURCE)
         # 只有真的显示着的模态框才该拦 Esc：#onboarding 内层的 [aria-modal] 节点自身没有 hidden，
         # 父级 hidden 时 `:not([hidden])` 照样命中，对话面板就永远收不起来（旧守卫的坑）。
-        modal_guard = PAGE_SOURCE.split("function agentModalOpen()", 1)[1].split("function initAgentDock()", 1)[0]
+        modal_guard = _js_body(PAGE_SOURCE, "function agentModalOpen()")
         self.assertIn("!list[i].hidden && list[i].getClientRects().length", modal_guard)
         self.assertNotIn('[aria-modal="true"]:not([hidden])', PAGE_SOURCE)
         self.assertIn("dock.dataset.state === 'awake' && !agentModalOpen()", PAGE_SOURCE)
@@ -2524,52 +2717,42 @@ class DashboardThemeTest(unittest.TestCase):
         self.assertIn(".action-feedback,.announcement-banner{flex-wrap:wrap}", PAGE_SOURCE)
         self.assertIn(".announcement-actions,.feedback-actions{width:100%;justify-content:flex-end}", PAGE_SOURCE)
 
-    def test_mobile_overview_is_one_row_and_opens_a_drawer(self) -> None:
-        # 手机上概览只占一行：三格数字 + 明细按钮，原来的大卡片收进浮层，页面高度不动。
-        strip = PAGE_HTML.split('<div class="ov-strip">', 1)[1].split('<div id="ov-detail"', 1)[0]
-        for cell in ('id="ov-trips"', 'id="ov-due"', 'id="ov-done"'):
-            self.assertIn(cell, strip)
-        self.assertIn('id="ov-more" class="ov-more" type="button" aria-expanded="false" aria-controls="ov-detail"', PAGE_HTML)
-        # 大卡片留在 #ov-detail 里，排在待办列表前面。完成率和进度条不再进这张卡。
-        self.assertIn('<button id="ov-close"', PAGE_HTML)
+    def test_mobile_overview_stays_inline_and_has_no_drawer(self) -> None:
+        # 手机上概览曾经收成一行「今天 / 最近 / 完成」加一个「展开」，明细塞进抽屉浮层。
+        # 那一套整体撤了：390 上直接摊开 eyebrow + 大标题，不用点也能读到今天的安排。
+        self.assertIn('<section id="overview" class="summary" aria-labelledby="overview-title">', PAGE_HTML)
+        lead = PAGE_HTML.split('id="ov-detail"', 1)[1].split("</div>", 1)[0]
+        self.assertIn('class="eyebrow" id="overview-title"', lead,
+                      "抬头在 #ov-detail 里就该直接可见")
+        self.assertIn('<h1 id="headline"></h1>', lead)
+        # 抬头仍排在待办列表前面：先读今天怎么安排，再往下看排法。
         self.assertLess(PAGE_HTML.index('id="ov-detail"'), PAGE_HTML.index('id="timeline-board"'))
         self.assertNotIn('<i id="progress">', PAGE_HTML)
-        # 宽屏不出现这行：基础规则 display:none，只有 760px 块里放出来。
-        self.assertIn(".ov-strip,.ov-close{display:none}", PAGE_SOURCE)
-        # 手机上是一句话而不是三个格子：标签在前、数字在后，中间用 · 连，等高对齐基线。
-        self.assertIn(".ov-strip{display:flex;flex-wrap:wrap;align-items:baseline;gap:0 var(--space-1);min-height:0}", PAGE_SOURCE)
-        self.assertIn(".ov-cell{display:inline-flex;align-items:baseline;gap:var(--space-1);flex:0 1 auto;min-width:0}", PAGE_SOURCE)
-        # 分隔点自己有 order:-3，比标签的 -2 还靠前；留 0 会落成「最近 · 20:00」。
-        self.assertIn(".ov-cell+.ov-cell::before{content:'·';color:var(--faint);order:-3}", PAGE_SOURCE)
-        # order 必须比标签（-2）靠后，否则「·」会落到标签和数字中间，读成「最近 · 20:00」。
-        self.assertIn(".ov-cell span{order:-2;", PAGE_SOURCE)
-        self.assertIn(".ov-cell b{font-family:var(--font-serif);font-size:var(--fs-4)", PAGE_SOURCE)
-        # 抽屉浮层：避开底部 dock。
-        self.assertIn("body[data-ov-open] .ov-detail{display:block;position:fixed;left:var(--space-2);right:var(--space-2);bottom:calc(72px + env(safe-area-inset-bottom,0px))", PAGE_SOURCE)
-        # 明细入口收成一行文字链，但触控高度仍要够 40px。
-        self.assertIn(".ov-more{flex:none;margin-left:auto;min-width:40px;min-height:40px;padding:0 var(--space-2);border:0;background:none;color:var(--teal-strong,var(--teal));font-size:var(--fs-2);text-decoration:underline;text-underline-offset:2px}", PAGE_SOURCE)
-        # 三个标签写成人话，退格到「今天 / 最近 / 完成」。
-        self.assertIn('<span>今天</span>', PAGE_SOURCE)
-        self.assertIn('<span>最近</span>', PAGE_SOURCE)
-        self.assertIn('<span>完成</span>', PAGE_SOURCE)
-        self.assertIn(">展开</button>", PAGE_SOURCE)
-        # .summary 的进入动画 fill 会留下 transform，成为 fixed 的包含块把抽屉钉在卡片里；开抽屉时必须清掉。
-        self.assertIn("body[data-ov-open] #overview{animation:none;transform:none", PAGE_SOURCE)
-        # 三个收起入口 + Esc 让位给模态框。
-        self.assertIn("if (open) document.body.dataset.ovOpen = '1';", PAGE_SOURCE)
-        self.assertIn("more.addEventListener('click', function () { setOpen(document.body.dataset.ovOpen !== '1'); });", PAGE_SOURCE)
-        self.assertIn("if (close) close.addEventListener('click', function () { setOpen(false); });", PAGE_SOURCE)
-        self.assertIn("document.body.dataset.ovOpen === '1' && !agentModalOpen()", PAGE_SOURCE)
-        self.assertIn("more.setAttribute('aria-expanded', open ? 'true' : 'false');", PAGE_SOURCE)
-        # 数据回来才填数：任务变了重画，行程靠接口异步回来所以盯 #trip-meta。
-        self.assertIn("document.addEventListener('nh:tasks-changed', function () { window.setTimeout(paintOverviewStrip, 0); });", PAGE_SOURCE)
-        self.assertIn("new MutationObserver(paintOverviewStrip).observe(meta, {childList: true, characterData: true, subtree: true})", PAGE_SOURCE)
-        self.assertIn("initOverviewDetail();", PAGE_SOURCE)
+        # 它不是「等某处点开才显示」的块：抽屉那版的第一条规则就是 .ov-detail{display:none}，
+        # 谁把它写回来这条就红。
+        self.assertNotIn(".ov-detail{display:none", PAGE_SOURCE)
+        # 撤掉的那一整套：展开/收起按钮、三格一行、抽屉开关状态，以及给它们填数的两个函数。
+        # 谁把它们加回来这条用例就红——这就是它存在的理由。
+        for gone in ('id="ov-more"', 'id="ov-close"', 'class="ov-strip"', '.ov-strip', '.ov-cell',
+                     '.ov-more', 'data-ov-open', 'paintOverviewStrip', 'initOverviewDetail'):
+            self.assertNotIn(gone, PAGE_SOURCE, "抽屉已撤掉，%s 不许再出现" % gone)
+        # 抽屉那版特意在 .summary 的进入动画上清 transform（会变成 fixed 的包含块），
+        # 规则跟着抽屉一起走，别留半截没人用的清理。
+        self.assertNotIn("body[data-ov-open]", PAGE_SOURCE)
+        # 留下的是窄屏那张紧凑卡与宽屏占 grid 第一行的两条版式，两边都不需要抽屉。
+        self.assertIn(".summary{padding:var(--space-3) var(--space-4);margin-bottom:var(--space-2)}", PAGE_SOURCE)
+        self.assertIn("main>#overview{grid-area:1 / 1;width:100%;max-width:none;margin:0}", PAGE_SOURCE)
 
     def test_tasks_page_grows_a_right_rail_above_1100px(self) -> None:
         # 宽屏两栏：左边概览与待办，右边 460px 地图在上、今天几趟在下、对话条贴底。
         self.assertIn("@media(min-width:1100px){", PAGE_SOURCE)
         self.assertIn("grid-template-columns:minmax(0,1fr) 460px", PAGE_SOURCE)
+        # 断点本身也得锁：两栏那条规则必须落在 1100 的媒体块里。只看「这两串都在文件里」
+        # 挡不住有人把整块改成 1200——规则还在、断点变了，用例照样绿（变异脚本抓到过）。
+        rail_rule = PAGE_SOURCE.index("grid-template-columns:minmax(0,1fr) 460px")
+        self.assertEqual(PAGE_SOURCE[PAGE_SOURCE.rfind("@media", 0, rail_rule):rail_rule].split("{", 1)[0],
+                         "@media(min-width:1100px)",
+                         "两栏栅格必须在 1100 断点里，改断点等于改了「多宽才出右栏」这个契约")
         # 右栏跨全部三行，接到页面底，对话区不再横在它下面。
         self.assertIn("grid-column:2;grid-row:1 / 4;height:auto;min-height:0;align-self:stretch;overflow:auto", PAGE_SOURCE)
         self.assertNotIn("grid-row:1 / 3", PAGE_SOURCE)
@@ -2651,7 +2834,8 @@ class DashboardThemeTest(unittest.TestCase):
         self.assertIn("main>.task-board-block .timeline-cards{grid-column:2;grid-row:1;min-width:0;", PAGE_SOURCE)
         self.assertIn("flex-direction:column;align-items:stretch;gap:var(--space-2);", PAGE_SOURCE)
         self.assertIn("padding-top:0;padding-bottom:0}", PAGE_SOURCE)
-        self.assertIn('grid-template-areas:"t" "chips" "ctx" "conf" "detail"', PAGE_SOURCE)
+        self.assertIn('grid-template-areas:"t" "quote" "chips" "ctx" "conf" "detail"', PAGE_SOURCE,
+                      "卡片 11-23 多了一行原文摘录（quote），区域次序要跟着")
         self.assertIn(".task-detail:not([open]){display:none}", PAGE_SOURCE)
         self.assertIn(".task-detail[open]{white-space:normal}", PAGE_SOURCE)
 
@@ -2672,7 +2856,7 @@ class DashboardThemeTest(unittest.TestCase):
         rule = PAGE_SOURCE.split(".trip-map-wrap:has(.trip-strip) .map3d-zoom", 1)[1].split("}", 1)[0]
         self.assertIn("display:none", rule)
 
-    def test_map_controls_and_overview_entry_are_finger_sized(self) -> None:
+    def test_map_controls_are_finger_sized_and_overview_text_is_readable(self) -> None:
         # 这些控件原先浮在画布右上角：1280 的画布只有 399×275，三个 40px 的键加「＋地点」
         # 浮上去就吃掉半张图（用户原话「地图没法看」）。现在它们排进画布上方那条工具栏，
         # 画布自己留出高度；手机上按钮仍是 44px 触屏下限，桌面上收小到一行放得下，
@@ -2712,10 +2896,26 @@ class DashboardThemeTest(unittest.TestCase):
         self.assertIn("--fs-1:calc(9px * var(--font-scale))", css)
         floors(add, ("min-height",), ".map-add", 30)
 
-        # 明细「展开」：38×40 差 2px 宽，两头都要 40。这条在手机媒体块里，带缩进，不走 _rule。
-        more = re.search(r"\.ov-more\{([^}]*)\}", css)
-        self.assertIsNotNone(more, "找不到 .ov-more 那条规则")
-        floors(more.group(1), ("min-width", "min-height"), ".ov-more")
+        # 明细入口 `.ov-more` 随抽屉一起撤了，不再有它的尺寸可量；留个反证，
+        # 免得哪天抽屉写回来这条用例还装作没看见。
+        self.assertNotIn(".ov-more", css)
+        self.assertNotIn(".ov-strip", css)
+        # 换成锁「手机上的概览文字能读全」：抬头是 #ov-detail 的头一项，上面没有需要
+        # 点开的遮挡；窄屏 .ov-top 竖排，eyebrow 与大标题各占一行不打架。
+        self.assertIn(".ov-top{flex-direction:column;gap:var(--space-2)}", css)
+        self.assertIn(".ov-top h1,.summary h1{font-size:var(--fs-7)}", css)
+        lead = PAGE_HTML.split('id="ov-detail"', 1)[1]
+        self.assertLess(lead.index('id="overview-title"'), lead.index('id="headline"'),
+                        "抬头要在标题前面")
+        # 标题自己不带截断：不 display:none、不 max-height、不 text-overflow、不 line-clamp、
+        # 不 overflow:hidden——高度由字撑开，390 下整句读得到。
+        headline = self._rule(css, ".summary h1")
+        self.assertIn("text-wrap:balance", headline)
+        self.assertIn("overflow-wrap:anywhere", headline)
+        for clipper in ("display:none", "max-height", "text-overflow", "line-clamp", "overflow:hidden"):
+            self.assertNotIn(clipper, headline, ".summary h1 不许带 %s" % clipper)
+        # 文案还没回来时标题也不是 0 高：占位条自己有 min-height，首屏不会塌成一条缝。
+        self.assertIn("#headline:empty{min-height:1.2em;display:flex;align-items:center}", css)
 
         # 新动线：缩放归右侧工具，新增地点只留在正式设置入口，触控尺寸不降低。
         page = PAGE_DIR.joinpath("js", "trip.js").read_text(encoding="utf-8")

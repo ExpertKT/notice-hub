@@ -13,6 +13,9 @@ var PITCH = 0.62;
 // 站号那个圆点的像素高（.map3d-pin）。楼名要让开它，见下面的 dy。
 var PIN_H = 19;
 var stores = new WeakMap();
+// 每个容器一只 WebGLRenderer，重画时接着用：开抽屉那下高度动画每跳一帧就重画一次，
+// 每次都新建上下文的话一次 66ms（真速）到 230ms（4× CPU 降频），用户看到的就是掉帧。
+var painters = new WeakMap();
 // 已经画着的容器：底图数据晚到、或者换主题时，按这张表把图重画一遍。
 var hosts = [];
 // 缩放：1 就是「刚好装下全校那圈楼」，往两边各留三档左右。
@@ -366,17 +369,59 @@ function killMat(m) {
   if (Array.isArray(m)) { m.forEach(killMat); return; }
   if (typeof m.dispose === 'function') m.dispose();
 }
-function dispose(host) {
+function clear(host) {
   var old = stores.get(host);
   if (old) {
-    old.renderer.dispose();
     old.scene.traverse(function (node) {
+      // 灯也有要放的东西：阴影贴图是每盏灯一张 1024 的 render target，换灯不 dispose 就攒着。
+      if (node.isLight && node.shadow && typeof node.shadow.dispose === 'function') node.shadow.dispose();
       if (node.geometry && typeof node.geometry.dispose === 'function') node.geometry.dispose();
       killMat(node.material);
     });
     stores.delete(host);
   }
-  host.innerHTML = '';
+  // 画布是渲染器的，留着；标签层和上一轮残留的别的节点清掉。
+  var canvas = painters.get(host) && painters.get(host).domElement;
+  Array.prototype.slice.call(host.children).forEach(function (el) {
+    if (el !== canvas) host.removeChild(el);
+  });
+}
+
+// 一只容器只养一只渲染器：画布还在、上下文没丢就接着画。丢了上下文（显存被回收、
+// 驱动重置）再画也是黑的，只能重建一只。
+function painterOf(host) {
+  var painter = painters.get(host);
+  var lost = false;
+  if (painter) {
+    try { lost = !!(painter.getContext() && painter.getContext().isContextLost()); } catch (e) { lost = true; }
+  }
+  if (painter && !lost) return painter;
+  if (painter) {
+    try { painter.dispose(); } catch (e) { /* 已经坏了，重建 */ }
+    painters.delete(host);
+  }
+  painter = new THREE.WebGLRenderer({ antialias: true, alpha: true });
+  painter.shadowMap.enabled = true;
+  painter.shadowMap.type = THREE.PCFSoftShadowMap;
+  painter.domElement.setAttribute('aria-hidden', 'true');
+  painter.domElement.style.display = 'block';
+  painter.domElement.style.width = '100%';
+  painter.domElement.style.height = '100%';
+  painters.set(host, painter);
+  return painter;
+}
+
+function dispose(host) {
+  var painter = painters.get(host);
+  clear(host);
+  if (painter) {
+    painter.dispose();
+    // 只 dispose 不 force，上下文要等 GC 才还：3D/2D 来回切十几次就把浏览器的
+    // 十六个上下文额度用尽，之后每新建一只都立刻 Context Lost。
+    try { if (painter.forceContextLoss) painter.forceContextLoss(); } catch (e) { /* 旧浏览器没这个 */ }
+    painters.delete(host);
+    if (painter.domElement.parentNode === host) host.removeChild(painter.domElement);
+  }
   delete host.dataset.map3d;
   // 退回 SVG 时别把按钮留在那儿：那套图只认拖动，按了没反应比没有更糟。
   var box = host.parentNode && host.parentNode.querySelector('.map3d-zoom');
@@ -392,10 +437,29 @@ function putLabel(box, text, cls) {
 }
 
 function render(host, plan, opt, box, model) {
-  dispose(host);
   var W = box.width; var Hh = box.height;
   // 「窄」说的是小画布，不是窄窗口：桌面右栏只有 400 宽却有 430 高，楼名照样摆得开。
   var compact = W < 420 && Hh < 300;
+  // 同一份数据、只是画布尺寸变了（抽屉高度动画每一跳都会来一次）：楼和路还是同一堆，
+  // 拆了重搭一遍等于把着色器程序再编译一遍——60ms 里 25ms 就花在编译和链接上。
+  var prev = stores.get(host);
+  // 换个主题、换条走法（绕楼↔直线）都会用同一份 plan 重画：楼的颜色和路线形状都是搭场景
+  // 的时候定死的，这两种情况必须重搭，只有「尺寸变了、别的都没变」才能走快路。
+  var theme = (document.documentElement.dataset.theme || '') + '|' + token('--map-ground');
+  var line = lineMode();
+  if (prev && prev.plan === plan && prev.model === model && prev.theme === theme && prev.line === line) {
+    prev.W = W; prev.Hh = Hh; prev.compact = compact;
+    prev.camera.aspect = W / Hh;
+    prev.camera.updateProjectionMatrix();
+    var same = painterOf(host);
+    same.setPixelRatio(Math.min(2, window.devicePixelRatio || 1));
+    same.setSize(W, Hh, false);
+    if (same.domElement.parentNode !== host) host.appendChild(same.domElement);
+    paint(prev);
+    return true;
+  }
+  // 只拆场景，不拆渲染器：抽屉高度动画期间这张图要重画三四次。
+  clear(host);
   var byId = {};
   (plan.pois || []).forEach(function (p) { byId[p.id] = p; });
   var stops = [];
@@ -426,16 +490,15 @@ function render(host, plan, opt, box, model) {
 
   var scene = new THREE.Scene();
   var camera = new THREE.PerspectiveCamera(34, W / Hh, 1, reach * 60);
-  var renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
+  var renderer = painterOf(host);
   renderer.setPixelRatio(Math.min(2, window.devicePixelRatio || 1));
+  // 第三参 false：尺寸由 CSS 的 100% 说了算，这里只改绘图缓冲。
   renderer.setSize(W, Hh, false);
-  renderer.shadowMap.enabled = true;
-  renderer.shadowMap.type = THREE.PCFSoftShadowMap;
-  renderer.domElement.setAttribute('aria-hidden', 'true');
-  renderer.domElement.style.display = 'block';
-  renderer.domElement.style.width = '100%';
-  renderer.domElement.style.height = '100%';
-  host.appendChild(renderer.domElement);
+  // 阴影贴图是从灯那侧拍的，跟相机怎么摆、画布多大都没关系：只有楼重新搭过才要重画。
+  // 每帧自动重画的话，转个角度、拖一下游标都要再拍一张 1024 的深度图。
+  renderer.shadowMap.autoUpdate = false;
+  renderer.shadowMap.needsUpdate = true;
+  if (renderer.domElement.parentNode !== host) host.appendChild(renderer.domElement);
 
   var labelBox = document.createElement('div');
   labelBox.className = 'map3d-labels';
@@ -631,7 +694,7 @@ function render(host, plan, opt, box, model) {
   var state = {
     renderer: renderer, scene: scene, camera: camera, labelBox: labelBox,
     labels: labels, pins: pins, host: host, angle: startAngle, zoom: lastZoom,
-    plan: plan, opt: opt, model: model, cx: cx, cz: cz,
+    plan: plan, opt: opt, model: model, cx: cx, cz: cz, theme: theme, line: line,
     // 以前这里按「按钮浮在画布上」留了一圈安全区（上 78、右 44）：底图切换、缩放键、
     // ＋地点 现在都搬到了画布上方那一条工具栏里，「我在…」也不再浮着，画布上没有控件了。
     // 留着那一圈只会把北边那几栋楼的楼名整片吃掉——1280 的图 398×242 也够小，
