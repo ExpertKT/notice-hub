@@ -5358,14 +5358,19 @@ class QrViewportBrowserTest(unittest.TestCase):
                             page.route("**/api/agent/chat/stream",
                                        lambda route: route.fulfill(status=404, body="no stream here"))
                             open_authed_page(context, page, self.base, TOKEN)
-                            page.wait_for_function(
-                                "() => window.nhTrip && document.querySelector('#trip-map canvas, #trip-map svg')",
-                                timeout=20000)
+                            # 只等 trip.js boot 完，不等画布：还没排路线的那天整块不占位
+                            # （page.html 的 body:not(.has-route) .trip-stage:has(...)），
+                            # 宿主的 display:none 一挂，3D 那边看到 0 尺寸就不会建画布。
+                            # 画布要等路线落下来之后才有，所以那一条挪到 has-route 后面。
+                            page.wait_for_function("() => !!window.nhTrip", timeout=20000)
                             page.evaluate(submit)
                             page.wait_for_function(
                                 "() => document.getElementById('trip-route')"
                                 " && document.body.classList.contains('has-route')",
                                 timeout=30000)
+                            page.wait_for_function(
+                                "() => document.querySelector('#trip-map canvas, #trip-map svg')",
+                                timeout=20000)
                             page.wait_for_timeout(1200)
                             result = page.evaluate("""(route) => {
                                 const panel = document.getElementById('trip-route');
@@ -6523,8 +6528,31 @@ class QrViewportBrowserTest(unittest.TestCase):
                         " return els[els.length - 1].textContent; }")
                     self.assertIn(answer, bubble)
                     self.assertNotIn("我先按明天的课表", bubble)
-                    # 旁白没被丢掉：过程区里还读得到它。
-                    self.assertIn("我先按明天的课表", page.inner_text(".agent-trace"))
+                    # 旁白没被丢掉：它现在落在 #agent-log 那一层（按到达时间排），
+                    # 不再塞进 .agent-trace 里。只断言它在 #agent-log 会变弱——
+                    # 下面那条顺序锁才是真契约：旁白节点必须排在 .agent-trace 之前，
+                    # 谁要是把它改回「固定压在气泡/过程块上」就红。
+                    self.assertIn("我先按明天的课表", page.inner_text("#agent-log"))
+                    order = page.evaluate(
+                        """() => {
+                             const log = document.getElementById('agent-log');
+                             if (!log) return {ok: false, why: 'no-log'};
+                             const kids = Array.prototype.slice.call(log.children);
+                             const trace = log.querySelector('.agent-trace');
+                             const note = Array.prototype.filter.call(
+                               log.querySelectorAll('.agent-think'),
+                               (n) => n.textContent.indexOf('我先按明天的课表') >= 0)[0];
+                             if (!trace) return {ok: false, why: 'no-trace'};
+                             if (!note) return {ok: false, why: 'no-note'};
+                             return {ok: true, noteAt: kids.indexOf(note), traceAt: kids.indexOf(trace),
+                                     logText: log.textContent.length,
+                                     noteBeforeTrace: !!(note.compareDocumentPosition(trace) & 4)};
+                           }""")
+                    self.assertTrue(order["ok"], "旁白或过程块不在 #agent-log 这一层：%s" % order)
+                    self.assertTrue(order["noteBeforeTrace"],
+                                    "旁白排到过程块后面了（按时间排的次序被改回固定置顶）：%s" % order)
+                    self.assertLess(order["noteAt"], order["traceAt"],
+                                    "旁白的节点序号没排在过程块前面：%s" % order)
                     self.assertEqual(3, page.eval_on_selector_all(".agent-trace-list li", "rows => rows.length"))
                 finally:
                     safe_close(context)
@@ -7250,6 +7278,205 @@ class QrViewportBrowserTest(unittest.TestCase):
             self.assertIn(chinese, text)
         for raw in ("set_place", "plan_route", "poi_near", "points", "radius_m"):
             self.assertNotIn(raw, text)
+
+    def test_voice_hold_does_not_wake_the_dock_and_only_a_transcript_sends(self) -> None:
+        """按住说话：待机态按住不许把 dock 顶开，只有真拿到转写才发送。
+
+        `#agent-voice` 以前是 `click` 里先 `wakeAgentDock()` 再 `rec.start()`：一按麦克风
+        待机输入条就被顶开，而且按住期间没法上滑取消。这里用桩 `SpeechRecognition`
+        锁四条失败路径（缺一条这条交互就回到「点一下就弹对话框」）：
+        ① 按住期间 `#agent-dock` 仍是 idle，全屏遮罩在；
+        ② 桩不吐结果就松手：不发送、不展开，遮罩收起；
+        ③ 桩吐结果：先把 dock 置 awake，再出一条文本等于转写的气泡（顺序反了就是先弹空框）；
+        ④ 按住上滑 60px 再松手：abort 被调用，一条都不发。
+        ⑤ 反向锁：遮罩盖住页签是为了挡住「按住时随手一点跳走」，不是把页签永久埋掉——
+        按住期间页签中心的命中点必须是遮罩（页签本身仍在、仍有尺寸），松开后同一坐标
+        必须重新落在页签上、且真点得动（`aria-selected` 翻到设置页）。遮罩要是抬上去
+        忘了收，这条就红，而不是等人肉发现「设置点不开了」。
+        """
+        stub = """
+            (() => {
+              const log = {start: 0, stop: 0, abort: 0};
+              window.__voiceStub = log;
+              class Stub {
+                constructor() { window.__rec = this; }
+                start() { log.start++; }
+                stop() { log.stop++; }
+                abort() { log.abort++; }
+              }
+              window.SpeechRecognition = Stub;
+              window.webkitSpeechRecognition = Stub;
+            })();
+        """
+        state = """() => {
+            const dock = document.getElementById('agent-dock');
+            const scrim = document.querySelector('.voice-scrim');
+            return {
+              state: dock ? dock.getAttribute('data-state') : null,
+              scrimOn: !!(scrim && !scrim.hidden && Number(getComputedStyle(scrim).opacity) > 0.5),
+              bubbles: Array.from(document.querySelectorAll('#agent-log .agent-line-user'))
+                          .map(n => n.textContent),
+              stub: window.__voiceStub
+            };
+        }"""
+        centre = """() => { const b = document.getElementById('agent-voice').getBoundingClientRect();
+            return {x: b.left + b.width / 2, y: b.top + b.height / 2}; }"""
+        # 页签中心命中谁。量之前必须先盖掉那几个全屏 overlay：首启向导/公告/star 提示
+        # 的 z-index 都比页签高，不盖掉的话量到的是向导（第三种结果），「不许命中页签」
+        # 会绿得莫名其妙。盖掉之后这个点只可能落三种东西：页签、语音遮罩、或别的 bug。
+        hide_overlays = """() => {
+            for (const sel of ['.platform-setup-wizard', '#update-guide',
+                               '.announce-modal', '.star-prompt'])
+              for (const node of document.querySelectorAll(sel)) node.hidden = true;
+        }"""
+        hit = """() => {
+            const tab = document.getElementById('tab-settings-button');
+            const box = tab.getBoundingClientRect();
+            const node = document.elementFromPoint(
+                box.left + box.width / 2, box.top + box.height / 2);
+            const scrim = document.querySelector('.voice-scrim');
+            return {
+              tag: node ? node.tagName : null,
+              cls: node ? String(node.className || '') : null,
+              onTab: !!(node && (node === tab || tab.contains(node))),
+              inScrim: !!(node && scrim && scrim.contains(node)),
+              tabW: box.width, tabH: box.height,
+              tabVisible: getComputedStyle(tab).visibility !== 'hidden'
+                          && getComputedStyle(tab).display !== 'none',
+            };
+        }"""
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch(channel=BROWSER_CHANNEL, headless=True)
+            try:
+                context = browser.new_context(viewport={"width": 390, "height": 844})
+                try:
+                    context.add_init_script(stub)
+                    page = context.new_page()
+                    open_authed_page(context, page, self.base, TOKEN)
+                    page.set_default_timeout(15000)
+                    page.wait_for_function("() => !document.getElementById('nh-intro')")
+                    page.evaluate(hide_overlays)
+                    spot = page.evaluate(centre)
+                    idleHit = page.evaluate(hit)
+                    self.assertTrue(idleHit["onTab"],
+                                    "待机时页签中心就点不到页签了（还没按住）：%s" % idleHit)
+                    self.assertTrue(idleHit["tabVisible"], "页签在待机时不可见：%s" % idleHit)
+
+                    # ① 待机态按住
+                    page.mouse.move(spot["x"], spot["y"])
+                    page.mouse.down()
+                    page.wait_for_timeout(250)
+                    held = page.evaluate(state)
+                    self.assertEqual(held["state"], "idle",
+                                     "按住麦克风时 dock 被展开了：%s" % held)
+                    self.assertTrue(held["scrimOn"], "按住麦克风时没有全屏遮罩：%s" % held)
+                    self.assertEqual(held["stub"]["start"], 1, "rec.start 没被调一次：%s" % held)
+                    # ⑤ 按住期间：页签被遮罩挡着（不是被藏起来——它仍在、仍有尺寸）
+                    heldHit = page.evaluate(hit)
+                    self.assertFalse(heldHit["onTab"],
+                                     "按住说话时页签中心还是命中的页签，遮罩没挡住：%s" % heldHit)
+                    self.assertTrue(heldHit["inScrim"],
+                                    "按住时挡在页签上的是别的东西，不是语音遮罩：%s" % heldHit)
+                    self.assertGreater(heldHit["tabW"], 0, "页签被动没了尺寸：%s" % heldHit)
+                    self.assertGreater(heldHit["tabH"], 0, "页签被动没了尺寸：%s" % heldHit)
+                    self.assertTrue(heldHit["tabVisible"],
+                                    "遮罩把页签整个藏起来了（该盖不该藏）：%s" % heldHit)
+
+                    # ② 不吐结果就松手
+                    page.mouse.up()
+                    page.evaluate("() => window.__rec.onend && window.__rec.onend({})")
+                    page.wait_for_timeout(1200)
+                    silent = page.evaluate(state)
+                    self.assertEqual(silent["bubbles"], [],
+                                     "没拿到转写却发了一条：%s" % silent)
+                    self.assertEqual(silent["state"], "idle",
+                                     "没听清就把 dock 顶开了：%s" % silent)
+                    self.assertFalse(silent["scrimOn"], "没听清之后遮罩没收：%s" % silent)
+                    # ⑤ 松开之后：同一坐标重新命中页签
+                    afterHit = page.evaluate(hit)
+                    self.assertTrue(afterHit["onTab"],
+                                    "松开之后页签中心仍被遮罩挡着（设置再也点不开）：%s" % afterHit)
+
+                    # ② 之二 吐回来一个空转写：识别结果来了但一个字都没有，
+                    # 这条路径跟「压根没有 onresult」不是一回事（那条只走到 onend）。
+                    # 空串一样不许发出去，也不许把 dock 顶开。
+                    sp = page.evaluate(centre)
+                    page.mouse.move(sp["x"], sp["y"])
+                    page.mouse.down()
+                    page.wait_for_timeout(200)
+                    page.mouse.up()
+                    page.wait_for_timeout(100)
+                    page.evaluate(
+                        """() => { const r = window.__rec;
+                             r.onresult && r.onresult({results: [[{transcript: '', confidence: 0}]]});
+                             r.onend && r.onend({}); }"""
+                    )
+                    page.wait_for_timeout(1200)
+                    blank = page.evaluate(state)
+                    self.assertEqual(blank["bubbles"], [],
+                                     "空转写也发了一条消息：%s" % blank)
+                    self.assertEqual(blank["state"], "idle",
+                                     "空转写把 dock 顶开了：%s" % blank)
+                    self.assertFalse(blank["scrimOn"],
+                                     "空转写之后遮罩没收：%s" % blank)
+                    page.wait_for_timeout(300)
+                    blankHit = page.evaluate(hit)
+                    self.assertTrue(blankHit["onTab"],
+                                    "空转写之后页签被遮罩挡着：%s" % blankHit)
+
+                    # ③ 吐结果：先 awake 再出气泡
+                    page.evaluate("() => { document.getElementById('agent-log').innerHTML = ''; }")
+                    spot = page.evaluate(centre)
+                    page.mouse.move(spot["x"], spot["y"])
+                    page.mouse.down()
+                    page.wait_for_timeout(200)
+                    page.mouse.up()
+                    page.wait_for_timeout(100)
+                    said = "明天下午三点去图文信息楼取快递"
+                    page.evaluate(
+                        """(text) => { const r = window.__rec;
+                             r.onresult && r.onresult({results: [[{transcript: text, confidence: .9}]]});
+                             r.onend && r.onend({}); }""",
+                        said,
+                    )
+                    page.wait_for_timeout(600)
+                    done = page.evaluate(state)
+                    self.assertEqual(done["state"], "awake",
+                                     "转写拿到了 dock 却还是待机：%s" % done)
+                    self.assertEqual(done["bubbles"], [said],
+                                     "气泡文本不等于转写：%s" % done)
+
+                    # ④ 上滑取消
+                    spot = page.evaluate(centre)
+                    page.mouse.move(spot["x"], spot["y"])
+                    page.mouse.down()
+                    page.wait_for_timeout(150)
+                    page.mouse.move(spot["x"], spot["y"] - 90, steps=6)
+                    page.mouse.up()
+                    page.wait_for_timeout(400)
+                    cancelled = page.evaluate(state)
+                    self.assertEqual(cancelled["bubbles"], [said],
+                                     "上滑取消之后又发了一条：%s" % cancelled)
+                    self.assertGreaterEqual(cancelled["stub"]["abort"], 1,
+                                            "上滑取消没有 abort 录音：%s" % cancelled)
+
+                    # ⑤ 收尾：这一路按过、滑过、收过之后，页签必须还能真的点开——
+                    # 命中了但点不动（被别的浮层吃掉事件）等于同一个 bug 换了个样子。
+                    page.wait_for_timeout(400)
+                    page.evaluate(hide_overlays)   # 公告轮询可能又把某个 overlay 弹回来
+                    box = page.evaluate(
+                        """() => { const b = document.getElementById('tab-settings-button')
+                                        .getBoundingClientRect();
+                             return {x: b.left + b.width / 2, y: b.top + b.height / 2}; }""")
+                    page.mouse.click(box["x"], box["y"])
+                    page.wait_for_timeout(300)
+                    self.assertEqual(
+                        page.locator("#tab-settings-button").get_attribute("aria-selected"),
+                        "true", "按住说话之后再点设置页签点不动了（事件被残留浮层吃掉）")
+                finally:
+                    safe_close(context)
+            finally:
+                browser.close()
 
     def test_first_open_hides_the_red_bar_while_tasks_still_fail(self) -> None:
         """打开就爆红：页面可能来自 Service Worker 缓存，后端口还没起来。

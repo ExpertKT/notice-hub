@@ -29,6 +29,7 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from noticehub import host_actions, webapp  # noqa: E402
+from noticehub.application.campus import DEFAULT_POIS  # noqa: E402
 from noticehub import updater  # noqa: E402
 from noticehub import ics  # noqa: E402
 from noticehub import pairing  # noqa: E402
@@ -1266,8 +1267,11 @@ class DashboardThemeTest(unittest.TestCase):
         excerpts = [line for line in node.split("\n") if "addChip(" in line and "function addChip" not in line]
         self.assertNotIn("slice(", "".join(excerpts), "标签文本不许截")
         # 第 5 个标签（渠道 · 群）确实会被写出来——旧规则裁掉的正是它。
-        self.assertIn("if (sourceLabel) addChip('', sourceLabel + ' · ' + (sourceGroup || '未知群'));", node)
-        self.assertIn("else if (sourceGroup) addChip('', sourceGroup);", node)
+        # 拼名字只在 sourceText() 里做一次（manual 这类没有群的来源不回拼「· 未知群」），
+        # 卡片这边只负责把结果挂上当标签。
+        self.assertIn("var sourceLabel = sourceText(taskSource, sourceGroup);", node)
+        self.assertIn("if (sourceLabel) addChip('', sourceLabel);", node)
+        self.assertNotIn("sourceLabel + ' · '", node, "群名拼接归 sourceText，卡片不许再拼一次")
         # 那张卡上 5 个标签各自来自哪个判据，一条都不许少（少了就是丢数据）。
         for chip in ("if (task.deadline_text) addChip(",
                      "if (task.effective_urgent) addChip(",
@@ -1291,9 +1295,26 @@ class DashboardThemeTest(unittest.TestCase):
         self.assertIn("text-overflow:ellipsis", text)
         self.assertIn("overflow:hidden", text)
         self.assertIn("min-width:0", text)
-        src = self._rule(css, ".quote-src")
-        self.assertIn("white-space:nowrap", src)
-        self.assertIn("flex:none", src)
+        # 出处（谁 · 何时）搬出摘录、也不再跟状态胶囊同排：它是卡片自己的落款，
+        # 单独一行、靠右，排在胶囊那行下面。这里锁元素规则 + 那一行容器的规则，
+        # 摘录行只剩正文（正文那几条上面已锁）。
+        meta = self._rule(css, ".quote-meta")
+        self.assertIn("white-space:nowrap", meta)
+        self.assertIn("display:inline-flex", meta)
+        meta_row = self._rule(css, ".quote-meta-row")
+        self.assertIn("display:flex", meta_row)
+        self.assertIn("justify-content:flex-end", meta_row)
+        # 撑满正文列：正文是 flex/grid 子项，不 stretch 时这一行只有内容那么宽，靠右等于没靠。
+        self.assertIn("align-self:stretch", meta_row)
+        # 落款是整张卡的收尾行，不能关在正文列里：1280 上正文列只有 188 宽、卡宽 454，
+        # 右对齐到列右缘就成了浮在卡中间的碎片。窄屏靠 flex 100% 独占一行，宽屏靠 grid 的 meta 区。
+        full_row = re.search(
+            r"(?m)^[ \t]*main>\.task-board-block \.timeline-cards \.task>\.quote-meta-row\{([^}]*)\}", css)
+        self.assertIsNotNone(full_row, "main>.task-board-block .timeline-cards .task>.quote-meta-row")
+        self.assertIn("flex:0 0 100%", full_row.group(1))
+        self.assertIn("grid-area:meta", css)
+        # 分隔点只在「谁」也在时画：手工建的待办没有发送人，孤零零一个「·」挂在时间前面。
+        self.assertIn(".quote-meta .quote-who + .quote-when::before", css)
         # 整行是按钮，键盘也要有焦点环（点得开、也停得住）。
         self.assertIn("outline:2px solid var(--accent)", self._rule(css, ".quote:focus-visible"))
         # 桌面时间线里这一行占自己那一格：区域顺序是卡片真的排版顺序，缺了它就掉进隐式行。
@@ -1321,9 +1342,13 @@ class DashboardThemeTest(unittest.TestCase):
         # 元素是 span 不是 p：轮播卡整张是 <button>，块级元素塞进 button 会撑破它。
         self.assertIn("var row = el('span', 'quote');", quote_row)
         self.assertIn("row.appendChild(el('span', 'quote-text', excerpt));", quote_row)
-        # 出处 = 发送人 · 记下多久前，缺一项就只显示另一项。
-        self.assertIn("var who = [String(task.sender || '').trim(), at ? railAgo(at) : ''].filter(Boolean).join(' · ');", quote_row)
-        self.assertIn("if (who) row.appendChild(el('span', 'quote-src', who));", quote_row)
+        # 出处单独造一份（谁 · 何时），由调用方塞进胶囊那一排；摘录里不许再挂出处。
+        quote_meta = _js_body(PAGE_SOURCE, "function quoteMeta(task)")
+        self.assertIn("var who = String((task && task.sender) || '').trim();", quote_meta)
+        self.assertIn("if (who) meta.appendChild(el('span', 'quote-who', who));", quote_meta)
+        self.assertIn("if (at) meta.appendChild(el('span', 'quote-when', railAgo(at)));", quote_meta)
+        self.assertNotIn("quote-src", quote_row, "出处不许再挂回摘录里")
+        self.assertNotIn("sender", quote_row)
 
         node = self._task_node_source()
         # 主卡上这一行仍由 taskNode 接进来：有原文才有节点。
@@ -1337,10 +1362,23 @@ class DashboardThemeTest(unittest.TestCase):
         self.assertIn("quoteNode.addEventListener('click', openFullText);", node)
         self.assertIn("event.key === 'Enter' || event.key === ' ' || event.key === 'Spacebar'", node)
         self.assertIn("quoteNode.addEventListener('keydown'", node)
+        # 出处是卡片自己的落款：不再塞进胶囊那一排，单独一行靠右、排在整卡最末尾。
+        self.assertIn("var quoteMetaNode = quoteMeta(task);", node)
+        self.assertIn("var quoteMetaRow = null;", node)
+        self.assertIn("quoteMetaRow = el('div', 'quote-meta-row');", node)
+        self.assertIn("quoteMetaRow.appendChild(quoteMetaNode);", node)
+        # 挂点是 li.task 的末尾（acts 之后），不是 .body 里——见上面那条几何断言。
+        self.assertIn("if (quoteMetaRow) li.appendChild(quoteMetaRow);", node)
+        self.assertNotIn("body.appendChild(quoteMetaRow);", node,
+                         "落款挂在正文列里，宽屏右对齐会浮在卡片中间")
+        self.assertNotIn("chips.appendChild(quoteMetaNode)", node,
+                         "出处不许再跟状态胶囊同一排")
         # 轮播卡也用同一份：不许自己再拼一行摘录。
         spotlight = _js_body(PAGE_SOURCE, "function renderSpotlight(columns)")
         self.assertIn("var spotQuote = quoteRow(task);", spotlight)
         self.assertIn("if (spotQuote) slide.appendChild(spotQuote);", spotlight)
+        self.assertIn("var spotMeta = quoteMeta(task);", spotlight)
+        self.assertIn("if (spotMeta) meta.appendChild(spotMeta);", spotlight)
         # 详情就是那个 details：不许另建一份全文容器。
         self.assertEqual(node.count("el('details', 'task-detail')"), 1)
         self.assertNotIn("quoteNode.open", node)
@@ -1354,11 +1392,13 @@ class DashboardThemeTest(unittest.TestCase):
         spot = PAGE_SOURCE[PAGE_SOURCE.index("var tasks = [];", start):PAGE_SOURCE.index("function focusTaskCard", start)]
         # 标题还是主体，不许被来源顶掉。
         self.assertIn("slide.appendChild(el('span', 'sp-title', task.summary || task.text || ''));", spot)
-        # 来源标签走同一张 SOURCE_LABELS 表，QQ 必须在表里。
-        self.assertIn("var SOURCE_LABELS = {qqbot: 'QQ', dingtalk: '钉钉', chaoxing: '学习通', wechat: '微信'};", PAGE_SOURCE)
-        self.assertIn("var spotSource = SOURCE_LABELS[String(task.source || 'qqbot')];", spot)
-        self.assertIn("var spotFrom = spotSource ? (spotSource + ' · ' + (spotGroup || '未知群')) : spotGroup;", spot)
+        # 来源标签走同一张 SOURCE_LABELS 表，QQ 必须在表里；manual（手动/智能体新建）也在表里。
+        self.assertIn("var SOURCE_LABELS = {qqbot: 'QQ', dingtalk: '钉钉', chaoxing: '学习通', wechat: '微信', manual: '手动记录'};", PAGE_SOURCE)
+        self.assertIn("var spotFrom = sourceText(String(task.source || 'qqbot'), spotGroup);", spot)
         self.assertIn("if (spotFrom) meta.appendChild(el('span', 'chip', spotFrom));", spot)
+        # 拼「来源 · 群」只有 sourceText 一处：manual 没有群，只写「手动记录」，不许编出「未知群」。
+        self.assertIn("if (key === 'manual') return name;", PAGE_SOURCE)
+        self.assertNotIn("' · ' + (spotGroup || '未知群')", spot)
         # 来源排在标题下面那排状态里，跟截止/逾期同级；标题先入 DOM。
         self.assertLess(spot.index("sp-title"), spot.index("if (spotFrom) meta.appendChild"))
         # 卡片里的标签表跟 main 卡片共用一份：两边标签不许各写一套文案。
@@ -3461,6 +3501,155 @@ class TaskApiTest(unittest.TestCase):
         self.assertFalse(payload["ok"])
         self.assertEqual(payload["code"], "database_missing")
         self.assertIn("数据库文件不存在", payload["error"])
+
+    def test_backup_does_not_depend_on_user_temp_and_lands_under_data_dir(self) -> None:
+        """%TEMP% 在这台机上写不了，备份曾在所有实例里一律 500：
+        临时快照改落数据目录下的 backups/.tmp，%TEMP% 指到不存在的目录也得 200。"""
+        temp_root = Path(self.tmp.name) / "no-such-temp"
+        with mock.patch.object(tempfile, "tempdir", str(temp_root)):
+            status, headers, body = self._raw_request("/api/backup")
+        self.assertEqual(status, 200)
+        self.assertEqual(headers.get("Content-Type"), "application/zip")
+        with zipfile.ZipFile(io.BytesIO(body)) as archive:
+            self.assertEqual(archive.namelist(), ["data/digest.sqlite3"])
+        self.assertTrue((self.settings.data_dir / "backups" / ".tmp").is_dir())
+        self.assertFalse(temp_root.exists())
+
+    def test_poi_get_matches_plan_pois_and_requires_token(self) -> None:
+        """只读地点表：形状与 /api/agent/plan 的 plan.pois 一致，认证同一套。"""
+        self.settings.data_dir.mkdir(parents=True, exist_ok=True)
+        with mock.patch.dict(os.environ, {"NOTICEHUB_AGENT_SHELL": "1"}):
+            status, _, _ = self._raw_request("/api/agent/campus/poi", token="")
+            self.assertEqual(status, 401)
+            status, _, raw = self._raw_request("/api/agent/campus/poi")
+            self.assertEqual(status, 200)
+            payload = json.loads(raw)
+            self.assertTrue(payload["ok"])
+            self.assertEqual(payload["count"], len(payload["pois"]))
+            self.assertGreater(payload["count"], 0)
+            self.assertEqual(payload["projection"]["metersPerPixel"], 0.9)
+            _, _, plan_raw = self._raw_request("/api/agent/plan")
+        plan = json.loads(plan_raw)["plan"]
+        self.assertEqual([p["id"] for p in payload["pois"]], [p["id"] for p in plan["pois"]])
+        self.assertIn("aliases", payload["pois"][0])
+
+    def test_poi_write_lands_in_both_tables_and_delete_restores_builtin(self) -> None:
+        """设置页加一个地点：写进 campus_poi.json，GET 的两张表（poi 与 plan.pois）
+        都要看见它、片区跟着填的走；删掉回到内置，内置那条一个字都没被改。"""
+        self.settings.data_dir.mkdir(parents=True, exist_ok=True)
+        with mock.patch.dict(os.environ, {"NOTICEHUB_AGENT_SHELL": "1"}):
+            _, _, raw = self._raw_request("/api/agent/campus/poi")
+            base = json.loads(raw)
+            self.assertEqual(base["count"], len(base["pois"]))
+            builtin = {p["id"]: p for p in base["pois"]}
+            self.assertEqual(builtin["library"]["name"], "图书馆")
+
+            status, _, raw = self._raw_request(
+                "/api/agent/campus/poi",
+                method="POST",
+                payload={"action": "add", "name": "我的实验室", "x": 300, "y": 400, "zone": "教学区"},
+            )
+            self.assertEqual(status, 200)
+            added = json.loads(raw)
+            self.assertTrue(added["ok"])
+            poi_id = added["poi"]["id"]
+            self.assertTrue(poi_id.startswith("custom_"))
+            self.assertEqual(added["poi"]["zone"], "教学区")
+            self.assertEqual(added["count"], base["count"] + 1)
+            self.assertTrue((self.settings.data_dir / "campus_poi.json").is_file())
+
+            _, _, raw = self._raw_request("/api/agent/campus/poi")
+            shown = json.loads(raw)
+            row = next(p for p in shown["pois"] if p["id"] == poi_id)
+            self.assertEqual(row["name"], "我的实验室")
+            self.assertEqual(row["zone"], "教学区")
+            self.assertEqual(row["src"], "custom")
+            self.assertEqual(shown["count"], base["count"] + 1)
+
+            _, _, raw = self._raw_request("/api/agent/plan")
+            plan = json.loads(raw)["plan"]
+            self.assertEqual([p["id"] for p in plan["pois"]], [p["id"] for p in shown["pois"]])
+            plan_row = next(p for p in plan["pois"] if p["id"] == poi_id)
+            self.assertEqual((plan_row["name"], plan_row["zone"]), ("我的实验室", "教学区"))
+            self.assertEqual(plan["poi_count"], shown["count"])
+
+            status, _, raw = self._raw_request(
+                "/api/agent/campus/poi",
+                method="POST",
+                payload={"action": "edit", "id": poi_id, "name": "我的小实验室"},
+            )
+            self.assertEqual(status, 200)
+            _, _, raw = self._raw_request("/api/agent/campus/poi")
+            renamed = next(p for p in json.loads(raw)["pois"] if p["id"] == poi_id)
+            self.assertEqual(renamed["name"], "我的小实验室")
+
+            status, _, raw = self._raw_request(
+                "/api/agent/campus/poi", method="POST", payload={"action": "remove", "id": poi_id}
+            )
+            self.assertEqual(status, 200)
+            self.assertTrue(json.loads(raw)["ok"])
+            _, _, raw = self._raw_request("/api/agent/campus/poi")
+            back = json.loads(raw)
+            self.assertEqual(back["count"], base["count"])
+            self.assertNotIn(poi_id, [p["id"] for p in back["pois"]])
+            self.assertEqual(next(p for p in back["pois"] if p["id"] == "library")["name"], "图书馆")
+
+    def test_poi_broken_json_is_ignored_instead_of_failing(self) -> None:
+        """campus_poi.json 坏了（写一半断电）也要能起来：当没写过，表里仍是内置 27 条。"""
+        self.settings.data_dir.mkdir(parents=True, exist_ok=True)
+        (self.settings.data_dir / "campus_poi.json").write_text('[{"id": "custom_1",', encoding="utf-8")
+        with mock.patch.dict(os.environ, {"NOTICEHUB_AGENT_SHELL": "1"}):
+            status, _, raw = self._raw_request("/api/agent/campus/poi")
+        self.assertEqual(status, 200)
+        payload = json.loads(raw)
+        self.assertTrue(payload["ok"])
+        self.assertEqual(payload["count"], len(DEFAULT_POIS))
+        self.assertNotIn("custom_1", [p["id"] for p in payload["pois"]])
+
+    def test_agent_memory_lists_and_deletes(self) -> None:
+        with mock.patch.dict(os.environ, {"NOTICEHUB_AGENT_SHELL": "1"}):
+            self.store.remember("周三下午有实验课")
+            status, _, raw = self._raw_request("/api/agent/memory")
+            self.assertEqual(status, 200)
+            payload = json.loads(raw)
+            self.assertEqual(payload["count"], 1)
+            self.assertEqual(payload["memories"][0]["text"], "周三下午有实验课")
+            memory_id = payload["memories"][0]["id"]
+            status, _, raw = self._raw_request(
+                "/api/agent/memory", method="POST", payload={"action": "delete", "id": memory_id}
+            )
+            self.assertEqual(status, 200)
+            self.assertTrue(json.loads(raw)["ok"])
+            _, _, raw = self._raw_request("/api/agent/memory")
+        self.assertEqual(json.loads(raw)["count"], 0)
+
+    def test_settings_get_and_post_carry_the_agent_voice(self) -> None:
+        """设置页刷新后要回填语气/人设/称呼：GET 带这三项，写回去读得到，非法语气仍被拒。"""
+        env_path = Path(self.tmp.name) / ".env"
+        env_path.write_text("", encoding="utf-8")
+        self.settings.env_file = str(env_path)
+        status, _, raw = self._raw_request("/api/settings")
+        self.assertEqual(status, 200)
+        state = json.loads(raw)["agent"]
+        self.assertEqual((state["tone"], state["persona"], state["address"]), ("", "", ""))
+        self.assertIn("简洁", state["tones"])
+        self.assertEqual(state["persona_max"], 120)
+        status, _, _ = self._raw_request(
+            "/api/settings",
+            method="POST",
+            payload={"agent_tone": "简洁", "agent_persona": "像个学长，说话直接", "agent_address": "老板"},
+        )
+        self.assertEqual(status, 200)
+        _, _, raw = self._raw_request("/api/settings")
+        state = json.loads(raw)["agent"]
+        self.assertEqual(
+            (state["tone"], state["persona"], state["address"]), ("简洁", "像个学长，说话直接", "老板")
+        )
+        status, _, raw = self._raw_request("/api/settings", method="POST", payload={"agent_tone": "暴躁"})
+        self.assertNotEqual(status, 200)
+        self.assertIn("语气只能选", raw.decode("utf-8"))
+        _, _, again = self._raw_request("/api/settings")
+        self.assertEqual(json.loads(again)["agent"]["tone"], "简洁", "非法语气不许把现值改掉")
 
     def test_unauthorized_document_request_gets_html_hint_instead_of_json(self) -> None:
         """用户 2026-10-11 报的「到处都在加载中」：旧标签页里存着另一份安装的令牌，
@@ -9230,7 +9419,7 @@ class TaskApiTest(unittest.TestCase):
         self.assertEqual(frames[-1]["type"], "done")
         done = frames[-1]
         self.assertEqual(
-            {"ok", "fallback", "say", "changed", "session_id", "trace"}, set(done) - {"type"}
+            {"ok", "fallback", "say", "changed", "session_id", "trace", "chips"}, set(done) - {"type"}
         )
         steps = [frame["step"] for frame in frames if frame["type"] == "step"]
         # plan 那条可能被事后改写（这一轮改了待办，气泡换成工具那句），过程区按序号打补丁，

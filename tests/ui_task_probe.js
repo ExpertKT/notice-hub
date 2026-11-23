@@ -114,9 +114,16 @@
     check(!document.getElementById('ov-more') && !document.getElementById('ov-close')
       && !document.querySelector('.ov-strip') && !document.body.hasAttribute('data-ov-open'),
       '明细抽屉已经删掉，不该再出现入口/面板');
-    var mapBox = document.getElementById('trip-map').getBoundingClientRect();
-    // 实测 386px。200 只防「地图没了」，被压到 250 也算过；300 才是「地图还能看」。
-    check(mapBox.height >= 300, '手机概览把地图压成一条缝：' + Math.round(mapBox.height) + 'px');
+    // 没有路线的那天整块不占位（page.html 的 body:not(.has-route) .trip-stage:has(#trip-list .trip-empty)），
+    // 这时地图本来就不该在——这条要的正是「别留一块空」，量的是它真收成 0。有路线才锁「地图还能看」。
+    if (document.body.classList.contains('has-route')) {
+      var mapBox = document.getElementById('trip-map').getBoundingClientRect();
+      // 实测 386px。200 只防「地图没了」，被压到 250 也算过；300 才是「地图还能看」。
+      check(mapBox.height >= 300, '手机概览把地图压成一条缝：' + Math.round(mapBox.height) + 'px');
+    } else {
+      var stageBox = document.querySelector('.trip-stage').getBoundingClientRect();
+      check(stageBox.height === 0, '没排路线时那块空地图还占着 ' + Math.round(stageBox.height) + 'px');
+    }
     check(card.getBoundingClientRect().height > 0, '手机概览把待办列表顶没了');
     var askButton = card.querySelector('.task-ask'), askBox = askButton.getBoundingClientRect(), askHit = document.elementFromPoint(askBox.left + askBox.width / 2, askBox.top + askBox.height / 2);
     check(askBox.top >= 0 && askBox.bottom <= innerHeight && (askHit === askButton || askButton.contains(askHit)), '问智能体入口被遮住');

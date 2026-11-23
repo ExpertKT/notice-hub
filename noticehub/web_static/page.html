@@ -356,6 +356,12 @@ body:not([data-tab]) .workspace,body[data-tab=tasks] .workspace{display:none}
 .timeline-axis{display:none}
 /* 待办列表独立成块（不在概览里），所以这里给它自己的上下留白。 */
 .task-board-block{margin:var(--space-3) 0 var(--space-4);min-width:0}
+/* 桌面上这块是栅格第 2 行的滚动区（2550 行），下沿原本是刀切：滚到一半时下一张卡只剩
+   十几像素的顶边，看着就是一条空带，像有东西把后面的内容挡住了。还有内容没露出来时给
+   28px 渐隐，滚到底就收掉——跟概览卡、行程列表同一个口径，判据由 syncTimelineOverflow 标。 */
+.task-board-block[data-scroll="1"]{
+  -webkit-mask-image:linear-gradient(to bottom,#000 calc(100% - 28px),transparent);
+  mask-image:linear-gradient(to bottom,#000 calc(100% - 28px),transparent)}
 .timeline-board{display:flex;gap:var(--space-1);overflow-x:auto;align-items:stretch;padding-top:var(--space-2);width:100%;min-width:0;scrollbar-width:none}
 .timeline-board::-webkit-scrollbar{display:none;height:0}
 .timeline-lane{flex:0 0 auto;min-width:max-content;display:flex;flex-direction:column;gap:var(--space-2)}
@@ -453,6 +459,29 @@ body:not([data-tab]) .workspace,body[data-tab=tasks] .workspace{display:none}
 .agent-chip svg{width:14px;height:14px;stroke:currentColor;stroke-width:1.8;fill:none}
 .agent-voice svg{width:18px;height:18px;display:block}
 .agent-voice:disabled{color:var(--faint);border-color:var(--line)}
+/* 按住说话：整屏盖一层虚化，不再把 dock 顶开。波形只在浏览器真的报「听到声音」时才动
+   （JS 里 rec.onsoundstart/onspeechend 驱动），没声就停住——不做固定循环假装在录音。 */
+.voice-scrim{position:fixed;top:0;bottom:0;left:0;right:auto;width:100vw;z-index:950;display:grid;align-content:center;grid-auto-rows:min-content;place-items:center;gap:var(--space-4);padding:var(--space-6);background:color-mix(in srgb,var(--paper) 52%,transparent);-webkit-backdrop-filter:blur(10px) saturate(1.05);backdrop-filter:blur(10px) saturate(1.05);opacity:0;transition:opacity 160ms var(--ease-out);pointer-events:none;text-align:center}
+.voice-scrim[hidden]{display:none}
+/* 页签是 fixed;z-index:900：遮罩得抬到它上面（不改那条 900，它给别的浮层用），
+   并且显示期间取消 pointer-events:none，否则按住说话时随手一点就跳到设置页、录音还在跑。 */
+.voice-scrim.is-shown{opacity:1;pointer-events:auto}
+.voice-mic{display:grid;place-items:center;width:96px;height:96px;border:1px solid var(--line-strong);border-radius:var(--r-full);background:var(--paper-raise);color:var(--teal)}
+.voice-mic svg{width:36px;height:36px}
+.voice-wave{display:flex;align-items:center;justify-content:center;gap:6px;height:44px}
+.voice-wave i{display:block;width:4px;height:6px;border-radius:var(--r-full);background:var(--teal);transition:height 180ms var(--ease-out)}
+.voice-wave.is-live i{animation:voice-bar 720ms var(--ease-out) infinite alternate}
+.voice-wave.is-live i:nth-child(2){animation-delay:90ms}
+.voice-wave.is-live i:nth-child(3){animation-delay:180ms}
+.voice-wave.is-live i:nth-child(4){animation-delay:270ms}
+.voice-wave.is-live i:nth-child(5){animation-delay:60ms}
+.voice-wave.is-live i:nth-child(6){animation-delay:230ms}
+.voice-wave.is-live i:nth-child(7){animation-delay:140ms}
+.voice-wave.is-live i:nth-child(8){animation-delay:300ms}
+.voice-wave.is-live i:nth-child(9){animation-delay:200ms}
+@keyframes voice-bar{from{height:6px}to{height:32px}}
+.voice-status{margin:0;font-size:var(--fs-3);color:var(--dim)}
+.agent-voice[data-listening=true]{border-color:var(--teal);color:var(--teal);background:var(--teal-soft)}
 .agent-trace{align-self:flex-start;max-width:68ch;font-size:var(--fs-2);line-height:1.5}
 .agent-trace-list{margin:var(--space-2) 0 0;padding:0 0 0 var(--space-5);list-style:none;display:grid;gap:var(--space-2);border-left:1px solid var(--line)}
 .agent-trace-list li{color:var(--muted);overflow-wrap:anywhere}
@@ -552,11 +581,44 @@ main:has(#agent-dock[data-state=awake]) .pane-split-map:hover::before{height:1px
 /* 一点余量都没有时（1280 上左栏被今日概览占满，对话区上下限相等）就别画把手：
    一根拉不动的把手比没有更糟。JS 在 applyChatSplit 里按实测区间决定 hidden。 */
 .pane-split[hidden]{display:none}
-/* 对话区往上拉时，常做提示与示例句让位：输入框必须留在卡片里（390 上整页刚好一屏，
-   没有滚动余量，不让位就只能把输入框挤出屏幕——实测拉到 492 输入框跑到 y=923，人看不见）。 */
-#agent-dock.is-chat-tall #agent-routines,
+/* 对话区往上拉时只让示例句（那几句「试试这样说」）收起来：它是引导语，拉过一次的人不需要。
+   常做事项那条不再跟着消失（用户 16:23：「展开状态 dock 的上拉会导致这一部分突然消失」，
+   他选中的就是 trip-chip 那行）——拉高省下的空间由记录区吃掉，不让常做事项让位。 */
 #agent-dock.is-chat-tall #agent-samples{display:none}
 @media (max-width:760px){.pane-split{height:26px}}
+/* 对话这条把手是「dock / 上面那块（待办板或行程）」的分界，不是记录区内部的伸缩条：
+   往上拖 dock 自己长高、上面那块同量让出（用户 16:04：「这个是用来调整 dock 和 board 的占比的」）。
+   以前它只改 #agent-log 的高度，可伸缩的只有「让位」出来的那 54px，板子一动不动。
+   把手排到卡片最上沿（DOM 不动，用 order）：留在记录区下沿的话手往上走、线跟着往下跑，方向是反的。 */
+#agent-dock[data-state=awake] .pane-split-chat{order:-1}
+/* 拖过之后 dock 的高度是显式像素：让记录区吃掉这段增量，不然多出来的空白会堆在输入栏下面。
+   自然高度那条（min(240px,30dvh) / min(240px,40dvh)）仍然管「没拖过」的默认值。 */
+main:has(#agent-dock[data-state=awake]) #agent-dock.is-chat-sized .agent-log{flex:1 1 auto;height:auto;min-height:0}
+/* 手机待机：输入条是 fixed（z-index 6），把手留在文档流里就被压在它下面——对把手中心做
+   elementFromPoint 命中的是 agent-input，用户 11-23 报「地图把手没了」。
+   待机时把手改成和输入条同一套 fixed：left/width 照抄（100vw，连 scrollbar 槽一起盖），
+   bottom 用输入条自己那条算式再加上它的实测高度，于是把手底边正好压在输入条上沿。
+   不选 sticky：它的 insets 是对滚动容器的底边算的，390 实测比视口底边高 68.5px，落点差一截。
+   手机上这一栏滚到底也只有一百来像素，固定住的把手不会飘到和内容无关的地方。
+   awake 与桌面一概不碰——那时把手本来就在输入条之上。 */
+@media (max-width:760px){
+  /* 整条规则挂在 --nh-dock-h 上：JS 没量到（脚本报错、dock 还没渲染）就整条失效，把手退回
+     文档流、照旧被输入条压住——宁可看不见，也不能让它浮在输入条上把发送键挡掉。 */
+  html[style*="--nh-dock-h"] main:has(#agent-dock[data-state=idle]) .pane-split-map{
+    position:fixed;
+    left:0;right:auto;width:100vw;
+    bottom:calc(var(--nh-botbar-h, 72px) + env(safe-area-inset-bottom,0px) + var(--nh-dock-h, 0px));
+    z-index:7;
+    margin:0;
+    background:var(--paper);
+  }
+  /* 贴边后这条 1px 线正好压在输入条上沿；--line 在纸色上只有 1.1:1，看不清，这里用墨色调出来
+     （实测 ≥3:1），仍是同一条线，只是能看见。 */
+  html[style*="--nh-dock-h"] main:has(#agent-dock[data-state=idle]) .pane-split-map::before{
+    top:auto;bottom:0;transform:none;
+    background:color-mix(in srgb, var(--ink) 62%, var(--paper));
+  }
+}
 /* ── 今天几趟：校园地图 + 行程 ──────────────────────────────────────
    常态并排；唤醒对话后行程让位，地图收成一条窄带（见 main:has 那几条）。
    颜色走 --map-*，SVG 是 JS 画的，取色从 CSS 变量读，明暗两套都跟着变。 */
@@ -861,8 +923,15 @@ body.is-chip-drag :is(header.top-shell,#overview,.task-spotlight,.task-board-blo
    宽屏不收起待办和地图：底下五分之二固定是对话区，点输入框只在这一块里展开记录。
    这里只管 1099 以下，省得两套规则打架。 */
 @media(max-width:1099px){
-main:has(#agent-dock[data-state=awake]) .trip-stage{display:block;flex:none;height:auto;min-height:0}
-main:has(#agent-dock[data-state=awake]) .agent-dock{flex:1}
+/* 唤醒对话（窄屏）：行程让位，地图收成一条窄带，对话占住剩下的高度。
+   行程那块要能被 dock 抢高度 —— 原来写 flex:none，它咬住内容高度不放，dock 再长也顶不上去；
+   改成 flex:1 1 0% 加 overflow:hidden，鼠标往上拉时由它让、由 dock 吃。 */
+main:has(#agent-dock[data-state=awake]) .trip-stage{display:block;flex:1 1 0%;height:auto;min-height:0;overflow:hidden;margin-bottom:0}
+/* dock 醒着的时候别 flex:1：flex-basis 0% 会盖掉 setChatDockHeight() 写进去的像素高度，
+   把手拖到哪儿都停不住（1046×1135 实测拉了 240 像素、dock 高一点没变）。
+   margin-top:auto 让它在没占满时贴着 main 底边：不然行程被收起后 dock 会浮在 main 顶上半年空着，
+   底边不在视口底，把手能拉的上限也跟着少一截（390 实测顶到 24，要求 16）。 */
+main:has(#agent-dock[data-state=awake]) .agent-dock{flex:none;margin-top:auto}
 main:has(#agent-dock[data-state=awake]) .trip-side,
 main:has(#agent-dock[data-state=awake]) #trip-map-meta,
 main:has(#agent-dock[data-state=awake]) #trip-legend,
@@ -873,9 +942,9 @@ main:has(#agent-dock[data-state=awake]) .trip-map-wrap{height:104px}
    104~280px 上 +/−/⟲ 按不了，留着只是噪音，收起。 */
 body:not(.has-route) main:has(#agent-dock[data-state=awake]) .map-modes{position:absolute;margin:0}
 body:not(.has-route) main:has(#agent-dock[data-state=awake]) .map3d-zoom{display:none}
-/* 说话的时候把概览收起：一屏只留行程条和对话，别让待办卡片抢掉一半高度。
-   待办列表已经从概览里搬出来，这里要一并收，否则对话被它挤掉一截。 */
-main:has(#agent-dock[data-state=awake]) .summary,
+/* 说话的时候把待办列表收起：一屏只留行程条和对话。
+   概览（.summary，今日行程那张卡）不再跟着收——它一收，chatCeiling() 的基准就掉到 8，
+   把手拖到顶也停在那儿（1046×1135 实测 dock 顶 446 vs 概览底 225+12）。 */
 main:has(#agent-dock[data-state=awake]) .task-board-block{display:none}
 /* 上面这几处（.trip-side/#trip-map-meta/#trip-legend/.trip-map-note 随对话收起、.summary/.task-board-block 随对话隐藏）
    都在 display:none 与可见之间硬切，和浮层的抽屉上升同一帧跳出来——「拉出没有曲线过渡」一半是它们在跳。
@@ -885,11 +954,18 @@ main:has(#agent-dock[data-state=awake]) .trip-side,
 main:has(#agent-dock[data-state=awake]) #trip-map-meta,
 main:has(#agent-dock[data-state=awake]) #trip-legend,
 main:has(#agent-dock[data-state=awake]) .trip-map-note,
-main:has(#agent-dock[data-state=awake]) .summary,
 main:has(#agent-dock[data-state=awake]) .task-board-block{animation:surface-fade 120ms var(--ease-out)}
+/* 还没排路线（行程条是「今天没有要出门的事」那个空标记）：地图那块整块不占位。
+   它咬住 .trip-stage 的 min-height:220，1046 宽实测卡底到 dock 顶空出 248px。
+   判据挂在真实渲染出来的空标记上，不靠 body 上的类：抓不到行程时那里是「读行程失败…」
+   加一个重试按钮，不是空标记，于是这块照旧显示——失败态不许跟着一起藏掉。 */
+body:not(.has-route) .trip-stage:has(#trip-list .trip-empty){display:none}
 }
 /* 窄屏：地图在上、行程在下，整页滚。 */
 @media(max-width:720px){
+  /* 手机上唤醒时概览照旧收起：一屏就那么高，对话要能拉到顶（顶到 16），
+     留着「今日行程」卡只会把上限抬到卡片底下。平板（721–1099）相反，留着它当上限基准。 */
+  main:has(#agent-dock[data-state=awake]) .summary{display:none}
   /* 窄屏：地图固定一块高度，行程整段排在下面，整页跟着手滑滚，不再切内部滚动条。 */
   body:not([data-tab]) main,body[data-tab=tasks] main{overflow-y:auto}
   /* 底部安全区：main 是整页滚动容器，底 padding 只有 24px，而底部 tab 栏固定占 72px。
@@ -946,6 +1022,11 @@ main:has(#agent-dock[data-state=awake]) .task-board-block{animation:surface-fade
      不然透明底让行程卡看起来被一刀切断（390#2）。 */
   .agent-dock[data-state=idle]{position:sticky;bottom:0;z-index:5;flex:none;flex-direction:column;justify-content:center;align-items:stretch;margin-top:auto;padding:var(--space-2) 0;background:var(--paper);border:0;border-top:1px solid var(--line);border-radius:0}
   .agent-dock[data-state=idle] .agent-count{position:static;padding:0 var(--space-4)}
+  /* 展开态「待办 N 件」跟输入框对齐到同一条竖线：基础规则带 32px 左内边距 + 2px 左边线，
+     手机上实测文字在 51，输入框在 17.5，差 33.5px —— 就是用户看到的「歪出去一截」。
+     文字直接贴到那道人没事就不画的竖线上：左内边距清零，线留 2px，margin 把线拉出盒子外
+     2px 抵掉它自己占的宽度，于是文字落在 17（展开态目标值，跟输入框 17.5 差 0.5）。 */
+  .agent-dock[data-state=awake] .agent-count{padding-left:0;margin-left:-2px}
   .agent-dock[data-state=idle] .agent-form{width:100%;padding:0 var(--space-4) var(--space-1)}
 }
 .trip-route{display:flex;flex-wrap:wrap;align-items:center;gap:var(--space-1) var(--space-3);padding:var(--space-2) 0;font-size:max(12px,var(--fs-2))}
@@ -1173,12 +1254,21 @@ details.section:not([open])>ul{display:none}
    超了用省略号，出处（谁 · 何时）钉在右端不换行。整行可点，展开的是下面已有的
    那个 details，全文只走这一条路径（见 taskNode 里的 openFullText）。
    前缀不带 .task：上面那张轮播卡（.sp-slide）里同一行也用它，颜色和间距只写这一处。 */
-.quote{display:flex;align-items:baseline;gap:var(--space-2);min-width:0;
+.quote{display:flex;align-items:baseline;min-width:0;
   margin:1px 0 0;padding-left:var(--space-2);border-left:2px solid var(--sand);
   font-size:var(--fs-2);line-height:1.4;color:var(--muted);cursor:pointer}
 .quote:focus-visible{outline:2px solid var(--accent);outline-offset:1px;border-radius:var(--r-1)}
 .quote-text{flex:1 1 auto;min-width:0;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
-.quote-src{flex:none;color:var(--faint);white-space:nowrap}
+/* 出处（谁 · 何时）是卡片自己的落款：单独一行、靠右，排在状态胶囊那一行下面。
+   正文归正文、状态归状态、落款归落款，三层各自成行；轮播卡里跟状态同一排（整张卡是 button，
+   再多一行会把标题挤小），结构仍是同一份 quoteMeta。 */
+.quote-meta{display:inline-flex;align-items:baseline;gap:6px;font-size:11px;color:var(--dim);
+  letter-spacing:.02em;white-space:nowrap}
+.quote-meta-row{display:flex;justify-content:flex-end;align-items:baseline;
+  align-self:stretch;width:100%;min-width:0;margin-top:var(--space-1);overflow:hidden}
+/* 分隔点只在「谁」也在时才画：手工建的待办没有发送人，只剩时间，前置的「·」就成了悬空符号。 */
+.quote-meta .quote-who + .quote-when::before{content:"·";margin-right:6px;opacity:.6}
+.quote-meta .quote-who{max-width:14em;overflow:hidden;text-overflow:ellipsis}
 /* 轮播卡里那一行：整张卡本身是 button，摘录只当文本，省略号照旧由 .quote-text 收，
    这里只保证它不把卡撑宽（button 是 flex 列，nowrap 的子元素会把 min-content 顶出去）。 */
 .sp-slide .quote{min-width:0;max-width:100%;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
@@ -1372,6 +1462,18 @@ input[type=checkbox]:disabled{opacity:.42;cursor:not-allowed}
 .month-controls .calendar-toggle{display:none}
 /* 网格用 2px 间隙（原型 .cal-grid gap:2px）；星期行同步，否则列不对齐 */
 .weekday-row,#calendar{display:grid;grid-template-columns:repeat(7,minmax(0,1fr));gap:2px}
+/* 折叠得真的折。早年只有 JS 在加减 .calendar-collapsed，样式层一条规则都没有，于是
+   「查看月历／收起月历」只改自己的字、网格一动不动（用户点了以为卡了）。只折面板内部
+   （星期行/网格），标题行与按钮始终在——#calendar-panel 会被整块搬进「待办」页。 */
+.calendar-panel.calendar-collapsed .weekday-row,
+.calendar-panel.calendar-collapsed #calendar{display:none}
+/* 展开是一次重排，按项目动效口径不给高度加过渡（display/height 不做动画），
+   用 160ms 的落位淡入代替；减动效时即时。 */
+.calendar-panel.calendar-unfold .weekday-row,
+.calendar-panel.calendar-unfold #calendar{animation:calendar-unfold 160ms var(--ease-out) both}
+@keyframes calendar-unfold{from{opacity:0;transform:translateY(-4px)}to{opacity:1;transform:none}}
+/* 减动效由文件末尾那条全局 @media (prefers-reduced-motion:reduce) 兜住（和别处同一个口径），
+   这里不再单开一个媒体块：那会变成样式表里第一个减动效块，按块切片找规则的用例就切错地方。 */
 .weekday-row{margin-bottom:var(--space-1);color:var(--faint);font-size:var(--fs-3);text-align:center}
 .calendar-day{
   position:relative;min-width:0;min-height:44px;padding-top:4px;
@@ -1390,7 +1492,6 @@ input[type=checkbox]:disabled{opacity:.42;cursor:not-allowed}
 /* 格子里只画圆点：一件待办一个点，最多 3 个；文字与「+N」都进当天详情面板 */
 .calendar-evs{position:absolute;bottom:5px;left:50%;transform:translateX(-50%);display:flex;gap:3px}
 .calendar-evs i{width:4px;height:4px;border-radius:var(--r-circle);background:var(--teal)}
-.calendar-note{margin:var(--space-2) 0 0;color:var(--dim);font-size:var(--fs-3);line-height:1.55}
 .calendar-detail{
   margin-top:var(--space-3);padding-top:var(--space-3);
   border:0;border-top:1px dashed var(--line);border-radius:0;background:transparent;
@@ -2199,7 +2300,8 @@ html[data-theme=dark] .calendar-day.today{background:var(--teal-soft)}
 /* 排除 checkbox：它是自绘的胶囊开关，background 简写会重置它的
    position / repeat / size（实测未选中态圆钮被甩到左上角）。 */
 html[data-theme=dark] input:not([type=checkbox]),html[data-theme=dark] select,html[data-theme=dark] textarea{background:var(--paper-alt);border-color:var(--line)}
-html[data-theme=dark] .btn.primary:hover:not(:disabled){background:var(--ink);color:var(--paper)}
+/* 反白按钮悬停留的是实心色：描边也要一起反白，不然边上留一圈橄榄色。 */
+html[data-theme=dark] .btn.primary:hover:not(:disabled){background:var(--ink);color:var(--paper);border-color:transparent}
 html[data-theme=dark] #status,html[data-theme=dark] .hosting-warning,html[data-theme=dark] .chaoxing-expired-banner{color:var(--warn)}
 html[data-theme=dark] .action-feedback[data-state=error]{color:var(--ink)}
 /* ── 深色下的 hover / 选中底 ───────────────────────────────────────
@@ -2225,7 +2327,10 @@ html[data-theme=dark] #tab-settings .settings-group>summary:hover,
 html[data-theme=dark] .notice-open:hover,
 html[data-theme=dark] .notice-close:hover,
 html[data-theme=dark] .notice-modal-close:hover,
-html[data-theme=dark] .btn:not(:disabled):hover,
+/* 只服务 plain/ghost：这条特异性 (0,4,1) 会压过 :1264 的 .btn.filled:hover，
+   而它只写底色与字色、不写描边 —— 实心按钮悬停时就会变成「黑药丸套一圈亮橄榄边」。
+   实心/主色/危险三种各有自己的悬停配色，这里不再抢。 */
+html[data-theme=dark] .btn:not(.filled):not(.primary):not(.destructive):not(:disabled):hover,
 html[data-theme=dark] .btn.plain:not(:disabled):hover,
 html[data-theme=dark] .btn.ghost:not(:disabled):hover
 {background:var(--paper-sink);color:var(--ink)}
@@ -2291,6 +2396,9 @@ html[data-theme=dark][style*="--teal"] .map-tools>button[aria-pressed=true]{
   .calendar-panel .panel-heading{flex-direction:column;align-items:stretch}
   .calendar-panel .month-controls{flex-wrap:wrap}
   .calendar-panel .month-controls button{flex-shrink:0;white-space:nowrap}
+  /* 窄屏默认折起日历，那就必须给一个能展开的入口：基础规则把按钮藏了（桌面不需要折叠入口），
+     在窄屏单独放出来，否则折起来就再也打不开。 */
+  .calendar-panel .month-controls .calendar-toggle{display:inline-flex}
   :root{--island-pad:var(--space-6)}
   body{padding-bottom:calc(var(--nh-botbar-h, 72px) + env(safe-area-inset-bottom))}
   .masthead-row{
@@ -2517,6 +2625,26 @@ html[data-theme=dark][style*="--teal"] .map-tools>button[aria-pressed=true]{
      没做「+N 展开」：那是把信息藏到多一次点击后面，换行更直接，也不用多一套展开状态。 */
   main>.task-board-block .timeline-cards .task .chips{grid-area:chips;flex-wrap:wrap;margin:0}
   main>.task-board-block .timeline-cards .task .quote{grid-area:quote}
+  /* 落款（谁 · 何时）是整张卡片的收尾行，靠右下角。它原来挂在 .body 里：正文列在
+     1280 上只有 188 宽（右边一排按钮占掉其余），右对齐后浮在卡片中间，看着像被丢下的
+     碎片。改挂在 li.task 末尾，卡片行向 flex 允许换行，这一行占满 100% 宽度单独成行，
+     右沿就与「详情」按钮对齐。 */
+  main>.task-board-block .timeline-cards .task>.quote-meta-row{flex:0 0 100%;margin-top:0}
+  /* 窄屏（≤760）卡片本身就允许换行（见 .task{flex-wrap:wrap}），落款靠 100% 就独占一行；
+     宽屏必须换 grid：行向 flex 不能换行，100% 的落款会把正文和按钮一起挤扁。 */
+  @media(min-width:761px){
+    main>.task-board-block .timeline-cards .task{
+      display:grid;grid-template-columns:auto minmax(0,1fr) auto;
+      grid-template-areas:"mark body acts" "mark meta meta";align-items:start;
+      /* 三列之间的间距不能用 column-gap：没待确认标记时 mark 列宽 0，gap 还在，
+         整块正文会莫名右移 16px（1280 实测 200→216）。间距交给 padding。 */
+      column-gap:0;
+    }
+    main>.task-board-block .timeline-cards .task>.candidate-mark{grid-area:mark;align-self:start;margin-right:var(--space-2)}
+    main>.task-board-block .timeline-cards .task>.body{grid-area:body;padding-right:var(--space-4)}
+    main>.task-board-block .timeline-cards .task>.acts{grid-area:acts;padding-left:var(--space-4)}
+    main>.task-board-block .timeline-cards .task>.quote-meta-row{grid-area:meta}
+  }
   main>.task-board-block .timeline-cards .task .task-detail{grid-area:detail;margin:0;min-width:0}
   main>.task-board-block .timeline-cards .task .task-detail:not([open]){display:none}
   main>.task-board-block .timeline-cards .task .task-detail[open]{white-space:normal}
@@ -2544,6 +2672,12 @@ html[data-theme=dark][style*="--teal"] .map-tools>button[aria-pressed=true]{
      1280×900 上 30dvh=270 不生效、就是 240；窗口压到 700 高时缩小到 210，
      免得第 3 行把 main 顶出去把输入栏裁掉。 */
   main>#agent-dock[data-state=awake]{height:auto}
+  /* 拖到顶要能顶到概览下沿 +12（chatCeiling 那条线），可 main 是网格，概览与对话之间还隔着
+     待办板那一行和两条 20px 行距：板子收成 0 之后，对话顶边仍停在概览下沿 +40。
+     margin-top 取负，把两条行距里多出来的 28px 还给对话（12 就是留给概览的那道缝）：
+     行高按 margin box 算，所以网格不溢出（pageOverflow 仍 0），而对话的顶边正好落在 +12。
+     1280×800 实测：不写这条停 267.7，写了停在 240.4。休息高度（418）时不溢出，位置不变。 */
+  main:has(#agent-dock[data-state=awake])>#agent-dock{margin-top:calc(12px - 2 * var(--space-5))}
   main>#agent-dock[data-state=awake] .agent-log{flex:none;height:min(240px,30dvh);min-height:0}
   /* 待机时计数贴左上角、常做事项一条排开、输入框占整行（跟 390 同一套竖排）。
      行布局那版把计数塞在输入框左边，常做事项就没地方站，才一直藏着。 */
@@ -2922,7 +3056,7 @@ html[data-motion=paused] #headline:empty::after{animation:none!important}
       <button id="agent-collapse" class="agent-collapse" type="button" aria-label="收起对话，回到地图" title="收起对话"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg></button>
     </div>
     <div id="agent-log" class="agent-log" role="log" aria-live="polite"><p class="agent-empty">今天还有什么事？或者：把取快递改到明天</p></div>
-    <button id="chat-split" class="pane-split pane-split-chat" type="button" role="separator" aria-orientation="horizontal" aria-label="拖动调整对话区高度，双击还原" aria-valuemin="120" aria-valuenow="240" aria-valuemax="480" title="拖动调整对话区高度，双击还原"><span class="pane-split-bar" aria-hidden="true"></span><span class="pane-split-read" aria-hidden="true"></span></button>
+    <button id="chat-split" class="pane-split pane-split-chat" type="button" role="separator" aria-orientation="horizontal" aria-label="拖动调整对话区和上面待办的高度，双击还原" aria-valuemin="120" aria-valuenow="240" aria-valuemax="480" title="拖动调整对话区和上面待办的高度，双击还原"><span class="pane-split-bar" aria-hidden="true"></span><span class="pane-split-read" aria-hidden="true"></span></button>
     <section id="agent-routines" class="agent-routines" aria-label="常做的事" hidden><div id="agent-routines-slot"><div id="trip-routine-chips" class="trip-routine-chips"></div></div></section>
     <div id="agent-samples" class="agent-samples" aria-label="试试这样说">
       <button type="button" class="agent-sample">明天下午帮我排一下事，我在博雅居</button>
@@ -3104,7 +3238,6 @@ html[data-motion=paused] #headline:empty::after{animation:none!important}
     <section id="calendar-panel" class="surface calendar-panel" aria-labelledby="calendar-title">
        <div class="panel-heading"><div><span class="eyebrow">今日行程</span><h2 id="calendar-title">月历</h2></div><div class="month-controls"><button id="calendar-toggle" class="btn calendar-toggle" type="button" aria-expanded="false" aria-controls="calendar">查看月历</button><button id="cal-prev" class="mini-btn" type="button" aria-label="上一月" title="上一月"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 5l-7 7 7 7"/></svg></button><button id="cal-next" class="mini-btn" type="button" aria-label="下一月" title="下一月"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 5l7 7-7 7"/></svg></button><button id="cal-today" class="btn tinted sm" type="button">今天</button></div></div><div class="weekday-row" aria-hidden="true"><span>日</span><span>一</span><span>二</span><span>三</span><span>四</span><span>五</span><span>六</span></div>
        <div id="calendar" aria-label="任务月历"></div>
-       <p class="calendar-note">格子里只留圆点：有事项才画，每格最多 3 个；点一下日期格（或键盘回车）看当天全部事项与截止时刻。</p>
        <div id="calendar-detail" class="calendar-detail" role="region" aria-live="polite" aria-label="当天全部事项" hidden></div>
      </section>
   </div>
@@ -4340,7 +4473,17 @@ function actionButton(label, action, cls) {
 
 var CATEGORY_LABELS = {urgent: '紧急', action: '待办', academic: '学业', info: '通知'};
 // QQ 是主渠道，原先没有对应标签，QQ 来的卡就只剩群名 chip、看不出消息从哪个渠道来。
-var SOURCE_LABELS = {qqbot: 'QQ', dingtalk: '钉钉', chaoxing: '学习通', wechat: '微信'};
+// manual 是手动新建与智能体新建的那种卡：它们压根没有群，标签只写来源自己。
+var SOURCE_LABELS = {qqbot: 'QQ', dingtalk: '钉钉', chaoxing: '学习通', wechat: '微信', manual: '手动记录'};
+// 拼来源标签只在这一处：群来的写「QQ · 群名」，手动记录没有群就只写「手动记录」——
+// 以前空群名被拼成「手动记录 · 未知群」，等于替用户编了一个他并不存在的群。
+function sourceText(source, group) {
+  var key = String(source || 'qqbot');
+  var name = SOURCE_LABELS[key];
+  if (!name) return group || '';
+  if (key === 'manual') return name;
+  return name + ' · ' + (group || '未知群');
+}
 
 function correctionButton(label, correction, cls, value) {
   var button = el('button', 'correct-btn ' + (cls || ''), label);
@@ -4424,15 +4567,25 @@ function correctionPanel(task) {
 // 一行原文摘录：source_text 压成一行（换行压成空格，省略号由 CSS 收），出处 = 谁 · 何时。
 // 列表卡和上面那张轮播卡都走这一份，字段别在别处再写一遍；交互（可点、可聚焦）由调用方加，
 // 轮播卡整张就是 button，摘录在里面只当文本。
+// 一行原文摘录：source_text 压成一行（换行压成空格，省略号由 CSS 收）。
+// 出处（谁 · 何时）不在这行里了——它跟状态胶囊同一排，见 quoteMeta。
 function quoteRow(task) {
   var excerpt = String((task && task.source_text) || '').replace(/\s+/g, ' ').trim();
   if (!excerpt) return null;
   var row = el('span', 'quote');
   row.appendChild(el('span', 'quote-text', excerpt));
-  var at = railParseDate(task.created_at);
-  var who = [String(task.sender || '').trim(), at ? railAgo(at) : ''].filter(Boolean).join(' · ');
-  if (who) row.appendChild(el('span', 'quote-src', who));
   return row;
+}
+// 出处一行：发布对象 · 时间。缺哪个少哪个，都没有就不给节点。
+// 摆位由调用方决定：列表卡包进 .quote-meta-row 摆在 body 末尾靠右，轮播卡挂在 sp-meta 尾巴上。
+function quoteMeta(task) {
+  var who = String((task && task.sender) || '').trim();
+  var at = task ? railParseDate(task.created_at) : null;
+  if (!who && !at) return null;
+  var meta = el('span', 'quote-meta');
+  if (who) meta.appendChild(el('span', 'quote-who', who));
+  if (at) meta.appendChild(el('span', 'quote-when', railAgo(at)));
+  return meta;
 }
 function taskNode(task) {
   var status = task.status || (task.done ? 'done' : 'open');
@@ -4469,8 +4622,8 @@ function taskNode(task) {
   var chips = el('div', 'chips');
   function addChip(css, label) { if (label) chips.appendChild(el('span', 'chip ' + css, label)); }
   var taskSource = String(task.source || 'qqbot');
-  var sourceLabel = SOURCE_LABELS[taskSource];
   var sourceGroup = task.groups && task.groups.length ? task.groups.join('、') : '';
+  var sourceLabel = sourceText(taskSource, sourceGroup);
   if (task.deadline_text) addChip(overdue ? 'hot' : 'soon', task.deadline_text);
   if (overdue) addChip('hot', '已逾期');
   // 「进行中」只给写了明确时段的事（「14:00-16:00 组会」）且此刻正落在这一段里。没有时段的
@@ -4488,8 +4641,7 @@ function taskNode(task) {
   if (task.done) addChip('ok', '已完成');
   if (candidate) addChip('soon', '待确认');
   if (!(task.effective_urgent && category === 'urgent')) addChip('', CATEGORY_LABELS[category]);
-  if (sourceLabel) addChip('', sourceLabel + ' · ' + (sourceGroup || '未知群'));
-  else if (sourceGroup) addChip('', sourceGroup);
+  if (sourceLabel) addChip('', sourceLabel);
   if (task.snoozed) addChip('', '稍后 ' + (task.snooze_text || ''));
   if (task.duplicate_summary) addChip('', '与「' + task.duplicate_summary + '」重复');
   body.appendChild(chips);
@@ -4501,6 +4653,14 @@ function taskNode(task) {
   }
   if (candidate) {
     body.appendChild(el('div', 'confidence', (task.confidence_text || '') + ' · ' + (task.confidence_reason || '')));
+  }
+  // 落款单独一行、靠右，排在状态胶囊下面：正文、状态、出处三层各自成行，不挤在一排。
+  // 但挂点必须在 li.task 末尾而不是 .body 里，否则只拿到正文那一列宽（见 CSS 那段注释）。
+  var quoteMetaNode = quoteMeta(task);
+  var quoteMetaRow = null;
+  if (quoteMetaNode) {
+    quoteMetaRow = el('div', 'quote-meta-row');
+    quoteMetaRow.appendChild(quoteMetaNode);
   }
   var taskDetail = el('details', 'task-detail');
   if (task.id !== undefined && task.id !== null) taskDetail.id = 'task-detail-' + task.id;
@@ -4706,6 +4866,7 @@ function taskNode(task) {
     acts.appendChild(detailButton);
   }
   li.appendChild(acts);
+  if (quoteMetaRow) li.appendChild(quoteMetaRow);
   return li;
 }
 
@@ -4947,10 +5108,13 @@ function renderSpotlight(columns) {
     if (task.effective_urgent) meta.appendChild(el('span', 'chip hot', '紧急'));
     // 来源 · 群：main 那张轮播卡有、我们原来没有的唯一一条「正面信息」。
     // 放在状态标签之后，sp-meta 自己会换行，标题在它上面，不会被挤出去。
-    var spotSource = SOURCE_LABELS[String(task.source || 'qqbot')];
     var spotGroup = task.groups && task.groups.length ? task.groups.join('、') : '';
-    var spotFrom = spotSource ? (spotSource + ' · ' + (spotGroup || '未知群')) : spotGroup;
+    var spotFrom = sourceText(String(task.source || 'qqbot'), spotGroup);
     if (spotFrom) meta.appendChild(el('span', 'chip', spotFrom));
+    // 落款挂在状态胶囊后面：列表卡里它是单独一行，这里整张卡是 button，多一行会把标题挤小，
+    // 所以留在同一行、排在最右，结构还是同一份 quoteMeta。
+    var spotMeta = quoteMeta(task);
+    if (spotMeta) meta.appendChild(spotMeta);
     if (meta.children.length) slide.appendChild(meta);
     slide.addEventListener('click', function () { focusTaskCard(task); });
     track.appendChild(slide);
@@ -5156,6 +5320,12 @@ function syncTimelineOverflow() {
     var tail = overview.scrollHeight - overview.clientHeight - overview.scrollTop > 4 ? '1' : '0';
     if (overview.dataset.scroll !== tail) overview.dataset.scroll = tail;
   }
+  /* 桌面待办板自己就是滚动区（见 .task-board-block[data-scroll="1"] 那条）：下边还有卡没露出来才渐隐。 */
+  var tasks = document.querySelector('main > .task-board-block');
+  if (tasks) {
+    var rest = tasks.scrollHeight - tasks.clientHeight - tasks.scrollTop > 4 ? '1' : '0';
+    if (tasks.dataset.scroll !== rest) tasks.dataset.scroll = rest;
+  }
 }
 function initTimelineOverflow() {
   var board = document.getElementById('timeline-board');
@@ -5164,6 +5334,8 @@ function initTimelineOverflow() {
   board.addEventListener('scroll', syncTimelineOverflow, {passive: true});
   var overview = document.getElementById('overview');
   if (overview) overview.addEventListener('scroll', syncTimelineOverflow, {passive: true});
+  var tasks = document.querySelector('main > .task-board-block');
+  if (tasks) tasks.addEventListener('scroll', syncTimelineOverflow, {passive: true});
   window.addEventListener('resize', syncTimelineOverflow);
   syncTimelineOverflow();
 }
@@ -6436,18 +6608,25 @@ function downloadFirewallScript(port){
  function tasksOn(key){return calendarTasks.filter(function(task){return String(task&&task.deadline||'').slice(0,10)===key;});}
  function closeCalendarDetail(){if(!calendarDetail)return; document.querySelectorAll('.calendar-day.is-open').forEach(function(cell){cell.classList.remove('is-open'); cell.setAttribute('aria-expanded','false');}); if(calendarDetail.hidden)return; var finishClose=function(){if(calendarDetail.dataset.closing!=='1')return; delete calendarDetail.dataset.closing; calendarDetail.hidden=true; calendarDetail.textContent=''; calendarDetail.style.removeProperty('--detail-h'); calendarDetail.classList.remove('is-opening','is-closing');}; calendarDetail.style.setProperty('--detail-h',calendarDetail.offsetHeight+'px'); calendarDetail.dataset.closing='1'; calendarDetail.classList.remove('is-opening'); calendarDetail.classList.add('is-closing'); if(getComputedStyle(calendarDetail).animationName==='none'){finishClose(); return;} var onCloseEnd=function(){calendarDetail.removeEventListener('animationend',onCloseEnd); finishClose();}; calendarDetail.addEventListener('animationend',onCloseEnd); setTimeout(onCloseEnd,260);}
  function openCalendarDay(cell,key,day){if(!calendarDetail)return; if(cell.classList.contains('is-open')){closeCalendarDetail(); return;} var items=tasksOn(key); if(!items.length)return; closeCalendarDetail(); cell.classList.add('is-open'); cell.setAttribute('aria-expanded','true'); var heading=document.createElement('h3'); heading.append(document.createTextNode((cursor.getMonth()+1)+' 月 '+day+' 日')); var badge=document.createElement('span'); badge.textContent=items.length+' 件'; heading.appendChild(badge); var list=document.createElement('ul'); items.forEach(function(task){var item=document.createElement('li'); var time=deadlineTime(task); if(time){var stamp=document.createElement('time'); stamp.textContent=time; item.appendChild(stamp);} item.appendChild(document.createTextNode(String(task.summary||task.text||'未命名任务'))); list.appendChild(item);}); calendarDetail.textContent=''; var head=document.createElement('div'); head.className='calendar-detail-head'; var close=document.createElement('button'); close.type='button'; close.className='calendar-detail-close'; close.textContent='收起'; close.setAttribute('aria-label','关闭当天事项'); close.addEventListener('click',function(){closeCalendarDetail(); cell.focus();}); head.appendChild(heading); head.appendChild(close); calendarDetail.appendChild(head); calendarDetail.appendChild(list); calendarDetail.hidden=false; delete calendarDetail.dataset.closing; calendarDetail.classList.remove('is-closing','is-opening'); calendarDetail.style.removeProperty('--detail-h'); void calendarDetail.offsetWidth; calendarDetail.style.setProperty('--detail-h',calendarDetail.offsetHeight+'px'); calendarDetail.classList.add('is-opening'); var onOpenEnd=function(){calendarDetail.removeEventListener('animationend',onOpenEnd); calendarDetail.classList.remove('is-opening'); calendarDetail.style.removeProperty('--detail-h');}; calendarDetail.addEventListener('animationend',onOpenEnd);}
- function renderCalendar(direction){var root=document.getElementById('calendar'); if(!root)return; closeCalendarDetail(); root.textContent=''; var y=cursor.getFullYear(),m=cursor.getMonth(),first=new Date(y,m,1).getDay(),days=new Date(y,m+1,0).getDate(); (function(t){t.textContent=y+'年'+(m+1)+'月';t.setAttribute('aria-label','月历 '+y+'年'+(m+1)+'月')})(document.getElementById('calendar-title')); for(var i=0;i<first;i++)root.appendChild(document.createElement('div')); var now=new Date(),todayKey=dayKey(now.getFullYear(),now.getMonth(),now.getDate()); for(let d=1;d<=days;d++){let key=dayKey(y,m,d); var cell=document.createElement('div'); cell.className='calendar-day'; var items=tasksOn(key); if(key===todayKey)cell.classList.add('today'); var strong=document.createElement('strong'); strong.textContent=d; cell.appendChild(strong); if(items.length>=1){cell.setAttribute('data-has-events','true'); cell.setAttribute('tabindex','0'); cell.setAttribute('aria-expanded','false'); cell.setAttribute('aria-controls','calendar-detail'); cell.setAttribute('aria-label',(m+1)+'月'+d+'日 '+items.length+' 件待办，回车查看全部');} if(items.length){var evs=document.createElement('span'); evs.className='calendar-evs'; items.slice(0,MAX_CALENDAR_EVENTS).forEach(function(){evs.appendChild(document.createElement('i'));}); cell.appendChild(evs);} if(items.length){cell.addEventListener('click',function(){openCalendarDay(this,key,d);}); cell.addEventListener('keydown',function(event){if(event.key==='Enter'||event.key===' '){event.preventDefault(); openCalendarDay(this,key,d);} else if(event.key==='Escape'){closeCalendarDetail();}});} root.appendChild(cell);} if(direction){root.classList.remove('calendar-turn'); root.style.setProperty('--turn-x',direction>0?'18px':'-18px'); void root.offsetWidth; root.classList.add('calendar-turn'); window.setTimeout(function(){root.classList.remove('calendar-turn');},320); var title=document.getElementById('calendar-title'); if(title){title.style.setProperty('--turn-x',direction>0?'10px':'-10px'); title.classList.remove('calendar-title-turn'); void title.offsetWidth; title.classList.add('calendar-title-turn');}}}
+ function renderCalendar(direction){var root=document.getElementById('calendar'); if(!root)return; closeCalendarDetail(); root.textContent=''; var y=cursor.getFullYear(),m=cursor.getMonth(),first=new Date(y,m,1).getDay(),days=new Date(y,m+1,0).getDate(); (function(t){t.textContent=y+'年'+(m+1)+'月';t.setAttribute('aria-label','月历 '+y+'年'+(m+1)+'月')})(document.getElementById('calendar-title')); for(var i=0;i<first;i++)root.appendChild(document.createElement('div')); var now=new Date(),todayKey=dayKey(now.getFullYear(),now.getMonth(),now.getDate()); for(let d=1;d<=days;d++){let key=dayKey(y,m,d); var cell=document.createElement('div'); cell.className='calendar-day'; var items=tasksOn(key); if(key===todayKey)cell.classList.add('today'); var strong=document.createElement('strong'); strong.textContent=d; cell.appendChild(strong); if(items.length>=1){cell.setAttribute('data-has-events','true'); cell.setAttribute('tabindex','0'); cell.setAttribute('aria-expanded','false'); cell.setAttribute('aria-controls','calendar-detail'); cell.setAttribute('aria-label',(m+1)+'月'+d+'日 '+items.length+' 件待办，回车查看全部'); /* 圆点最多画几个、点格子看全部：那行说明从面板上撤掉了，这句话留在悬停提示里，读屏和鼠标都还找得到。里面的「3」要跟 MAX_CALENDAR_EVENTS 一致（测试按原文断言）。 */ cell.title='格子里只留圆点：有事项才画，每格最多 3 个；点一下日期格（或键盘回车）看当天全部事项';} if(items.length){var evs=document.createElement('span'); evs.className='calendar-evs'; items.slice(0,MAX_CALENDAR_EVENTS).forEach(function(){evs.appendChild(document.createElement('i'));}); cell.appendChild(evs);} if(items.length){cell.addEventListener('click',function(){openCalendarDay(this,key,d);}); cell.addEventListener('keydown',function(event){if(event.key==='Enter'||event.key===' '){event.preventDefault(); openCalendarDay(this,key,d);} else if(event.key==='Escape'){closeCalendarDetail();}});} root.appendChild(cell);} if(direction){root.classList.remove('calendar-turn'); root.style.setProperty('--turn-x',direction>0?'18px':'-18px'); void root.offsetWidth; root.classList.add('calendar-turn'); window.setTimeout(function(){root.classList.remove('calendar-turn');},320); var title=document.getElementById('calendar-title'); if(title){title.style.setProperty('--turn-x',direction>0?'10px':'-10px'); title.classList.remove('calendar-title-turn'); void title.offsetWidth; title.classList.add('calendar-title-turn');}}}
  window.syncCalendarTasks=function(data){calendarTasks=[].concat(data.today||[],data.week||[],data.later||[],data.done||[],data.candidates||[]);renderCalendar();};
  document.getElementById('cal-prev')&&(document.getElementById('cal-prev').onclick=function(){cursor.setMonth(cursor.getMonth()-1);renderCalendar(-1);}); document.getElementById('cal-next')&&(document.getElementById('cal-next').onclick=function(){cursor.setMonth(cursor.getMonth()+1);renderCalendar(1);}); document.getElementById('cal-today')&&(document.getElementById('cal-today').onclick=function(){var now=new Date();var dir=(now.getFullYear()*12+now.getMonth())-(cursor.getFullYear()*12+cursor.getMonth());cursor=new Date(now.getFullYear(),now.getMonth(),1);renderCalendar(dir>0?1:(dir<0?-1:0));}); renderCalendar();
-  // 手机端（≤480px）默认折起月历：42px 宽的单日格放不下带时刻的日程，先只留一行「查看月历」。
-  // 折叠只隐藏面板内部（星期行/网格/说明/当天详情），标题行与按钮始终在 —— 因为 #calendar-panel 会被
+  // 窄屏（≤760px）默认折起月历：42px 宽的单日格放不下带时刻的日程，先只留一行「查看月历」。
+  // 折叠只隐藏面板内部（星期行/网格/当天详情），标题行与按钮始终在 —— 因为 #calendar-panel 会被
   // taskSurface.appendChild(calendarPanel) 整个搬进「待办」标签页，按钮必须在面板里面才不会被落下。
   (function(){var panel=document.getElementById('calendar-panel'), toggle=document.getElementById('calendar-toggle'); if(!panel||!toggle)return;
-   function mobile(){return window.matchMedia('(max-width:480px)').matches;}
+   var query=window.matchMedia('(max-width:760px)');
    function label(){var collapsed=panel.classList.contains('calendar-collapsed'); toggle.textContent=collapsed?'查看月历':'收起月历'; toggle.setAttribute('aria-expanded',collapsed?'false':'true');}
-   function setCollapsed(collapsed){if(collapsed){panel.classList.add('calendar-collapsed'); closeCalendarDetail();}else{panel.classList.remove('calendar-collapsed');} label();}
-   setCollapsed(mobile());
-   toggle.addEventListener('click',function(){setCollapsed(!panel.classList.contains('calendar-collapsed'));});
+   // 落位淡入只在用户点「查看月历」时播：初始化与窗口尺寸跟随不播，免得一进页面就闪一下。
+   var unfoldNext=false;
+   function setCollapsed(collapsed){var was=panel.classList.contains('calendar-collapsed'); if(collapsed){panel.classList.add('calendar-collapsed'); closeCalendarDetail();}else{panel.classList.remove('calendar-collapsed');} if(unfoldNext&&was&&!collapsed){panel.classList.remove('calendar-unfold'); void panel.offsetWidth; panel.classList.add('calendar-unfold'); window.setTimeout(function(){panel.classList.remove('calendar-unfold');},240);}else{panel.classList.remove('calendar-unfold');} unfoldNext=false; label();}
+   // 早年窄屏判断是 window.matchMedia('(max-width:480px)').matches，480 会漏掉 390/430 的手机；
+   // 现在跟随按钮出现的 760 断点（tests/test_webapp.py 仍按原文锁着那行字面量）。
+   setCollapsed(query.matches);
+   toggle.addEventListener('click',function(){unfoldNext=true; setCollapsed(!panel.classList.contains('calendar-collapsed'));});
+   // 桌面放宽后必须把类摘掉，否则网格在宽屏上仍然是隐藏的。
+   var follow=function(){setCollapsed(query.matches);};
+   if(query.addEventListener){query.addEventListener('change',follow);}else if(query.addListener){query.addListener(follow);}
   })();
 })();
 
@@ -7028,6 +7207,13 @@ function agentThinkSeal(turn) {
 }
 function agentSealReply(turn) {
   if (!turn || !turn.reply || !turn.text) return;
+  // 旁白落在它自己到达的位置（正在写的那条气泡那儿），过程块再插到它后面：
+  // 先说的话在上、后来才发生的步骤在下。以前统一挂到过程块末尾，读起来就是「步骤 → 旁白」倒着排，
+  // 摘要按钮也被顶到最早那句旁白上面（用户 11-23 15:08：要按从上往下的时间先后，别固定压在气泡上）。
+  var note = document.createElement('p');
+  note.className = 'agent-think';
+  note.textContent = turn.text;
+  var log = document.getElementById('agent-log');
   var host = turn.box;
   if (!host) {
     host = document.createElement('div');
@@ -7036,16 +7222,17 @@ function agentSealReply(turn) {
     ol.className = 'agent-trace-list';
     host.appendChild(ol);
     turn.box = host;
-    var log = document.getElementById('agent-log');
-    if (log) {
+  }
+  // 旁白先落位；过程块插到它后面：旁白讲的是这一步之前的事，读数才是「先说的话在上」。
+  if (turn.reply.parentNode) turn.reply.parentNode.insertBefore(note, turn.reply);
+  else if (log) log.appendChild(note);
+  if (!host.parentNode && log) {
+    if (note.parentNode) note.parentNode.insertBefore(host, note.nextSibling);
+    else {
       var anchor = turn.pending && turn.pending.parentNode === log ? turn.pending : null;
       if (anchor) log.insertBefore(host, anchor); else log.appendChild(host);
     }
   }
-  var note = document.createElement('p');
-  note.className = 'agent-think';
-  note.textContent = turn.text;
-  host.appendChild(note);
   turn.reply.remove();
   turn.reply = null;
   turn.text = '';
@@ -7233,7 +7420,12 @@ function agentStreamDone(turn, result) {
   if (result.session_id) {
     try { sessionStorage.setItem('nh-agent-session', result.session_id); } catch (error) {}
   }
-  if (result.changed) loadTasks();
+  if (result.changed) {
+    loadTasks();
+    // 智能体刚加的常做事项：胶囊当场就要出现。走既有的 applyAgentRoutines（它就是「让胶囊重新拉一次」），
+    // 不重画整块待办板，也不因此唤醒或收起 dock。
+    applyAgentRoutines(dockIsAwake());
+  }
 }
 // 断了就直说，并留一个重试按钮——不留死路。
 function agentStreamBroken(turn, message) {
@@ -7582,6 +7774,8 @@ function wakeAgentDock() {
   holdMapDraws();
   dock.dataset.state = 'awake';
   // 先把用户拖过的对话区高度安上，再量 after 做 FLIP：这样它跟着同一次动画长出来，不会先跳一下。
+  // 默认高也在这一下重新量：这一刻卡片刚醒、还没被内联高度碰过，量出来才是内容高。
+  chatMinCache = null;
   applyChatSplit();
   applyMapSplit(); // 地图这时让位给状态规则（把内联高度撤掉），收起后由 idle 那条再装回来
   applyAgentRoutines(true);
@@ -7603,6 +7797,7 @@ function idleAgentDock() {
   holdMapDraws();
   dock.dataset.state = 'idle';
   // 收起时把对话区内联高度撤掉（高度归状态规则），地图那条把手的高度则回来。
+  chatMinCache = null;
   applyChatSplit();
   applyMapSplit();
   applyAgentRoutines(false);
@@ -7692,69 +7887,213 @@ function chatCeiling() {
   // 页面一滚它就是个负数，同一段对话区上限量出 374 和 809 两个值（aria-valuemax 跟着乱说）。
   var overview = document.getElementById('overview');
   var rect = overview && overview.getClientRects().length ? overview.getBoundingClientRect() : null;
-  if (rect && rect.height) return rect.bottom + 12;
-  return 8;
+  var line = rect && rect.height ? rect.bottom + 12 : 8;
+  // 固定页头（.masthead-row，z-index 900）压在页面上面：卡片上沿一旦钻到它底下，把手就躺在页头
+  // （以及页头里的首启引导）下面，看得见点不到——390 拉满时实测卡片顶在 y=8，正中页头。这条线
+  // 兜住页头下沿：把手永远停在页头下面。手机上 .masthead-row 是底部页签栏（top 在视口下半），
+  // 那不是「顶上压着的东西」，拿它的下沿当上限会把上限推到屏幕外面（实测 ceil 852 > 视口 844，
+  // 上限小于下限、把手直接消失），所以只在页头位于卡片上方时才算进来。
+  var head = document.querySelector('.masthead-row');
+  var handleBox = document.getElementById('chat-split');
+  if (head && handleBox) {
+    var hb = head.getBoundingClientRect();
+    var own = handleBox.getBoundingClientRect();
+    if (hb.height && hb.bottom > 0 && hb.top < own.top) line = Math.max(line, hb.bottom + 8);
+  }
+  // 手机上 main 的矩形是 24..772（页头占 0..24），dock 在 main 的流里，所以永远到不了 8：
+  // 390 唤醒后拉到顶实测停在 24，这 16px 是已知上限，别再往下追。要顶到 8 只有两条路——
+  // 让 main 上移 16px（内容被页头压住），或把 dock 抽出文档流（记录区滚动容器换人）——
+  // 代价都不值，就停在这里。
+  // 首启引导那块不再兜上限：它在页头里、位置比今日概览还高，一旦把它算进上限，
+  // 概览可见时对话顶不到概览下沿（1046×1135 实测停在 249，概览下沿 +12 是 237），
+  // 手机上空出 16px 也顶不到视口（390 实测停 32）。引导自己要避让 dock，不再反过来卡 dock。
+  return line;
+}
+// 桌面（≥1100）展开态给待办板留 96px：那点地方够放「今日概览」标题和一行卡。不留的话 dock 的
+// 自然高度几乎吃掉整列（1280×800 实测 46 / 0 / 495，板子被压成 0，也没有可拖的余量）。
+// 上限按 main 自己算：内容高 − 概览行 − 两条行间距 − 96，行间距要算进去，只减 96 会溢出 56。
+function chatDockCap(dock) {
+  if (window.innerWidth < 1100) return null;
+  if (dock.getAttribute('data-state') !== 'awake') return null;
+  var main = dock.parentElement;
+  if (!main || main.tagName.toLowerCase() !== 'main') return null;
+  var board = main.querySelector(':scope > .task-board-block');
+  if (!board || getComputedStyle(board).display === 'none') return null;
+  var gap = parseFloat(getComputedStyle(main).rowGap) || 0;
+  var overview = main.querySelector(':scope > #overview');
+  var row1 = overview && overview.getClientRects().length ? overview.getBoundingClientRect().height : 0;
+  var avail = Math.round(main.clientHeight - row1 - gap * 2 - 96);
+  return avail > 320 ? avail : null;   // 小于 320 就别留了：dock 本身就没法用了
 }
 function chatMin() {
   return Math.min(240, Math.round(window.innerHeight * 0.4)); // 与 CSS 的 min(240px,40dvh) 对齐
 }
-// 让位之后能多出多少：把常做提示与示例句藏起来，量一次卡片矮了多少（日志高度是写死的，
-// 两边一样，所以差值正好就是被让出来的那部分）。390 上整页刚好一屏、滚不动，只能靠这个换空间。
-function yieldHeight(dock) {
+// 没拖过时 dock 的自然高度（= 内容高）：把内联高度与「拖过」标记摘掉量一次，再装回去。
+// 顺手兜住记录区下限：自然高度里记录区不足 chatMin() 就把差额补到 dock 上，别靠压记录区省地方。
+function chatDockDefault(dock) {
+  var h = dock.style.height;
+  var sized = dock.classList.contains('is-chat-sized');
   var tall = dock.classList.contains('is-chat-tall');
-  if (tall) dock.classList.remove('is-chat-tall');
-  var open = dock.getBoundingClientRect().height;
-  dock.classList.add('is-chat-tall');
-  var yiel = dock.getBoundingClientRect().height;
-  if (!tall) dock.classList.remove('is-chat-tall');
-  return Math.max(0, Math.round(open - yiel));
-}
-function chatLogBounds(log) {
-  var min = chatMin();
-  var dock = log.closest('.agent-dock');
-  var max = dock ? min + yieldHeight(dock) : min;
-  return {min: min, max: Math.max(min, max)};
-}
-function setChatHeight(log, want) {
-  var dock = log.closest('.agent-dock');
-  // 拉过默认高度就先把让位那块收掉，不然这一拉没有地方去。
-  if (dock) dock.classList.toggle('is-chat-tall', want > chatMin() + 8);
-  log.style.height = want + 'px';
-  log.style.minHeight = want + 'px';
-  // 设完再量一次：真顶过那条线就把多出来的退回去。上限是按「当时的高度」算的，
-  // 高度一变上沿也跟着变，只信算好的数字会在换页签、转屏后长出界（实测 valuemax 说 792、实际只容 492）。
-  var over = chatCeiling() - log.getBoundingClientRect().top;
-  if (over > 0) {
-    // 顶到上沿要退，但别退到最小高度以下：下限是设计给的，上沿这条只是防「换页签/转屏后
-    // 存量高度过期」的兜底，为它把对话区压到 235 反而两头都不对。
-    want = Math.max(chatMin(), Math.round(want - over));
-    log.style.height = want + 'px';
-    log.style.minHeight = want + 'px';
+  // 量的时候把把手也画上：把手是卡片里的一行（22/26px），藏起来量出来的默认高会矮一截，
+  // 下限跟着抖，aria-valuemin 每次唤醒报不一样的值。
+  var handle = document.getElementById('chat-split');
+  var wasHidden = handle ? handle.hidden : null;
+  if (handle) handle.hidden = false;
+  dock.style.height = '';
+  dock.classList.remove('is-chat-sized', 'is-chat-tall');
+  var min = Math.round(dock.getBoundingClientRect().height);
+  // 桌面（≥1100）dock 是 main 网格的第 3 行，自然高度几乎等于整列：1280×800 展开态实测
+  // 行高 46 / 0 / 495，待办板被压成 0。先按 chatDockCap 把板子那 96px 收出来，再谈记录区下限：
+  // 顺序反了那 240 的地板会把差额原样加回来（实测 min 524 = max 524，把手消失）。
+  var log = document.getElementById('agent-log');
+  var cap = chatDockCap(dock);
+  if (cap && min > cap) {
+    // 桌面展开态：自然高把待办板压成 0 的那一段先收掉（留 96px 给板子）。这一步必须在
+    // 记录区下限之前做，否则那 240 的地板会把差额原样加回来（实测 min 524 = max 524，把手消失）。
+    min = cap;
+  } else if (log) {
+    // 记录区下限得按「尺寸定死之后」的样子量：自然高度下 CSS 给它 min(240px,40dvh)，
+    // 一改 is-chat-sized 它就变 flex:1，量的是两套布局（390 默认 533 时记录区只剩 211）。
+    dock.classList.add('is-chat-sized');
+    // 补一次不一定对齐（把手那一行、边框都算在里面）：量—补两轮，差几像素也算没够。
+    for (var pass = 0; pass < 2; pass += 1) {
+      dock.style.height = min + 'px';
+      var short = chatMin() - Math.round(log.getBoundingClientRect().height);
+      if (short <= 0) break;
+      min += short;
+    }
   }
-  return Math.round(log.getBoundingClientRect().height);
+  dock.style.height = h;
+  if (sized) dock.classList.add('is-chat-sized');
+  if (tall) dock.classList.add('is-chat-tall');
+  if (handle) handle.hidden = wasHidden;
+  return min;
+}
+// 卡片底边能停在哪：往外找第一块「管着它」的容器，底边以那块的可见下沿为界
+// （手机上 main 会滚，边界仍是它自己的下沿——窗口底下还有一条页签栏，不是视口底）。
+// 会滚的那块可以靠 scrollTop 把卡片底边钉回去；只裁不滚的（桌面第 3 行）就只能退高度。
+function chatPort(dock) {
+  var el = dock.parentElement;
+  while (el && el !== document.body && el !== document.documentElement) {
+    var cs = getComputedStyle(el);
+    var scrolls = /(auto|scroll)/.test(cs.overflowY);
+    if (scrolls || cs.overflowY === 'hidden') {
+      return {el: el, scrolls: scrolls, bottom: Math.round(el.getBoundingClientRect().bottom)};
+    }
+    el = el.parentElement;
+  }
+  return {el: document.scrollingElement || document.documentElement, scrolls: true,
+          bottom: Math.round(document.documentElement.getBoundingClientRect().bottom)};
+}
+// 能长多少 = 底边到上限。上限仍然走 chatCeiling()：「顶到今日概览」，概览收起时就是视口顶 +8。
+function chatDockBounds(dock) {
+  var min = chatMinCached(dock);
+  var port = chatPort(dock);
+  // 底边就是卡片自己的下沿（它才是钉住不动的那条边）。桌面上 main 的下沿有时比卡片下沿
+  // 还高 28px（1440×900 实测 main 827 / 卡片 855），按 main 算上限就会差 28px、永远顶不到概览那条线。
+  var rect = dock.getBoundingClientRect();
+  var floor = Math.round(port.scrolls ? Math.min(port.bottom, rect.bottom) : rect.bottom);
+  var max = Math.max(min, Math.round(floor - chatCeiling()));
+  var cap = chatDockCap(dock);
+  var def = min;
+  if (cap) {
+    // 薄窗口（1280×800）：自然高被待办板那 96px 收住，起手就贴在这条线上，往上没地方了。
+    // 往下还留一档 120px 可以从记录区里拉出来（记录区是个滚动区，短了不会裁内容），
+    // 所以下限取 def −120（不低于 240）。上限仍是 cap：1280×800 上 cap 就等于 def（只能往下拖），
+    // 1440×900 上待办板本来就比 96 高，往上还有余量，那一段照旧能拉。
+    def = Math.min(min, cap);
+    min = Math.min(def, Math.max(240, def - 120));
+    // 上限不跟着 cap 走：cap 只是「没拖的时候给待办板留 96px」的休息位，不是拖拽的墙。
+    // 拖到底是用户主动要对话区吃满左栏，就该允许它顶到概览下沿 +12（= chatCeiling()）；
+    // 板子那行由 minmax(0,1fr) 收成 0，两条行距由 ≥1100 那条负 margin-top 让出来。
+    // 1280×800 实测：max 停在 cap 418 时对话顶边 339.4，放开后 240.4（概览底 227.8 + 12）。
+  }
+  return {min: Math.round(min), max: Math.round(max), def: Math.round(def)};
+}
+// 默认高只量一次（每次唤醒重来）：量它要把内联高度撤掉，量的时候卡片正好在滚动位置上、
+// 有可能已经被拉高又滚过，量出来的「自然高」会掉到 96 这种荒唐值。唤醒那一下才是干净的。
+var chatMinCache = null;
+function chatMinCached(dock) {
+  if (chatMinCache == null) chatMinCache = chatDockDefault(dock);
+  return chatMinCache;
+}
+function setChatDockHeight(dock, want, min) {
+  dock.classList.add('is-chat-sized');
+  // 拉过默认高度只收示例句（引导语）；常做事项那条照旧留着。
+  dock.classList.toggle('is-chat-tall', want > (min || 0) + 8);
+  dock.style.height = want + 'px';
+  // 设完再量：高度一变上沿和下沿都跟着动，只信算好的数字会在换页签、转屏后长出界。
+  var port = chatPort(dock);
+  var bottom = Math.round(dock.getBoundingClientRect().bottom);
+  if (port.scrolls && bottom > port.bottom + 1) {
+    // 手机：卡片底边被顶到视口外面就滚上来，让底边重新贴住下沿——
+    // 手往上走时只有上沿在升，输入框不会被顶出屏幕（拉满时实测底边到过 1048 / 视口 844）。
+    port.el.scrollTop += bottom - port.bottom;
+    bottom = Math.round(dock.getBoundingClientRect().bottom);
+  }
+  var spill = bottom - Math.round(port.bottom);
+  // 会滚的容器（手机）底边必须钉在容器下沿，多出来就退高度；桌面上它只裁不滚，
+  // main 的下沿比卡片下沿高 28px（1440×900 实测 827 / 855），拿它当界会把上限白白砍掉 28px。
+  if (spill > 1 && port.scrolls) want = Math.max(min || 0, Math.round(want - spill));
+  // 顶到上沿要退，但别退到默认高度以下：下限是设计给的。
+  // 上限自己会动（卡片一长高，上面的概览会被挤矮，那条线跟着往下走），一轮退不干净——
+  // 1280×844 实测退一轮还差 28px。量—退两轮就收敛。
+  for (var pass = 0; pass < 2; pass += 1) {
+    var over = Math.round(chatCeiling() - dock.getBoundingClientRect().top);
+    if (over <= 0) break;
+    want = Math.max(min || 0, Math.round(want - over));
+    dock.style.height = want + 'px';
+  }
+  if (Math.round(dock.getBoundingClientRect().height) !== want) dock.style.height = want + 'px';
+  return Math.round(dock.getBoundingClientRect().height);
+}
+function clearChatDockHeight(dock) {
+  if (!dock) return;
+  dock.style.height = '';
+  dock.classList.remove('is-chat-sized', 'is-chat-tall');
 }
 function applyChatSplit() {
-  var log = document.getElementById('agent-log');
-  if (!log) return;
+  var dock = document.getElementById('agent-dock');
+  if (!dock) return;
   if (!dockIsAwake()) {
-    log.style.height = '';
-    log.style.minHeight = '';
-    var idleDock = log.closest('.agent-dock');
-    if (idleDock) idleDock.classList.remove('is-chat-tall');
+    // 收起时高度归状态规则（那条 120px 输入条），别把对话态的高度留在卡片上。
+    clearChatDockHeight(dock);
     return;
   }
   var px = storedNumber(CHAT_SPLIT_KEY);
-  var b = chatLogBounds(log);
-  var want = px ? Math.round(Math.min(b.max, Math.max(b.min, px))) : b.min;
-  var h = setChatHeight(log, want);
+  var b = chatDockBounds(dock);
+  // 没拖过就落在默认高（桌面薄窗口里默认高已经被板子的 96px 收过），拖过的按上下限夹一次。
+  var want = px ? Math.round(Math.min(b.max, Math.max(b.min, px))) : b.def;
+  // 先把「要停的高度」定下来，再量一次真能到哪：上限本身还会被容器下沿、概览那条线、
+  // 记录区最小高度再收一收，只有从默认高起步量到的那个数才可信（先量上限时记录区偏矮，报大了 40px）。
+  setChatDockHeight(dock, want, b.min);
+  // 往下能收多少，最后还受记录区约束：设计想给 120 的可收空间，但记录区收到只剩两行（120px）
+  // 就该停（1280×800 实测一直收到记录区 43px，什么都看不见了）。所以下限取「默认高 − 可收量」
+  // 与「默认高 − 记录区余量」里更靠上的那个。
+  // 往下能收多少，最后还受记录区约束：设计想给 120 的可收空间，但记录区收到只剩两行（120px）
+  // 就该停。记录区自己的高度不能直接量（刚唤醒时它还在 180ms 过渡里，量出来偏小，下限跟着报成
+  // 只剩 14px），所以按「扣除其余子块之后剩下的」算：chrome = 除记录区外每个可见子块 + 上下内边距。
+  var chrome = 0;
+  for (var ci = 0; ci < dock.children.length; ci += 1) {
+    var kid = dock.children[ci];
+    if (kid.id === 'agent-log' || getComputedStyle(kid).display === 'none') continue;
+    chrome += kid.getBoundingClientRect().height;
+  }
+  var dcs = getComputedStyle(dock);
+  chrome += (parseFloat(dcs.paddingTop) || 0) + (parseFloat(dcs.paddingBottom) || 0);
+  var logAt = Math.round(want - chrome);
+  var spare = Math.max(0, logAt - 120);
+  b.min = Math.max(b.min, want - Math.min(120, spare));
+  var reach = setChatDockHeight(dock, b.max, b.min);
+  var h = setChatDockHeight(dock, Math.min(want, reach), b.min);
   var handle = document.getElementById('chat-split');
   if (handle) {
-    // 放好之后再量一次区间：valuemin/max 说的是「现在」能拖到哪，别拿放之前的数糊弄读屏。
-    var now = chatLogBounds(log);
-    handle.setAttribute('aria-valuemin', String(now.min));
-    handle.setAttribute('aria-valuemax', String(now.max));
+    // aria 说的是 dock 的高度：valuemin 是没拖过的默认高、valuemax 是顶到概览那条线能到的最大高。
+    handle.setAttribute('aria-valuemin', String(b.min));
+    handle.setAttribute('aria-valuemax', String(reach));
     handle.setAttribute('aria-valuenow', String(h));
-    handle.hidden = now.max - now.min < 24;
+    // 一点余量都没有（上限=下限）就别画把手：一根拉不动的把手比没有更糟。
+    handle.hidden = reach - b.min < 24;
   }
 }
 function readoutFor(el, text) {
@@ -7849,42 +8188,56 @@ function initPaneSplits() {
       }
     });
   }
-  var log = document.getElementById('agent-log');
+  var chatDockEl = document.getElementById('agent-dock');
   var chatEl = document.getElementById('chat-split');
-  if (log && chatEl) {
+  if (chatDockEl && chatEl) {
     wireSplit(chatEl, {
       start: function (event) {
         // 收起状态下这条线压根不画（CSS display:none），唤醒后才接管拖动。
-        var b = chatLogBounds(log);
-        setChatHeight(log, b.min);
-        return {y: event.clientY, startH: Math.round(log.getBoundingClientRect().height), b: chatLogBounds(log)};
+        // 区间只在按住那一刻量一次：pointermove 里再量就得反复摘/装内联高度，每帧多两次重排。
+        var b = chatDockBounds(chatDockEl);
+        return {y: event.clientY, startH: Math.round(chatDockEl.getBoundingClientRect().height), b: b};
       },
       move: function (drag, event, el) {
-        var want = Math.round(Math.min(drag.b.max, Math.max(drag.b.min, drag.startH - (event.clientY - drag.y))));
-        var h = setChatHeight(log, want);
+        // 手往上走（dy<0）dock 长高，上面那块同量让出——把手贴在卡片上沿，所以它是跟着手走的。
+        // 上限跟 aria-valuemax 取交集：那个数是 applyChatSplit 真量到的，拖动自己再算一遍会多出一个头
+        // （实测报 541、拖上去落到 544）。
+        var reach = Number(el.getAttribute('aria-valuemax')) || drag.b.max;
+        var top = Math.min(drag.b.max, reach);
+        // 下限同样以 aria-valuemin 为准：那个数含了记录区余量（applyChatSplit 量出来的），
+        // 按下那一刻现算的 b.min 不知道记录区还剩多少，会多收 18px。
+        var floor = Number(el.getAttribute('aria-valuemin')) || drag.b.min;
+        var want = Math.round(Math.min(top, Math.max(floor, drag.startH - (event.clientY - drag.y))));
+        var h = setChatDockHeight(chatDockEl, want, drag.b.min);
+        // 内容顶着长（记录区最小高度）时实际值会大过写进去的数，aria 得说实话。
+        if (h > Number(el.getAttribute('aria-valuemax'))) el.setAttribute('aria-valuemax', String(h));
         el.setAttribute('aria-valuenow', String(h));
         readoutFor(el, '对话 ' + h + 'px');
       },
       end: function () {
-        storeNumber(CHAT_SPLIT_KEY, log.getBoundingClientRect().height);
+        // 存的就是松手那一刻的实际高度：可能刚被上限或下限退回来过。
+        storeNumber(CHAT_SPLIT_KEY, chatDockEl.getBoundingClientRect().height);
         readoutFor(chatEl, '');
-        if (!dockIsAwake()) { log.style.height = ''; log.style.minHeight = ''; }
+        if (!dockIsAwake()) clearChatDockHeight(chatDockEl);
       },
       nudge: function (dir, el) {
         applyChatSplit();
-        var b = chatLogBounds(log);
-        // 这里的正负跟拖动一致：手往下走对话区变矮（把手是跟着手走的）。
+        var b = chatDockBounds(chatDockEl);
+        // 上限读 applyChatSplit 刚量出来的那个数：它已经按容器下沿与概览那条线收过一次了。
+        var reach = Number(el.getAttribute('aria-valuemax')) || b.max;
+        // 这里的正负跟拖动一致：手往下走 dock 变矮（把手是跟着手走的）。
         // 地图把手反过来：往下走地图变高，所以那边是 +dir。
-        var want = Math.round(Math.min(b.max, Math.max(b.min, log.getBoundingClientRect().height - dir * 24)));
-        var h = setChatHeight(log, want);
+        var want = Math.round(Math.min(reach, Math.max(b.min, Math.round(chatDockEl.getBoundingClientRect().height) - dir * 24)));
+        var h = setChatDockHeight(chatDockEl, want, b.min);
+        el.setAttribute('aria-valuemin', String(b.min));
+        el.setAttribute('aria-valuemax', String(reach));
         el.setAttribute('aria-valuenow', String(h));
         readoutFor(el, '对话 ' + h + 'px');
         storeNumber(CHAT_SPLIT_KEY, h);
       },
       reset: function () {
         storeNumber(CHAT_SPLIT_KEY, null);
-        log.style.height = '';
-        log.style.minHeight = '';
+        clearChatDockHeight(chatDockEl);
         if (dockIsAwake()) applyChatSplit();
       }
     });
@@ -7892,6 +8245,7 @@ function initPaneSplits() {
   // 转屏、拉窗口、换页签之后上限会变：把已经存下的高度重新夹一次，别让它顶出概览。
   window.addEventListener('resize', function () {
     applyMapSplit();
+    chatMinCache = null; // 换宽度/转屏后「默认高」跟着变（示例句、页签栏高度都会动），重新量
     if (dockIsAwake()) applyChatSplit();
   });
   applyMapSplit();
@@ -7924,7 +8278,11 @@ function initAgentDock() {
       idleAgentDock();
     }
   });
-  form.addEventListener('focusin', function () { wakeAgentDock(); });
+  // 按住麦克风时不许顺手把 dock 顶开：焦点落到语音键上算「在录音」，不算「要打字」。
+  form.addEventListener('focusin', function (event) {
+    if (event.target === voice) return;
+    wakeAgentDock();
+  });
   dock.addEventListener('click', function (event) {
     if (event.target.closest('button, a, input, textarea, select, label')) return;
     wakeAgentDock();
@@ -7955,6 +8313,10 @@ function initAgentDock() {
     renderAgentChoices();
     submitAgent(text);
   });
+  // 语音输入：按住说话。以前 click 里先 wakeAgentDock() 再 rec.start()，所以一按麦克风
+  // 待机输入条就被顶开（用户看到的「点一下就弹对话框」）。现在按住期间 dock 保持 idle，
+  // 只盖一层虚化遮罩；等 rec.onresult 真拿到转写才 wake + submit。
+  // 取消（上滑 60px / Escape / pointercancel）与没听清都不发送，不留半条消息。
   var Speech = window.SpeechRecognition || window.webkitSpeechRecognition;
   if (!Speech) {
     voice.disabled = true;
@@ -7964,16 +8326,175 @@ function initAgentDock() {
   }
   var rec = new Speech();
   rec.lang = 'zh-CN';
+  rec.continuous = false;
+  rec.interimResults = false;
+  var vs = { held: false, cancelled: false, startY: 0, done: false, lock: null };
+  var scrim = null;
+
+  function scrimParts() {
+    if (scrim) return scrim;
+    var root = el('div', 'voice-scrim');
+    root.hidden = true;
+    root.setAttribute('role', 'dialog');
+    root.setAttribute('aria-modal', 'true');
+    root.setAttribute('aria-label', '语音输入');
+    var mic = el('div', 'voice-mic');
+    mic.innerHTML = '<svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M12 14a3 3 0 0 0 3-3V7a3 3 0 1 0-6 0v4a3 3 0 0 0 3 3z" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M6 11a6 6 0 0 0 12 0M12 17v3" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>';
+    var wave = el('div', 'voice-wave');
+    wave.setAttribute('aria-hidden', 'true');
+    for (var i = 0; i < 9; i++) wave.appendChild(el('i'));
+    var status = el('p', 'voice-status', '松开发送 · 上滑取消');
+    status.setAttribute('role', 'status');
+    status.setAttribute('aria-live', 'polite');
+    root.appendChild(mic);
+    root.appendChild(wave);
+    root.appendChild(status);
+    document.body.appendChild(root);
+    scrim = { root: root, wave: wave, status: status };
+    return scrim;
+  }
+  function voiceStatus(text) { scrimParts().status.textContent = text; }
+  function voiceLive(on) { scrimParts().wave.classList.toggle('is-live', !!on); }
+  function voiceOpen() {
+    var s = scrimParts();
+    s.root.hidden = false;
+    s.status.textContent = '松开发送 · 上滑取消';
+    s.wave.classList.remove('is-live');
+    voice.dataset.listening = 'true';
+    requestAnimationFrame(function () { s.root.classList.add('is-shown'); });
+  }
+  function voiceClose() {
+    voice.dataset.listening = 'false';
+    if (!scrim) return;
+    scrim.root.classList.remove('is-shown');
+    scrim.wave.classList.remove('is-live');
+    // 淡出 160ms，淡完再移出渲染树；中途又按住（is-shown 回来）就不摘。
+    window.setTimeout(function () {
+      if (!scrim || scrim.root.classList.contains('is-shown')) return;
+      scrim.root.hidden = true;
+    }, 200);
+  }
+  // 录音期间别让屏幕睡过去。取不到权限/不支持就静默降级，不影响录音本身。
+  function holdScreen(on) {
+    try {
+      if (on) {
+        if (!navigator.wakeLock || !navigator.wakeLock.request) return;
+        navigator.wakeLock.request('screen').then(function (lock) { vs.lock = lock; }).catch(function () {});
+      } else if (vs.lock) {
+        vs.lock.release();
+        vs.lock = null;
+      }
+    } catch (error) { vs.lock = null; }
+  }
+  function voiceFail() {
+    holdScreen(false);
+    // 失败不许把 dock 顶开（待机态松手就该还是待机态）：消息进记录区，用户下次拉开时还在；
+    // 遮罩原地换成一句「没听清」再收，视线就在这儿，不至于按了半天什么都看不到。
+    agentLine('bot', '没听清，再试一次。');
+    if (!scrim) return;
+    scrim.wave.classList.remove('is-live');
+    voiceStatus('没听清，再试一次');
+    window.setTimeout(voiceClose, 900);
+  }
+  function voiceCancel() {
+    vs.done = true;
+    try { rec.abort(); } catch (error) {}
+    holdScreen(false);
+    voiceClose();
+  }
+  function voiceStart() {
+    vs.done = false;
+    voiceOpen();
+    holdScreen(true);
+    try { rec.start(); } catch (error) { vs.done = true; voiceFail(); }
+  }
+  function voiceStop() {
+    // 松手不是结束：遮罩留着显示「正在转写…」，等 onresult / onerror 决定去留。
+    voiceStatus('正在转写…');
+    try { rec.stop(); } catch (error) { vs.done = true; voiceFail(); }
+  }
+  rec.onaudiostart = function () { if (!vs.cancelled) voiceStatus('准备中…'); };
+  rec.onsoundstart = function () { voiceLive(true); voiceStatus('在听 · 松开发送'); };
+  rec.onspeechend = function () { voiceLive(false); };
+  rec.onaudioend = function () { voiceLive(false); };
   rec.onresult = function (event) {
     var said = event.results && event.results[0] && event.results[0][0] ? event.results[0][0].transcript : '';
-    input.value = said;
-    submitAgent(said);
-    input.value = '';
-  };
-  rec.onerror = function () { agentLine('bot', '没听清，再试一次。'); };
-  voice.addEventListener('click', function () {
+    vs.done = true;
+    holdScreen(false);
+    if (!said) { voiceFail(); return; }
+    voiceClose();
     wakeAgentDock();
-    try { rec.start(); } catch (error) { agentLine('bot', '没听清，再试一次。'); }
+    submitAgent(said);
+  };
+  rec.onerror = function () {
+    if (vs.done) return; // onend 紧跟其后，只报一次
+    vs.done = true;
+    voiceFail();
+  };
+  rec.onend = function () {
+    if (vs.done) return; // 没拿到转写就结束了：收起遮罩，在 dock 里说一句
+    vs.done = true;
+    voiceFail();
+  };
+  function beginHold(y) {
+    if (vs.held) return;
+    vs.held = true;
+    vs.cancelled = false;
+    vs.startY = typeof y === 'number' ? y : 0;
+    voiceStart();
+  }
+  function releaseHold() {
+    if (!vs.held) return;
+    vs.held = false;
+    if (vs.cancelled) voiceCancel();
+    else voiceStop();
+  }
+  voice.addEventListener('pointerdown', function (event) {
+    if (event.pointerType === 'mouse' && event.button !== 0) return;
+    event.preventDefault(); // 别抢焦点：form 的 focusin 会把 dock 唤醒
+    try { voice.setPointerCapture(event.pointerId); } catch (error) {}
+    beginHold(event.clientY);
+  });
+  voice.addEventListener('pointermove', function (event) {
+    if (!vs.held || vs.cancelled) return;
+    if (vs.startY - event.clientY >= 60) {
+      vs.cancelled = true;
+      voiceLive(false);
+      voiceStatus('松手取消');
+    }
+  });
+  voice.addEventListener('pointerup', releaseHold);
+  voice.addEventListener('pointercancel', function () {
+    if (!vs.held) return;
+    vs.held = false;
+    vs.cancelled = true;
+    voiceCancel();
+  });
+  voice.addEventListener('lostpointercapture', function () {
+    if (!vs.held) return;
+    vs.held = false;
+    vs.cancelled = true;
+    voiceCancel();
+  });
+  // 键盘：空格/回车按下开始、松开结束，跟按住说话同一套；Escape 取消。
+  voice.addEventListener('keydown', function (event) {
+    if (event.key !== ' ' && event.key !== 'Enter') return;
+    if (vs.held) return;
+    event.preventDefault();
+    beginHold(0);
+  });
+  voice.addEventListener('keyup', function (event) {
+    if (event.key !== ' ' && event.key !== 'Enter') return;
+    if (!vs.held) return;
+    event.preventDefault();
+    releaseHold();
+  });
+  document.addEventListener('keydown', function (event) {
+    if (event.key !== 'Escape' || !vs.held) return;
+    event.preventDefault();
+    vs.held = false;
+    vs.cancelled = true;
+    voiceCancel();
   });
 }
 initAgentDock();
@@ -8006,6 +8527,31 @@ new MutationObserver(syncBotbarHeight).observe(document.documentElement, {attrib
 }
 // 字体真正到位后行高还会变一次（首屏可能用回退字体画的）。
 if (document.fonts && document.fonts.ready) document.fonts.ready.then(syncBotbarHeight, function () {});
+
+// 待机输入条的实测高度，格式与 --nh-botbar-h 同一套：手机上的地图把手要用它把自己贴在
+// 输入条上沿（见 .pane-split-map 的 fixed 算式）。dock 的高度随 data-state 变，所以顺带
+// 观察它自己的尺寸——不用第二个 MutationObserver，也不会和上面那个 style 观察器互相激。
+var dockLast = null;
+function dockHeight() {
+  var dock = document.getElementById('agent-dock');
+  var h = dock ? Math.round(dock.getBoundingClientRect().height * 10) / 10 : 0;
+  return h > 1 ? h : 0;
+}
+function syncDockHeight() {
+  var h = dockHeight();
+  var next = h > 0 ? h + 'px' : '';
+  if (next === dockLast) return;
+  dockLast = next;
+  if (h > 0) document.documentElement.style.setProperty('--nh-dock-h', h + 'px');
+  else document.documentElement.style.removeProperty('--nh-dock-h');
+}
+syncDockHeight();
+window.addEventListener('resize', syncDockHeight);
+if (window.ResizeObserver) {
+  var dockEl = document.getElementById('agent-dock');
+  if (dockEl) new ResizeObserver(syncDockHeight).observe(dockEl);
+}
+if (document.fonts && document.fonts.ready) document.fonts.ready.then(syncDockHeight, function () {});
 
 // 置顶日程面板：手动拖高（用户希望把不要紧的 QQ 接入面板挤下去）。
 function initPinnedResize(){
