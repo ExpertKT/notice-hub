@@ -130,8 +130,12 @@
     var formHit = document.elementFromPoint(form.left + form.width / 2, form.top + form.height / 2);
     check(document.getElementById('agent-form').contains(formHit), '展开待办区遮住输入栏');
   }
-  var controls = Array.from(card.querySelectorAll('button,summary,input,select')).filter(function (item) { return item.getBoundingClientRect().height > 0; });
-  var small = controls.filter(function (item) { var b = item.getBoundingClientRect(); return b.width < 39.9 || b.height < 39.9; }).map(function (item) { return item.className + ':' + item.getBoundingClientRect().width + 'x' + item.getBoundingClientRect().height; });
+  // 触控目标：按钮/输入这类控件任何宽度都要够大；role=button 与 a[href] 只在手机宽度查——
+  // 卡片上那行原文摘录是 span[role=button]，桌面上它本来就只有一行高（15px，鼠标点得准），
+  // 手机宽度下页面已经把它抬到 44（page.html 手机段 .task .quote{min-height:44px}）。
+  var touch = matchMedia('(max-width:760px)').matches;
+  var controls = Array.from(card.querySelectorAll('button,summary,input,select' + (touch ? ',a[href],[role=button]' : ''))).filter(function (item) { return item.getBoundingClientRect().height > 0; });
+  var small = controls.filter(function (item) { var b = item.getBoundingClientRect(); return b.width < 39.9 || b.height < 39.9; }).map(function (item) { var b = item.getBoundingClientRect(); return item.className + ':' + b.width + 'x' + b.height; });
   check(!small.length, '触控目标不足40px：' + small.join(','));
   toggle.click();
   await frames(2);

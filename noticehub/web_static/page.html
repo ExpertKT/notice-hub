@@ -2438,6 +2438,9 @@ html[data-theme=dark][style*="--teal"] .map-tools>button[aria-pressed=true]{
   .bento{grid-template-columns:minmax(0,1fr)}
   .health-list{grid-template-columns:minmax(0,1fr)}
   .task{flex-wrap:wrap}
+  /* 卡片上那行原文摘录是 role=button（点开看完整原文），行高只有 15px，手机上按不住。
+     抬到 44 并把文字竖直居中，单行省略号不变。只挂 .task，轮播卡里那行是纯文本。 */
+  .task .quote{min-height:44px;align-items:center}
   .journey-card{grid-template-columns:minmax(0,1fr)}
   .calendar-day{min-height:38px}
   /* 窄屏面板：内联 top/right 由 positionAnnouncePanel() 写（跟铃铛走），
