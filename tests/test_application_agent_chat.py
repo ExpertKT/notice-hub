@@ -906,18 +906,23 @@ class AgentChatTurnTest(unittest.TestCase):
         self.assertIn("说清是哪一件", result["say"])
 
     def test_open_group_task_is_not_deleted(self) -> None:
+        # 群消息抽出来的待开件不许真删：出处那条消息还在，删了下次抽取又冒回来。
+        # 用户说「删掉」时替他按忽略办（行留着、状态变已忽略），并在 detail 里说清，
+        # 不再回一句「只能忽略，不能删除」把活推回去。
         task_id = self.store.upsert_task(task_key="digest:group", summary="劳动课", source="qq", status="open")
         seen = []
 
         def poster(messages):
             seen.append(messages)
             if any(str(item.get("content") or "").startswith("工具结果") for item in messages):
-                return _reply("只能忽略")
+                return _reply("")
             return _reply("删掉", [{"name": "act", "task_id": str(task_id), "action": "delete", "confirm": True}])
 
         chat_turn(self.store, self.settings, "session1234", "删掉劳动课", poster=poster)
-        self.assertEqual(self.store.get_task(task_id)["status"], "open")
-        self.assertIn("只能忽略", json.dumps(seen, ensure_ascii=False))
+        kept = self.store.get_task(task_id)
+        self.assertIsNotNone(kept, "行不许真删")
+        self.assertEqual(kept["status"], "dismissed")
+        self.assertIn("按忽略处理", json.dumps(seen, ensure_ascii=False))
 
     def test_http_error_detail(self) -> None:
         import io
@@ -1849,6 +1854,145 @@ class ReadOnlySayTest(unittest.TestCase):
         self.assertNotIn(str(book), call["detail"], "不许把数据库 id 摊给用户")
         self.assertEqual(result["say"], call["detail"], "模型没说话，气泡就是那行 detail")
 
+    def test_confirm_on_an_open_task_does_not_pretend_to_change_it(self) -> None:
+        """已经是待办的件再「确认」一次：说没动它，不算做成一件事。
+
+        Store 的 confirm 对 open 也回 True（只重写 confirmed_at），于是产品说「已确认「还书」」——
+        用户看着像做了一件事，其实库里除了一个时间戳什么都没变。跟「已done 3」「没改成」
+        是同一类病：拿「调用发出去了」当「做成了」。
+        """
+        already_open = self.store.upsert_task(
+            task_key="manual:cfm-open", summary="还书 图书馆", source="manual", status="open",
+        )
+        events_before = len(self.store.list_task_events(already_open))
+
+        def poster(messages):
+            return _reply("", [{"name": "act", "task_id": str(already_open), "action": "confirm"}])
+
+        result = chat_turn(
+            self.store, self.settings, "sesscfmopen", "确认一下还书那件", poster=poster,
+        )
+        call = [step for step in result["trace"] if step["kind"] == "call"][0]
+        self.assertTrue(call["ok"], "这是「没事可做」，不是失败")
+        self.assertFalse(result["changed"], "什么都没变，不许报 changed")
+        self.assertEqual(call["detail"], "这件已经在待办里了，没动它。")
+        self.assertEqual(result["say"], call["detail"], "气泡也不许说「已确认」")
+        self.assertEqual(
+            len(self.store.list_task_events(already_open)), events_before,
+            "不许再写一条 confirmed 事件",
+        )
+
+        # 待确认的件照常确认：状态变 open、事件加一条、detail 报标题。
+        candidate = self.store.upsert_task(
+            task_key="manual:cfm-cand", summary="交大学物理实验报告", source="manual", status="candidate",
+        )
+        candidate_events = len(self.store.list_task_events(candidate))
+
+        def poster_candidate(messages):
+            return _reply("", [{"name": "act", "task_id": str(candidate), "action": "confirm"}])
+
+        result = chat_turn(
+            self.store, self.settings, "sesscfmcand", "确认交实验报告那件", poster=poster_candidate,
+        )
+        call = [step for step in result["trace"] if step["kind"] == "call"][0]
+        self.assertTrue(call["ok"], call["detail"])
+        self.assertTrue(result["changed"])
+        self.assertEqual(call["detail"], "已确认「交大学物理实验报告」")
+        self.assertEqual(self.store.get_task(candidate)["status"], "open")
+        self.assertEqual(len(self.store.list_task_events(candidate)), candidate_events + 1)
+
+    def test_act_failure_explains_the_state_instead_of_bare_no(self) -> None:
+        """没做成时说清是哪一种没做成，不再只回三个字「没改成」。
+
+        11-23 用户原话「把「交班会材料 立行楼302」重新打开」，模型给的码是对的（reopen），
+        件本来就是 open，Store 返回 False，理由被压成「没改成」——用户看不出是「已经是
+        这个状态、没动它」还是「真没做成」。两支要分开说话。
+        """
+
+        def run(action, status, key, summary):
+            task_id = self.store.upsert_task(
+                task_key=key, summary=summary, source="manual", status=status,
+            )
+
+            def poster(messages):
+                if messages[-1]["content"].startswith("工具结果："):
+                    return _reply("")
+                return _reply("", [dict(name="act", task_id=str(task_id), action=action)])
+
+            result = chat_turn(
+                self.store, self.settings, "sessmiss" + key.replace(":", "-"),
+                "把「%s」改一下" % summary, poster=poster,
+            )
+            return [step for step in result["trace"] if step["kind"] == "call"][0]
+
+        cases = (
+            ("reopen", "open", "manual:miss-reopen", "交班会材料 立行楼302", "还开着", True),
+            ("done", "done", "manual:miss-done", "取生活用品 1号楼", "已经完成", True),
+            ("dismiss", "dismissed", "manual:miss-dismiss", "找同学拿材料 立德楼512", "已经忽略", True),
+            ("confirm", "expired", "manual:miss-confirm", "还书 图书馆", "已经过期", False),
+        )
+        for action, status, key, summary, expect, noop in cases:
+            with self.subTest(action=action, status=status):
+                call = run(action, status, key, summary)
+                self.assertFalse(call["ok"])
+                self.assertIn(expect, call["detail"], call["detail"])
+                if noop:
+                    self.assertNotIn("没改成", call["detail"], "状态本来就到位，别用「没改成」吓人")
+                else:
+                    self.assertTrue(
+                        call["detail"].startswith("没改成："), call["detail"]
+                    )
+                self.assertNotIn(action, call["detail"], "动作码不许摊给用户")
+                self.assertNotIn(key, call["detail"])
+
+        # 件不在了也是真失败，要说「不在了」，同样是四个字以内的裸回绝不许出现。
+        task_id = self.store.upsert_task(
+            task_key="manual:miss-gone", summary="过期的通知", source="manual", status="open",
+        )
+
+        def poster_gone(messages):
+            if messages[-1]["content"].startswith("工具结果："):
+                return _reply("")
+            return _reply("", [dict(name="act", task_id="999999", action="done")])
+
+        result = chat_turn(
+            self.store, self.settings, "sessmissgone", "把 999999 标成完成", poster=poster_gone,
+        )
+        call = [step for step in result["trace"] if step["kind"] == "call"][0]
+        self.assertFalse(call["ok"])
+        self.assertIn("不在了", call["detail"], call["detail"])
+        self.assertTrue(call["detail"].startswith("没改成："), call["detail"])
+        self.assertEqual(self.store.get_task(task_id)["status"], "open", "别顺手改了别的件")
+
+        # 正常路径不跟着变：做成了仍是「已完成「标题」」。
+        ok_id = self.store.upsert_task(
+            task_key="manual:miss-ok", summary="交大学物理实验报告", source="manual", status="open",
+        )
+
+        def poster_ok(messages):
+            if messages[-1]["content"].startswith("工具结果："):
+                return _reply("")
+            return _reply("", [dict(name="act", task_id=str(ok_id), action="done")])
+
+        result = chat_turn(
+            self.store, self.settings, "sessmissok", "把「交大学物理实验报告」标成完成", poster=poster_ok,
+        )
+        call = [step for step in result["trace"] if step["kind"] == "call"][0]
+        self.assertTrue(call["ok"], call["detail"])
+        self.assertEqual(call["detail"], "已完成「交大学物理实验报告」")
+
+        # 改标题那条也是同一支：id 不存在时说「不在了」，不许只回三个字。
+        def poster_rename(messages):
+            return _reply("", [{"name": "rename", "task_id": "999998", "summary": "改个名字"}])
+
+        result = chat_turn(
+            self.store, self.settings, "sessmissrename", "把 999998 改名叫改个名字",
+            poster=poster_rename,
+        )
+        call = [step for step in result["trace"] if step["kind"] == "call"][0]
+        self.assertFalse(call["ok"])
+        self.assertIn("不在了", call["detail"], call["detail"])
+
 
 class PlanLineLabelTest(unittest.TestCase):
     """过程行只写「这一跳要做什么」，回答只进气泡：同一句不许被画两遍。
@@ -1874,6 +2018,109 @@ class PlanLineLabelTest(unittest.TestCase):
             return queue.pop(0) if queue else _reply("")
 
         return send
+
+    def test_delete_on_a_group_task_dismisses_it_and_says_so(self) -> None:
+        """群消息抽出来的待开件，用户说「删了」→ 按忽略执行并说清原因，不是回绝。
+
+        11-23 用户说「把这条删了」，模型按规则给 dismiss 之前先给了 delete，被守卫回绝，
+        用户看到的是一句「只能忽略，不能删除」——活没干、还得再发一遍。改成替他做完：
+        行留着（出处还在，删了下次抽取又冒出来），状态变已忽略，detail 说明白。
+        手动记的、已完成的删除仍走二次确认，破坏性没放宽。
+        """
+        from_group = self.store.upsert_task(
+            task_key="demo-msg-001", summary="交班会材料 立行楼302", source="qqbot", status="open",
+        )
+
+        def poster(messages):
+            return _reply("", [{"name": "act", "task_id": str(from_group), "action": "delete"}])
+
+        result = chat_turn(
+            self.store, self.settings, "sessdelgroup", "把这条删了", poster=poster,
+        )
+        call = [step for step in result["trace"] if step["kind"] == "call"][0]
+        self.assertTrue(call["ok"], call["detail"])
+        self.assertIn("已忽略", call["detail"])
+        self.assertIn("交班会材料 立行楼302", call["detail"])
+        self.assertIn("按忽略处理", call["detail"], "得说清是替他按忽略办的")
+        kept = self.store.get_task(from_group)
+        self.assertIsNotNone(kept, "行要留着：出处还在，删了下次抽取又冒出来")
+        self.assertEqual(kept["status"], "dismissed")
+
+        # 手动记的待开件：删除仍要二次确认，第一次不许真删。
+        manual_id = self.store.upsert_task(
+            task_key="manual:delq", summary="自己记的一件事", source="manual", status="open",
+        )
+
+        def poster_manual(messages):
+            return _reply("", [{"name": "act", "task_id": str(manual_id), "action": "delete"}])
+
+        result = chat_turn(
+            self.store, self.settings, "sessdelmanual", "把我自己记的那件删了", poster=poster_manual,
+        )
+        call = [step for step in result["trace"] if step["kind"] == "call"][0]
+        self.assertFalse(call["ok"])
+        self.assertIn("确认", call["detail"])
+        self.assertIsNotNone(self.store.get_task(manual_id), "没确认前不许删")
+
+    def test_reopen_accepts_the_title_wrapped_in_quotes(self) -> None:
+        """模型把标题连着引号/书名号一起回传（「交班会材料 立行楼302」）也要认得出来。
+
+        11-23 实测 9 句「重新打开」里有 3 句丢了：标题带着「」回来，包含匹配拿整串去比，
+        一条都命不中，用户看到的是「没有标题里含「「交班会材料 立行楼302」」的待办」。
+        只剥最外层成对引号，标题里的书名号得留着（《大学物理》是标题的一部分）。
+        """
+        cases = (
+            ("manual:q1", "交班会材料 立行楼302", "「交班会材料 立行楼302」"),
+            ("manual:q2", "《大学物理》实验报告", "「《大学物理》实验报告」"),
+            ("manual:q3", "还书 图书馆", "“还书 图书馆”"),
+        )
+        for key, summary, spoken in cases:
+            with self.subTest(summary=summary):
+                task_id = self.store.upsert_task(
+                    task_key=key, summary=summary, source="manual", status="done",
+                )
+
+                def poster(messages, spoken=spoken):
+                    # 模型把标题塞进 task_id 字段，还连着引号一起回传——实测就是这样丢的。
+                    return _reply("", [{"name": "act", "task_id": spoken, "action": "reopen"}])
+
+                result = chat_turn(
+                    self.store, self.settings, "sessq" + key.replace(":", "-"),
+                    "把%s重新打开" % spoken, poster=poster,
+                )
+                call = [step for step in result["trace"] if step["kind"] == "call"][0]
+                self.assertTrue(call["ok"], call["detail"])
+                self.assertIn(summary, call["detail"])
+                self.assertEqual(self.store.get_task(task_id)["status"], "open")
+
+    def test_nested_call_args_are_unwrapped_and_the_same_action_runs_once(self) -> None:
+        """模型把参数多包一层（`{"name":"here","args":{…}}`）也要能认，且只执行一次。
+
+        11-23 实测 29 条模拟句里 6 条被模型这么包：外层没有 `place`，`here` 拿到空地点，
+        用户看到的是「不知道你在哪」。更糟的是 `_call_key` 拿「除 name 外全部键」做去重键，
+        扁平与嵌套会被当成两件不同的事各执行一遍——那是重复写库。
+        """
+        seen: list[str] = []
+        replies = [
+            _reply("先记下你在博雅居", [{"name": "here", "place": "博雅居"}]),
+            _reply("", [{"name": "here", "args": {"place": "博雅居"}}]),
+        ]
+
+        def poster(messages):
+            seen.append(messages[-1]["content"])
+            return replies.pop(0) if replies else _reply("")
+
+        result = chat_turn(
+            self.store, self.settings, "sessnested", "我在博雅居", poster=poster,
+        )
+        calls = [step for step in result["trace"] if step["kind"] == "call"]
+        self.assertEqual(len(calls), 1, "同义 call 第二次不许再执行一遍")
+        self.assertEqual(calls[0]["args"], {"place": "博雅居"}, "入参要摊平，别再套一层 args")
+        self.assertNotIn("args", calls[0]["args"])
+        self.assertEqual(
+            sum(1 for item in seen if item.startswith("工具结果：")), 1,
+            "只该有一次工具结果回流",
+        )
 
     def test_plan_line_is_not_the_answer_verbatim(self) -> None:
         result = chat_turn(

@@ -1278,36 +1278,58 @@ class DashboardThemeTest(unittest.TestCase):
     def test_task_card_excerpt_is_one_clamped_line_that_opens_the_details(self) -> None:
         css = self._current_stylesheet()
         # 摘录一行：左边沙色竖线分开「别人的原话」与「我们写的标题」，整行可点。
-        quote = self._rule(css, ".task .quote")
+        # 前缀不再带 .task —— 主卡与轮播卡（.sp-slide）共用同一行，颜色与间距只写这一处，
+        # 所以锁的是不带前缀的 .quote；带前缀的那条只剩桌面时间线里定位 grid-area 的一句。
+        quote = self._rule(css, ".quote")
         self.assertIn("border-left:2px solid var(--sand)", quote)
         self.assertIn("cursor:pointer", quote)
         self.assertIn("min-width:0", quote, "不写 min-width:0 里层 nowrap 的正文会把整卡顶宽")
+        self.assertIn("display:flex", quote, "正文与出处要排在同一行，flex 是省略号生效的前提")
         # 单行夹紧：正文不换行、溢出省略号；出处钉在右端也不换行。
-        text = self._rule(css, ".task .quote-text")
+        text = self._rule(css, ".quote-text")
         self.assertIn("white-space:nowrap", text)
         self.assertIn("text-overflow:ellipsis", text)
         self.assertIn("overflow:hidden", text)
         self.assertIn("min-width:0", text)
-        src = self._rule(css, ".task .quote-src")
+        src = self._rule(css, ".quote-src")
         self.assertIn("white-space:nowrap", src)
         self.assertIn("flex:none", src)
         # 整行是按钮，键盘也要有焦点环（点得开、也停得住）。
-        self.assertIn("outline:2px solid var(--accent)", self._rule(css, ".task .quote:focus-visible"))
+        self.assertIn("outline:2px solid var(--accent)", self._rule(css, ".quote:focus-visible"))
+        # 桌面时间线里这一行占自己那一格：区域顺序是卡片真的排版顺序，缺了它就掉进隐式行。
+        # 这条规则缩在媒体块里两格缩进，_rule 的行首锚点抓不到，按本文件既有的写法放宽缩进。
+        rail = re.search(r"(?m)^[ \t]*main>\.task-board-block \.timeline-cards \.task \.quote\{([^}]*)\}", css)
+        self.assertIsNotNone(rail, "main>.task-board-block .timeline-cards .task .quote")
+        self.assertIn("grid-area:quote", rail.group(1))
+        # 轮播卡那行是这轮新加的，之前没人锁：不换行 + 省略号 + 不许把 button 撑宽。
+        slide = self._rule(css, ".sp-slide .quote")
+        self.assertIn("white-space:nowrap", slide)
+        self.assertIn("text-overflow:ellipsis", slide)
+        self.assertIn("overflow:hidden", slide)
+        self.assertIn("min-width:0", slide)
+        self.assertIn("max-width:100%", slide)
 
-        node = self._task_node_source()
-        # 每张有原文的卡都有这一行：source_text 空白压成一格，再 trim。
-        self.assertIn("var excerpt = String(task.source_text || '').replace(/\\s+/g, ' ').trim();", node)
-        self.assertIn("quoteNode = el('p', 'quote');", node)
-        self.assertIn("quoteNode.appendChild(el('span', 'quote-text', excerpt));", node)
-        # 出处 = 发送人 · 记下多久前，缺一项就只显示另一项。
-        self.assertIn("var quoteWho = [String(task.sender || '').trim(), quoteAt ? railAgo(quoteAt) : ''].filter(Boolean).join(' · ');", node)
-        self.assertIn("if (quoteWho) quoteNode.appendChild(el('span', 'quote-src', quoteWho));", node)
+        # 取字段与造节点都在 quoteRow 里写一次，主卡与轮播卡共用那一份；这里锁这一份。
+        quote_row = _js_body(PAGE_SOURCE, "function quoteRow(task)")
+        # 原文空白压成一格，再 trim —— 群里原文的换行不许把卡片顶成两行。
+        self.assertIn("var excerpt = String((task && task.source_text) || '').replace(/\\s+/g, ' ').trim();", quote_row)
         # 造这一行只有「有没有原文」一个条件：不按类别 / 候选 / 完成态分岔。
         # 锁的就是这句门本身——谁给它加上 && 或 ||，判定条件就不再唯一。
-        self.assertIn("\n  if (excerpt) {\n    quoteNode = el('p', 'quote');", node)
-        quote_block = node.split("var quoteNode = null;", 1)[1].split("var chips =", 1)[0]
+        self.assertIn("if (!excerpt) return null;", quote_row)
         for gate in ("category", "task.done", "candidate", "taskSource"):
-            self.assertNotIn(gate, quote_block, "摘录不许按 %s 分岔" % gate)
+            self.assertNotIn(gate, quote_row, "摘录不许按 %s 分岔" % gate)
+        # 元素是 span 不是 p：轮播卡整张是 <button>，块级元素塞进 button 会撑破它。
+        self.assertIn("var row = el('span', 'quote');", quote_row)
+        self.assertIn("row.appendChild(el('span', 'quote-text', excerpt));", quote_row)
+        # 出处 = 发送人 · 记下多久前，缺一项就只显示另一项。
+        self.assertIn("var who = [String(task.sender || '').trim(), at ? railAgo(at) : ''].filter(Boolean).join(' · ');", quote_row)
+        self.assertIn("if (who) row.appendChild(el('span', 'quote-src', who));", quote_row)
+
+        node = self._task_node_source()
+        # 主卡上这一行仍由 taskNode 接进来：有原文才有节点。
+        self.assertIn("var quoteNode = quoteRow(task);", node)
+        self.assertIn("if (quoteNode) {", node)
+        self.assertIn("body.appendChild(quoteNode);", node)
         # 点 / 回车展开的是下面那个已有的 details，同一份全文，没有第二条全文路径。
         self.assertIn("quoteNode.setAttribute('role', 'button');", node)
         self.assertIn("quoteNode.tabIndex = 0;", node)
@@ -1315,6 +1337,10 @@ class DashboardThemeTest(unittest.TestCase):
         self.assertIn("quoteNode.addEventListener('click', openFullText);", node)
         self.assertIn("event.key === 'Enter' || event.key === ' ' || event.key === 'Spacebar'", node)
         self.assertIn("quoteNode.addEventListener('keydown'", node)
+        # 轮播卡也用同一份：不许自己再拼一行摘录。
+        spotlight = _js_body(PAGE_SOURCE, "function renderSpotlight(columns)")
+        self.assertIn("var spotQuote = quoteRow(task);", spotlight)
+        self.assertIn("if (spotQuote) slide.appendChild(spotQuote);", spotlight)
         # 详情就是那个 details：不许另建一份全文容器。
         self.assertEqual(node.count("el('details', 'task-detail')"), 1)
         self.assertNotIn("quoteNode.open", node)

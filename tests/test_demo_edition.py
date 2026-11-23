@@ -156,7 +156,18 @@ class DemoEditionTest(unittest.TestCase):
     def test_seed_writes_a_lesson_for_today(self) -> None:
         seed = (ROOT / "demo" / "seed.py").read_text(encoding="utf-8")
         self.assertIn("date.today().isoweekday()", seed)
-        self.assertIn("create_task(store", seed)
+        # 待办不再走 create_task：先插一条群消息，再用**同一个 msg_id** 当 task_key 建待办。
+        # 两条都得在，缺 insert_message 就没有原文，缺 upsert_task 就没有待办。
+        self.assertIn("store.insert_message(", seed)
+        self.assertIn("store.upsert_task(", seed)
+        self.assertNotIn("create_task(store", seed, "待办必须走消息 + upsert_task，别再回到裸建待办那条路")
+        # task_key 必须取 item["msg_id"]：source_text 不是 tasks 表的列，是 store 拿 task_key
+        # 去 messages 表按 msg_id 查出来的。取错（比如 summary）→ 卡片上来源摘录那行永远是空的。
+        self.assertIn("task_key=item[\"msg_id\"]", seed)
+        # 「已经插过的消息别再被摘要抽一遍」，否则标题被改写成整句原文、还多出候选待办。
+        self.assertIn("store.mark_processed([item[\"msg_id\"] for item in TASKS], 0)", seed)
+        # 幂等：已有待办就直接退出，重跑不重复插。
+        self.assertIn("if existing:", seed)
 
 
 if __name__ == "__main__":

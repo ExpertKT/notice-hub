@@ -409,6 +409,31 @@ def _table(rows: list[dict[str, Any]]) -> str:
     return "\n".join(lines) if lines else "没有待办"
 
 
+_NESTED_ARG_KEYS = ("args", "arguments")
+
+
+def _call_args(call: dict[str, Any]) -> dict[str, Any]:
+    """模型有时把参数多包一层：`{"name":"act","args":{"task_id":…,"action":…}}`。
+
+    摊平一层：外层已有的键优先，只补里层缺的，不深挖（实测只见过一层）。放在 _parse
+    出口做，因为同一条 call 还要过 _call_key 与 _call_trace——不摊平，扁平与嵌套会被
+    去重键当成两件事各执行一遍（重复写库），折叠里也会多出一层 args。
+    """
+    wrapped = None
+    for key in _NESTED_ARG_KEYS:
+        value = call.get(key)
+        if isinstance(value, dict):
+            wrapped = value
+            break
+    if wrapped is None:
+        return call
+    flat = {k: v for k, v in call.items() if k not in _NESTED_ARG_KEYS}
+    for key, value in wrapped.items():
+        if str(key) != "name":
+            flat.setdefault(str(key), value)
+    return flat
+
+
 def _parse(content: str) -> dict[str, Any]:
     text = str(content or "").strip()
     start = text.find("{")
@@ -422,7 +447,8 @@ def _parse(content: str) -> dict[str, Any]:
             calls = payload.get("calls")
             return {
                 "say": str(payload.get("say") or "").strip(),
-                "calls": [item for item in calls if isinstance(item, dict)] if isinstance(calls, list) else [],
+                "calls": [_call_args(item) for item in calls if isinstance(item, dict)]
+                if isinstance(calls, list) else [],
             }
     return {"say": text, "calls": []}
 
@@ -633,7 +659,8 @@ def _run_call(
             session["pending"] = ""
             result = rename_task(store, int(task_id), str(call.get("summary") or ""))
             if not result.get("ok"):
-                return {"ok": False, "changed": False, "detail": "没改成"}
+                # 走到这里只有一个原因：这个 id 的行不在了（空标题/超长在上面就抛了）。
+                return {"ok": False, "changed": False, "detail": _GONE_HINT}
             return {"ok": True, "changed": True, "detail": "标题已改为「%s」" % result.get("summary")}
         if name == "clear_finished":
             return _confirm(session, "clear_finished", "", bool(call.get("confirm") is True and allow_confirm), lambda: _clear(store))
@@ -686,11 +713,15 @@ def _run_call(
                 task = store.get_task(int(task_id)) or {}
                 manual = str(task.get("task_key") or "").startswith("manual:")
                 if str(task.get("status") or "") == "open" and not manual:
-                    return {
-                        "ok": False,
-                        "changed": False,
-                        "detail": "这条还开着，而且不是手动记的，只能忽略，不能删除。",
-                    }
+                    # 群消息抽出来的待开件不能真删：出处那条消息还在，删了下次抽取又会冒出来，
+                    # 用户也看不出中间发生过什么。回绝等于把活推回给用户，改成替他按忽略办：
+                    # 行留着、状态变已忽略、detail 说清是「删不了，我按忽略处理了」。
+                    outcome = _act(store, settings, int(task_id), "dismiss")
+                    if outcome.get("ok"):
+                        outcome["detail"] = "%s（这件还开着，删不了，我按忽略处理了）" % (
+                            outcome.get("detail") or "已忽略"
+                        )
+                    return outcome
                 return _confirm(
                     session,
                     "delete",
@@ -730,6 +761,45 @@ _ACT_LABELS = {
     "delete": "已删除",
 }
 
+_STATUS_LABELS = {
+    "candidate": "还在等确认",
+    "open": "还开着",
+    "done": "已经完成",
+    "dismissed": "已经忽略",
+    "expired": "已经过期",
+}
+
+_GONE_HINT = "没改成：这件待办不在了（可能刚被删掉或清空）。"
+
+
+def _act_miss(action: str, task: dict[str, Any]) -> str:
+    """没做成时把理由说清：是「本来就是这个状态、没动它」还是「真没做成」。
+
+    Store 的 apply_task_action 只回 True/False，七个 False 出口（行不存在、delete 守卫、
+    confirm/done/dismiss/snooze 的状态不够、reopen 没结束）压在一起就是三个字「没改成」，
+    用户看不出发生了什么、下一步该干什么。这里按「旧状态 + 想做什么」翻成人话：
+    状态本来就到位的那几种回「还开着/已经完成，没动它」，真做不成的才冠上「没改成：」。
+    """
+    if not task:
+        return _GONE_HINT
+    state = str(task.get("status") or "")
+    state_label = _STATUS_LABELS.get(state) or "现在的状态"
+    if action == "reopen":
+        if state == "candidate":
+            return "这件还没确认，不用重开，先「确认」它。"
+        return "这件%s，不用重开。" % state_label
+    if action == "done" and state == "done":
+        return "这件已经完成，没动它。"
+    if action == "dismiss" and state == "dismissed":
+        return "这件已经忽略，没动它。"
+    if action == "snooze" and state == "done":
+        return "没改成：这件已经完成，没法再推迟。"
+    if action == "delete":
+        return "没改成：这件%s，删不了。" % state_label
+    if state in {"done", "dismissed", "expired"}:
+        return "没改成：这件%s，先「重新打开」再动它。" % state_label
+    return "没改成：这件%s，这个动作没做成。" % state_label
+
 
 def _act(store: Any, settings: Any, task_id: int, action: str) -> dict[str, Any]:
     # 这一行的 detail 会原样画进过程区，也可能当气泡：动作说中文、待办报标题。
@@ -740,17 +810,41 @@ def _act(store: Any, settings: Any, task_id: int, action: str) -> dict[str, Any]
         # 认不出的动作别把英文码回抛给用户（Store 会抛 unsupported action），说人话。
         return {"ok": False, "changed": False, "detail": "没改成：不认识这个动作，换成「标成完成」这种说法再来一次。"}
     # 标题在写库之前取：delete 是把整行删掉，写完再读就只剩「已删除」三个字，名字没了。
+    # 同一份快照也拿来解释失败原因（旧状态），不再多读一次库。
     task = store.get_task(int(task_id)) or {}
+    if action == "confirm" and str(task.get("status") or "") == "open":
+        # Store 的 confirm 对 open 也回 True——它只是把 confirmed_at 重写一遍。照它的话说
+        # 「已确认「还书」」就是拿「调用发出去了」当「做成了」：库里只多了个时间戳。
+        # 这里干脆不写库，如实说没动它；待确认（candidate）的件照旧往下走。
+        return {"ok": True, "changed": False, "detail": "这件已经在待办里了，没动它。"}
     result = apply_task_action(store, task_id, action, settings=settings)
     if not result.get("ok"):
-        return {"ok": False, "changed": False, "detail": "没改成"}
+        return {"ok": False, "changed": False, "detail": _act_miss(str(action), task)}
     summary = " ".join(str(task.get("summary") or "").split())
     detail = "%s「%s」" % (label, summary) if summary else label
     return {"ok": True, "changed": True, "detail": detail}
 
 
+_QUOTE_PAIRS = {"「": "」", "『": "』", "“": "”", "‘": "’", "《": "》", '"': '"', "'": "'"}
+
+
+def _strip_quotes(text: Any) -> str:
+    """剥掉整串最外层成对的引号：`「交班会材料」` → `交班会材料`。
+
+    成对才剥、只剥一层，标题里的书名号照留（《大学物理》实验报告 剥完仍是原名）。
+    模型回传标题时常把用户话里的引号一起带上，拿整串去比标题一条都命不中。
+    """
+    value = str(text or "").strip()
+    if len(value) < 2:
+        return value
+    close = _QUOTE_PAIRS.get(value[0])
+    if close and value[-1] == close:
+        value = value[1:-1].strip()
+    return value
+
+
 def _resolve(store: Any, raw: Any, *, reopen: bool, user_text: str = "") -> tuple[int | None, str]:
-    text = str(raw or "").strip()
+    text = _strip_quotes(raw)
     if text.isdigit():
         return int(text), ""
     if not text and user_text:
@@ -810,7 +904,7 @@ def _resolve_for_place(store: Any, call: dict[str, Any]) -> tuple[int | None, st
         if str(task.get("status") or "") == "done":
             return None, "「%s」已经办完了，不用再标地点。" % str(task.get("summary") or text)
         return int(text), ""
-    title = str(call.get("title") or "").strip()
+    title = _strip_quotes(call.get("title"))
     if not title:
         return None, "说清是哪一件待办：给我编号，或者把标题说全一点。"
     hits = [

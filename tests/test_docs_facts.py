@@ -135,10 +135,20 @@ class DemoSampleTest(unittest.TestCase):
     """
 
     def test_sample_data_matches_demo_seed(self):
-        from demo.seed import DEADLINES, LESSONS, TASKS
+        from demo.seed import LESSONS, TASKS
 
-        self.assertEqual(tuple(TASKS), tuple(gen_facts.DEMO_TASKS), "任务清单与 demo/seed.py 分叉了")
-        self.assertEqual(DEADLINES, gen_facts.DEMO_DEADLINES, "截止日与 demo/seed.py 分叉了（决定哪些事今天排得进去）")
+        # seed 里一件待办现在是一个 dict：一条群消息 + 一条待办，msg_id 与 task_key 同值。
+        # gen_facts 那边仍是「标题元组 + 标题→（天数偏移, 点钟）」，所以按标题把两边对起来。
+        summaries = tuple(item["summary"] for item in TASKS)
+        self.assertEqual(summaries, tuple(gen_facts.DEMO_TASKS), "任务清单与 demo/seed.py 分叉了")
+        self.assertEqual(len(TASKS), len(gen_facts.DEMO_TASKS), "件数与 demo/seed.py 分叉了")
+        seed_deadlines = {item["summary"]: item["deadline"] for item in TASKS if item["deadline"]}
+        self.assertEqual(seed_deadlines, gen_facts.DEMO_DEADLINES, "截止日与 demo/seed.py 分叉了（决定哪些事今天排得进去）")
+        # msg_id 就是 task_key：来源摘录行读的 source_text 不是 tasks 表的列，是 store 拿 task_key
+        # 去 messages 表按 msg_id 查出来的。两边不同值 → 卡片上那一行永远是空的。
+        msg_ids = tuple(item["msg_id"] for item in TASKS)
+        self.assertTrue(all(msg_ids), "每件待办都得带 msg_id，否则 upsert_task 的 task_key 没有来源")
+        self.assertEqual(len(set(msg_ids)), len(msg_ids), "msg_id 不许重复：task_key 相同就会互相覆盖")
         # seed 的课表是「08:00-09:40 高等数学 立行楼302」一行一串，gen_facts 存成四元组。
         pairs = []
         for line in LESSONS:
