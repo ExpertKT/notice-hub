@@ -99,34 +99,26 @@
   var summary = document.querySelector('section.summary'), summaryStyle = getComputedStyle(summary), summaryBox = summary.getBoundingClientRect();
   var summaryInfo = {display: summaryStyle.display, maxHeight: summaryStyle.maxHeight, height: summaryBox.height, clientHeight: summary.clientHeight, scrollHeight: summary.scrollHeight, overflowY: summaryStyle.overflowY};
   if (innerWidth <= 720) {
-    // 手机概览现在是「三格数字 + 明细」一行（用户嫌概览吃掉半屏、地图被顶成一条缝），
-    // 40vh 限高那条契约作废；新契约：一行放得下、待办列表照样在页面上、明细点开能滚能关。
-    check(summaryStyle.display !== 'none', '手机待办概览被隐藏');
-    var strip = document.querySelector('.ov-strip');
-    check(strip && strip.getBoundingClientRect().height <= 120, '手机概览没收回一行，还占着 ' + (strip ? Math.round(strip.getBoundingClientRect().height) : '没有') + 'px');
+    // 手机概览现在是一个内联小卡（#overview → #ov-detail → eyebrow + h1#headline），
+    // 「三格数字 + 明细抽屉」那套（.ov-strip / #ov-more / #ov-close / body[data-ov-open]）已经删掉，
+    // 40vh 限高那条契约一并作废。新契约就一条：概览只占一小条、地图照样看得见，且不再有抽屉。
+    check(summaryStyle.display !== 'none' && summaryBox.height > 0, '手机待办概览被隐藏');
+    check(summaryBox.height <= 160, '手机概览没收回一小条，还占着 ' + Math.round(summaryBox.height) + 'px');
+    var ovDetail = document.getElementById('ov-detail');
+    check(ovDetail && ovDetail.getClientRects().length > 0, '手机概览的正文没有直接摊开');
+    var ovHead = document.getElementById('headline'), ovEyes = document.getElementById('overview-title');
+    check(ovHead && ovHead.getBoundingClientRect().height > 0, '概览标题没显示出来');
+    check(ovEyes && ovEyes.getBoundingClientRect().height > 0, '概览的那行小标没显示出来');
+    check(!document.getElementById('ov-more') && !document.getElementById('ov-close')
+      && !document.querySelector('.ov-strip') && !document.body.hasAttribute('data-ov-open'),
+      '明细抽屉已经删掉，不该再出现入口/面板');
+    var mapBox = document.getElementById('trip-map').getBoundingClientRect();
+    check(mapBox.height >= 200, '手机概览把地图压成一条缝：' + Math.round(mapBox.height) + 'px');
     check(card.getBoundingClientRect().height > 0, '手机概览把待办列表顶没了');
-    var moreButton = document.getElementById('ov-more'), ovDetail = document.getElementById('ov-detail');
-    check(moreButton && moreButton.getBoundingClientRect().height >= 39.9, '明细入口没有可点的触控区');
     var askButton = card.querySelector('.task-ask'), askBox = askButton.getBoundingClientRect(), askHit = document.elementFromPoint(askBox.left + askBox.width / 2, askBox.top + askBox.height / 2);
     check(askBox.top >= 0 && askBox.bottom <= innerHeight && (askHit === askButton || askButton.contains(askHit)), '问智能体入口被遮住');
     var formHit = document.elementFromPoint(form.left + form.width / 2, form.top + form.height / 2);
     check(document.getElementById('agent-form').contains(formHit), '展开待办区遮住输入栏');
-  }
-  // 明细浮层的开关放到「收起不跳位」之后测：它会临时挂 body[data-ov-open]，
-  // 改变 #overview 的 animation/transform，插在位置比对前面会把基线打歪。
-  if (innerWidth <= 720) {
-    var ovMore = document.getElementById('ov-more'), ovPanel = document.getElementById('ov-detail');
-    ovMore.click();
-    await frames(2);
-    check(getComputedStyle(ovPanel).display !== 'none' && ovPanel.getBoundingClientRect().height > 0, '明细没打开');
-    if (ovPanel.scrollHeight > ovPanel.clientHeight) {
-      ovPanel.scrollTop = 60;
-      check(ovPanel.scrollTop > 0, '明细不能内部滚动');
-      ovPanel.scrollTop = 0;
-    }
-    document.getElementById('ov-close').click();
-    await frames(2);
-    check(getComputedStyle(ovPanel).display === 'none', '明细关不上');
   }
   var controls = Array.from(card.querySelectorAll('button,summary,input,select')).filter(function (item) { return item.getBoundingClientRect().height > 0; });
   var small = controls.filter(function (item) { var b = item.getBoundingClientRect(); return b.width < 39.9 || b.height < 39.9; }).map(function (item) { return item.className + ':' + item.getBoundingClientRect().width + 'x' + item.getBoundingClientRect().height; });

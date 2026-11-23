@@ -66,6 +66,12 @@ if REQUIRE_BROWSER and not HAVE_PLAYWRIGHT:  # pragma: no cover - 只在 CI 缺�
 
 TOKEN = "browser-test-token"
 
+# 过程区默认折起：回复里永远有一行摘要（`.agent-proc-sum`，带 思考 / 调用工具 N），
+# 逐行过程点一下才展开（用户 11-22 定的）。验「行本身」的用例要先把「展开」这个偏好
+# 种进 localStorage——它就是用户点开一次之后的持久状态（page.html 的 procMode() 读它），
+# 不是测试专用旁路；折叠交互本身由 test_agent_trace_summary_is_always_visible_and_rows_open_on_click 验。
+PROC_FULL_JS = "try { localStorage.setItem('nh-proc-mode', 'full'); } catch (error) {}"
+
 
 @unittest.skipUnless(HAVE_PLAYWRIGHT, "playwright 未安装（pip install -r requirements-dev.txt）")
 class QrViewportBrowserTest(unittest.TestCase):
@@ -5036,6 +5042,7 @@ class QrViewportBrowserTest(unittest.TestCase):
                             try:
                                 page = context.new_page()
                                 page.route("**/api/**", api_stub)
+                                page.add_init_script(PROC_FULL_JS)
                                 open_authed_page(context, page, self.base, TOKEN)
                                 page.wait_for_function("() => window.nhTrip && typeof submitAgent === 'function'")
                                 result = None
@@ -5061,6 +5068,7 @@ class QrViewportBrowserTest(unittest.TestCase):
                                         context = browser.new_context(viewport={"width": width, "height": height}, color_scheme=theme)
                                         page = context.new_page()
                                         page.route("**/api/**", api_stub)
+                                        page.add_init_script(PROC_FULL_JS)
                                         open_authed_page(context, page, self.base, TOKEN)
                                         page.wait_for_function("() => window.nhTrip && typeof submitAgent === 'function'")
                                 self.assertTrue(result["pass"], result)
@@ -6084,20 +6092,29 @@ class QrViewportBrowserTest(unittest.TestCase):
             finally:
                 browser.close()
 
-    def test_agent_trace_is_always_visible(self) -> None:
-        """过程直接摊在回复下面：没有「它做了什么」那行标题，也没有折叠态（用户 11-22 定的）。
+    def test_agent_trace_summary_is_always_visible_and_rows_open_on_click(self) -> None:
+        """回复里永远有一行过程摘要，逐行过程点一下才展开（用户 11-22 定的）。
 
-        这一版卖点就是看得见它怎么想、调了什么。走一次真对话（探针接口打桩）量现场。
+        这一版卖点就是看得见它怎么想、调了什么，但默认不摊开：每轮回复里都有一行
+        `.agent-proc-sum`（写着 思考 / 调用工具 N），行本身折在下面，点它才展开。
+        这条锁三件事——摘要一定可见且说得出做了什么、折叠时行确实不显示（不是只有
+        class 变了）、点开之后行原样露出来（标签还是 读/想/调）。
         """
         probe = """() => {
             const head = document.querySelector('.agent-trace-head');
+            const sum = document.querySelector('.agent-proc-sum');
             const list = document.querySelector('.agent-trace-list');
             const rows = list ? Array.from(list.querySelectorAll('li')) : [];
+            const sumBox = sum && sum.getBoundingClientRect();
             return {
                 head: !!head,
                 hidden: list ? list.hidden : null,
+                sum: sum ? sum.textContent : null,
+                sumVisible: !!(sum && sum.getClientRects().length > 0),
+                sumSize: sumBox ? {w: Math.round(sumBox.width), h: Math.round(sumBox.height)} : null,
+                expanded: sum ? sum.getAttribute('aria-expanded') : null,
                 rows: rows.length,
-                visible: rows.length > 0 && rows.every((row) => row.getClientRects().length > 0),
+                visible: rows.filter((row) => row.getClientRects().length > 0).length,
                 tags: rows.map((row) => (row.querySelector('b') || {}).textContent || ''),
             };
         }"""
@@ -6109,27 +6126,53 @@ class QrViewportBrowserTest(unittest.TestCase):
                         context = browser.new_context(viewport={"width": width, "height": height})
                         page = context.new_page()
                         try:
-                            page.route("**/api/agent/chat", lambda route: route.fulfill(
-                                status=200, content_type="application/json", body=json.dumps({
-                                    "ok": True, "say": "今天两趟，都在下午。",
-                                    "trace": [
-                                        {"kind": "read", "text": "读了今天的待办"},
-                                        {"kind": "plan", "text": "先看下午那两件"},
-                                        {"kind": "call", "tool": "plan_route", "args": {"to": "图书馆"},
-                                         "ok": True, "detail": "排好两站"},
-                                    ],
-                                })))
                             open_authed_page(context, page, self.base, TOKEN)
                             page.wait_for_function("() => typeof submitAgent === 'function'")
-                            page.evaluate(self.AGENT_STREAM_BRIDGE_JS)
+                            page.evaluate(self.STREAM_STUB_JS)
                             page.evaluate("() => submitAgent('今天有什么')")
-                            page.wait_for_selector(".agent-trace-list li", timeout=15000)
-                            state = page.evaluate(probe)
-                            self.assertFalse(state["head"], "那行标题已经去掉：%s" % state)
-                            self.assertFalse(state["hidden"], state)
-                            self.assertEqual(3, state["rows"], state)
-                            self.assertTrue(state["visible"], state)
-                            self.assertEqual(["读", "想", "调"], state["tags"], state)
+                            page.wait_for_function("() => window.__nhStream && window.__nhStream.ready === true")
+                            page.evaluate("(p) => window.__nhStream.push('start', p)", {"session_id": "s-proc"})
+                            page.evaluate("(p) => window.__nhStream.push('think', p)",
+                                          {"text": "先看今天的待办"})
+                            for step in (
+                                {"kind": "read", "text": "读了今天的待办"},
+                                {"kind": "plan", "text": "先看下午那两件"},
+                                {"kind": "call", "tool": "plan_route", "args": {"to": "图书馆"},
+                                 "ok": True, "detail": "排好两站"},
+                            ):
+                                page.evaluate("(s) => window.__nhStream.push('step', {step: s})", step)
+                            page.evaluate("(p) => window.__nhStream.push('done', p)", {
+                                "ok": True, "fallback": False, "say": "今天两趟，都在下午。",
+                                "changed": False, "session_id": "s-proc", "trace": []})
+                            page.wait_for_function(
+                                "() => { const s = document.querySelector('.agent-proc-sum');"
+                                " return !!s && s.textContent.indexOf('整理结果') >= 0; }", timeout=15000)
+                            collapsed = page.evaluate(probe)
+                            self.assertFalse(collapsed["head"], "那行标题已经去掉：%s" % collapsed)
+                            self.assertFalse(collapsed["hidden"], collapsed)
+                            # 摘要一定在、一定看得见、一定说得出这一轮做了什么。
+                            self.assertTrue(collapsed["sumVisible"], collapsed)
+                            self.assertIn("思考", collapsed["sum"], collapsed)
+                            self.assertIn("调用工具", collapsed["sum"], collapsed)
+                            # 手机档摘要是一个够点的手指靶（44px），桌面是紧凑一行，两者都必须在。
+                            if width <= 760:
+                                self.assertGreaterEqual(collapsed["sumSize"]["h"], 44, collapsed)
+                            else:
+                                self.assertGreater(collapsed["sumSize"]["h"], 0, collapsed)
+                            self.assertEqual("false", collapsed["expanded"], collapsed)
+                            # 行已经在 DOM 里（数据没有，也就没得展开），但折叠时一行都不显示。
+                            self.assertEqual(3, collapsed["rows"], collapsed)
+                            self.assertEqual(0, collapsed["visible"], collapsed)
+                            # 点一下：就像用户自己点的那样，摘要翻成展开态，行全露出来。
+                            page.click(".agent-proc-sum")
+                            page.wait_for_function(
+                                "() => { const s = document.querySelector('.agent-proc-sum');"
+                                " return !!s && s.getAttribute('aria-expanded') === 'true'; }",
+                                timeout=5000)
+                            opened = page.evaluate(probe)
+                            self.assertEqual("true", opened["expanded"], opened)
+                            self.assertEqual(3, opened["visible"], opened)
+                            self.assertEqual(["读", "想", "调"], opened["tags"], opened)
                         finally:
                             safe_close(context)
             finally:
@@ -6216,6 +6259,7 @@ class QrViewportBrowserTest(unittest.TestCase):
                 context = browser.new_context(viewport={"width": 390, "height": 844})
                 page = context.new_page()
                 try:
+                    page.add_init_script(PROC_FULL_JS)
                     open_authed_page(context, page, self.base, TOKEN)
                     page.wait_for_function("() => typeof submitAgent === 'function'")
                     # js/pwa.js 在页面脚本之后又包了一层 window.fetch，所以桩要在 load 之后装，
@@ -6285,6 +6329,7 @@ class QrViewportBrowserTest(unittest.TestCase):
                 context = browser.new_context(viewport={"width": 390, "height": 844})
                 page = context.new_page()
                 try:
+                    page.add_init_script(PROC_FULL_JS)
                     open_authed_page(context, page, self.base, TOKEN)
                     page.wait_for_function("() => typeof submitAgent === 'function'")
                     page.evaluate(self.STREAM_STUB_JS)
@@ -6346,6 +6391,7 @@ class QrViewportBrowserTest(unittest.TestCase):
                 context = browser.new_context(viewport={"width": 390, "height": 844})
                 page = context.new_page()
                 try:
+                    page.add_init_script(PROC_FULL_JS)
                     open_authed_page(context, page, self.base, TOKEN)
                     page.wait_for_function("() => typeof submitAgent === 'function'")
                     page.evaluate(self.STREAM_STUB_JS)
@@ -6480,6 +6526,7 @@ class QrViewportBrowserTest(unittest.TestCase):
                 context = browser.new_context(viewport={"width": 390, "height": 844})
                 page = context.new_page()
                 try:
+                    page.add_init_script(PROC_FULL_JS)
                     open_authed_page(context, page, self.base, TOKEN)
                     page.wait_for_function("() => typeof submitAgent === 'function'")
                     # js/pwa.js 在页面脚本之后又包了一层 window.fetch，所以桩要在 load 之后装，
@@ -6518,6 +6565,7 @@ class QrViewportBrowserTest(unittest.TestCase):
                 context = browser.new_context(viewport={"width": 390, "height": 844})
                 page = context.new_page()
                 try:
+                    page.add_init_script(PROC_FULL_JS)
                     open_authed_page(context, page, self.base, TOKEN)
                     page.wait_for_function("() => typeof submitAgent === 'function'")
                     # js/pwa.js 在页面脚本之后又包了一层 window.fetch，所以桩要在 load 之后装，
@@ -6556,6 +6604,7 @@ class QrViewportBrowserTest(unittest.TestCase):
                 context = browser.new_context(viewport={"width": 390, "height": 844})
                 page = context.new_page()
                 try:
+                    page.add_init_script(PROC_FULL_JS)
                     open_authed_page(context, page, self.base, TOKEN)
                     page.wait_for_function("() => typeof submitAgent === 'function'")
                     page.evaluate(self.STREAM_STUB_JS)
@@ -6622,6 +6671,7 @@ class QrViewportBrowserTest(unittest.TestCase):
                 context = browser.new_context(viewport={"width": 390, "height": 844})
                 page = context.new_page()
                 try:
+                    page.add_init_script(PROC_FULL_JS)
                     open_authed_page(context, page, self.base, TOKEN)
                     page.wait_for_function("() => typeof submitAgent === 'function'")
                     page.evaluate(self.STREAM_STUB_JS)
@@ -6697,6 +6747,7 @@ class QrViewportBrowserTest(unittest.TestCase):
                 context = browser.new_context(viewport={"width": 390, "height": 844})
                 page = context.new_page()
                 try:
+                    page.add_init_script(PROC_FULL_JS)
                     open_authed_page(context, page, self.base, TOKEN)
                     page.wait_for_function("() => typeof submitAgent === 'function'")
                     page.evaluate(self.STREAM_STUB_JS)
@@ -6753,6 +6804,7 @@ class QrViewportBrowserTest(unittest.TestCase):
                 context = browser.new_context(viewport={"width": 390, "height": 844})
                 page = context.new_page()
                 try:
+                    page.add_init_script(PROC_FULL_JS)
                     open_authed_page(context, page, self.base, TOKEN)
                     page.wait_for_function("() => typeof submitAgent === 'function'")
                     page.evaluate(self.STREAM_STUB_JS)
@@ -6803,6 +6855,7 @@ class QrViewportBrowserTest(unittest.TestCase):
                 context = browser.new_context(viewport={"width": 390, "height": 844})
                 page = context.new_page()
                 try:
+                    page.add_init_script(PROC_FULL_JS)
                     open_authed_page(context, page, self.base, TOKEN)
                     page.wait_for_function("() => typeof submitAgent === 'function'")
                     page.evaluate(self.STREAM_STUB_JS)
@@ -6870,6 +6923,7 @@ class QrViewportBrowserTest(unittest.TestCase):
                 context = browser.new_context(viewport={"width": 390, "height": 844})
                 page = context.new_page()
                 try:
+                    page.add_init_script(PROC_FULL_JS)
                     open_authed_page(context, page, self.base, TOKEN)
                     page.wait_for_function("() => typeof submitAgent === 'function'")
                     # 桩要在 load 之后装：js/pwa.js 在页面脚本之后又包了一层 window.fetch。
@@ -6932,6 +6986,7 @@ class QrViewportBrowserTest(unittest.TestCase):
                 context = browser.new_context(viewport={"width": 390, "height": 844})
                 page = context.new_page()
                 try:
+                    page.add_init_script(PROC_FULL_JS)
                     open_authed_page(context, page, self.base, TOKEN)
                     page.wait_for_function("() => typeof submitAgent === 'function'")
                     page.evaluate(self.STREAM_STUB_JS)
@@ -6968,6 +7023,7 @@ class QrViewportBrowserTest(unittest.TestCase):
                 context = browser.new_context(viewport={"width": 390, "height": 844})
                 page = context.new_page()
                 try:
+                    page.add_init_script(PROC_FULL_JS)
                     open_authed_page(context, page, self.base, TOKEN)
                     page.wait_for_function("() => typeof submitAgent === 'function'")
                     page.evaluate(self.STREAM_STUB_JS)
@@ -7018,6 +7074,7 @@ class QrViewportBrowserTest(unittest.TestCase):
                                  "args": {"place": "图书馆", "radius_m": 300}, "ok": True, "detail": "三处"},
                             ],
                         })))
+                    page.add_init_script(PROC_FULL_JS)
                     open_authed_page(context, page, self.base, TOKEN)
                     page.wait_for_function("() => typeof submitAgent === 'function'")
                     page.evaluate(self.AGENT_STREAM_BRIDGE_JS)

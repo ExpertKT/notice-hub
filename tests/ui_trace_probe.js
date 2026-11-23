@@ -38,6 +38,17 @@
   check(rows.map(function (row) { return row.querySelector('b').textContent; }).join('/') === '读/想/调', '过程标签不全');
   check(!box.querySelector('button'), '「它做了什么」那行标题已经去掉');
   check(box.querySelector('.agent-trace-list').getClientRects().length > 0, '过程没有直接摊开');
+  // 11-22 起过程区默认折起，回复里留一行摘要按钮（.agent-proc-sum）排在过程块前面，
+  // 点它才摊开。这条探针验的是「行本身能不能滚到位」，所以用例在建页面前把「展开」
+  // 这个偏好种进了 localStorage（等于用户点开过一次）。要锁的是：摘要那一行在、
+  // 说的是展开态、且写清了这一轮做了什么——折起来的时候根本不该有可滚的行。
+  var sums = log.querySelectorAll('.agent-proc-sum');
+  check(sums.length === 6, '六轮对话里过程摘要不是一行一轮：' + sums.length);
+  var sumNow = sums[sums.length - 1];
+  check(sumNow.getAttribute('aria-expanded') === 'true', '摘要行不是展开态，行不该是可见的');
+  check(sumNow.textContent.indexOf('调用工具') >= 0, '摘要行没写清这一轮调了什么：' + sumNow.textContent);
+  check(sumNow.getClientRects().length > 0, '摘要行自己看不见');
+  check(box.previousElementSibling === sumNow, '摘要行没排在这一轮过程块的紧上面');
   check(log.scrollHeight > log.clientHeight, '多轮对话没有形成滚动');
   // 这两条得等：面板是随消息到达异步长高的，长完产品自己会滚到底、把末步顶到输入栏上方。
   // 立刻量就是量在长高的半路上（6 次里会红 2 次）。等 10 秒还不成立才是真没做。

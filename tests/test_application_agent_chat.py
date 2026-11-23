@@ -1775,6 +1775,80 @@ class ReadOnlySayTest(unittest.TestCase):
         self.assertLessEqual(len(plan[0]), 24, "过程行是标签，不许长成一句话")
         self.assertNotIn(plan[0], result["say"], "过程行与气泡不许是同一句")
 
+    def test_act_detail_names_the_task_instead_of_the_action_code_and_its_id(self) -> None:
+        """用户读的那行是「已完成「还书」」，不是「已done 3」。
+
+        11-23 demo 上「把「还书」标成今天做完」的过程行写的是「已done 3」：英文动作码
+        加一个裸数据库 id，等于把内部参数摊到用户眼前。动作要说中文，待办要说标题。
+        """
+        cases = [
+            ("done", "已完成", "还书"),
+            ("dismiss", "已忽略", "找同学拿材料"),
+            ("snooze", "已推迟", "交班会材料"),
+        ]
+        for action, label, summary in cases:
+            with self.subTest(action=action):
+                task_id = self.store.upsert_task(
+                    task_key="manual:act-" + action, summary=summary, source="manual", status="open",
+                )
+
+                def poster(messages):
+                    if messages[-1]["content"].startswith("工具结果："):
+                        return _reply("")
+                    return _reply("", [dict(name="act", task_id=str(task_id), action=action)])
+
+                result = chat_turn(
+                    self.store, self.settings, "sessact" + action,
+                    "把「%s」%s" % (summary, label), poster=poster,
+                )
+                call = [step for step in result["trace"] if step["kind"] == "call"][0]
+                self.assertTrue(call["ok"], call["detail"])
+                self.assertIn(summary, call["detail"], "过程行要报标题，不报 id")
+                self.assertIn(label, call["detail"], "动作要说中文")
+                self.assertNotIn(action, call["detail"], "英文动作码不许出现在用户读的那行")
+                self.assertNotIn(str(task_id), call["detail"], "不许把数据库 id 摊给用户")
+                self.assertEqual(result["say"], call["detail"], "模型没说话，气泡就是那行 detail")
+
+        # 认不出的动作：同样不许露英文码，也不许把 Store 那句 unsupported action 原样抛给用户。
+        task_id = self.store.upsert_task(
+            task_key="manual:act-unknown", summary="交班会材料", source="manual", status="open",
+        )
+
+        def poster_unknown(messages):
+            if messages[-1]["content"].startswith("工具结果："):
+                return _reply("")
+            return _reply("", [dict(name="act", task_id=str(task_id), action="archive")])
+
+        result = chat_turn(
+            self.store, self.settings, "sessactunknown", "把「交班会材料」归档", poster=poster_unknown,
+        )
+        call = [step for step in result["trace"] if step["kind"] == "call"][0]
+        self.assertFalse(call["ok"])
+        self.assertIn("不认识这个动作", call["detail"])
+        self.assertNotIn("archive", call["detail"], "不许把模型给的动作码摊给用户")
+        self.assertNotIn("unsupported", call["detail"], "Store 的英文报错不许原样冒出来")
+
+        # reschedule 同一把尺子：只写「已改期」等于没说改的是哪一件。
+        book = self.store.upsert_task(
+            task_key="manual:resched", summary="还书", source="manual", status="open",
+            deadline="2026-11-24T18:00",
+        )
+
+        def poster_reschedule(messages):
+            if messages[-1]["content"].startswith("工具结果："):
+                return _reply("")
+            return _reply("", [dict(name="reschedule", task_id=str(book), deadline="2026-11-25T09:00")])
+
+        result = chat_turn(
+            self.store, self.settings, "sessresched", "把「还书」改到后天上午九点", poster=poster_reschedule,
+        )
+        call = [step for step in result["trace"] if step["kind"] == "call"][0]
+        self.assertTrue(call["ok"], call["detail"])
+        self.assertIn("已改期", call["detail"])
+        self.assertIn("还书", call["detail"], "改期也要报标题，别只说「已改期」")
+        self.assertNotIn(str(book), call["detail"], "不许把数据库 id 摊给用户")
+        self.assertEqual(result["say"], call["detail"], "模型没说话，气泡就是那行 detail")
+
 
 class PlanLineLabelTest(unittest.TestCase):
     """过程行只写「这一跳要做什么」，回答只进气泡：同一句不许被画两遍。

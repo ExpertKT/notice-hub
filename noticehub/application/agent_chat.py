@@ -666,6 +666,8 @@ def _run_call(
                     }
                 # correct_task 的 ok 是「库里真改了没」：改成跟原来一样，它回 False，
                 # 这时候再说「已改期」就是假成功，屏幕上什么都没变。
+                # 标题在写库之前取：过程和气泡上要看得出改的是哪一件，不许只写「已改期」。
+                task = store.get_task(int(task_id)) or {}
                 done = correct_task(store, int(task_id), "deadline", deadline)
                 if not done.get("ok"):
                     return {
@@ -673,7 +675,12 @@ def _run_call(
                         "changed": False,
                         "detail": "没改成：跟原来一样，不用改。",
                     }
-                return {"ok": True, "changed": True, "detail": "已改期"}
+                summary = " ".join(str(task.get("summary") or "").split())
+                return {
+                    "ok": True,
+                    "changed": True,
+                    "detail": "已改期「%s」" % summary if summary else "已改期",
+                }
             action = str(call.get("action") or "")
             if action == "delete":
                 task = store.get_task(int(task_id)) or {}
@@ -714,11 +721,32 @@ def _clear(store: Any) -> dict[str, Any]:
     return {"ok": True, "changed": True, "detail": "已清空 %s 条" % removed}
 
 
+_ACT_LABELS = {
+    "confirm": "已确认",
+    "dismiss": "已忽略",
+    "done": "已完成",
+    "reopen": "已重开",
+    "snooze": "已推迟",
+    "delete": "已删除",
+}
+
+
 def _act(store: Any, settings: Any, task_id: int, action: str) -> dict[str, Any]:
+    # 这一行的 detail 会原样画进过程区，也可能当气泡：动作说中文、待办报标题。
+    # 模型给的动作码（done/dismiss/…）和数据库 id 都不许露给用户——11-23 demo 上
+    # 用户读到的是「已done 3」。
+    label = _ACT_LABELS.get(str(action))
+    if label is None:
+        # 认不出的动作别把英文码回抛给用户（Store 会抛 unsupported action），说人话。
+        return {"ok": False, "changed": False, "detail": "没改成：不认识这个动作，换成「标成完成」这种说法再来一次。"}
+    # 标题在写库之前取：delete 是把整行删掉，写完再读就只剩「已删除」三个字，名字没了。
+    task = store.get_task(int(task_id)) or {}
     result = apply_task_action(store, task_id, action, settings=settings)
     if not result.get("ok"):
         return {"ok": False, "changed": False, "detail": "没改成"}
-    return {"ok": True, "changed": True, "detail": "已%s %s" % (action, task_id)}
+    summary = " ".join(str(task.get("summary") or "").split())
+    detail = "%s「%s」" % (label, summary) if summary else label
+    return {"ok": True, "changed": True, "detail": detail}
 
 
 def _resolve(store: Any, raw: Any, *, reopen: bool, user_text: str = "") -> tuple[int | None, str]:
