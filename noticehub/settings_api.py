@@ -140,6 +140,50 @@ def _push_setting_state(settings: Settings) -> dict[str, Any]:
         }
     return state
 
+# 语气枚举：空串 = 默认，提示词里一个字都不加。页面按「默认」显示。
+_AGENT_TONES = ("", "简洁", "详细", "严谨", "轻松")
+_AGENT_PERSONA_MAX = 120
+_AGENT_ADDRESS_MAX = 20
+
+
+def _agent_setting_state(settings: Settings) -> dict[str, Any]:
+    """语气 / 人设 / 称呼的现值与上限：页面直接照着渲染，别自己在 JS 里写死枚举。"""
+    return {
+        "tone": str(getattr(settings, "agent_tone", "") or ""),
+        "persona": str(getattr(settings, "agent_persona", "") or ""),
+        "address": str(getattr(settings, "agent_address", "") or ""),
+        "tones": [tone for tone in _AGENT_TONES if tone],
+        "persona_max": _AGENT_PERSONA_MAX,
+        "address_max": _AGENT_ADDRESS_MAX,
+    }
+
+
+def _agent_setting_updates(payload: dict[str, Any], settings: Settings) -> tuple[dict[str, str], dict[str, Any]]:
+    """校验语气三件套，返回 (.env 更新, 写回内存的字段)。超长直接拒，不悄悄截断用户写的人设。"""
+    tone = str(payload.get("agent_tone") or "").strip()
+    if tone == "默认":
+        tone = ""
+    if tone not in _AGENT_TONES:
+        raise ValueError("语气只能选：%s" % "、".join(t for t in _AGENT_TONES if t))
+    persona = str(payload.get("agent_persona") or "").strip()
+    address = str(payload.get("agent_address") or "").strip()
+    for value, limit, label in (
+        (persona, _AGENT_PERSONA_MAX, "人设"),
+        (address, _AGENT_ADDRESS_MAX, "称呼"),
+    ):
+        if len(value) > limit:
+            raise ValueError("%s 最多 %d 字，现在 %d 字" % (label, limit, len(value)))
+        if any(char in value for char in "\r\n\0"):
+            raise ValueError("%s 不能换行" % label)
+    updates = {
+        "NOTICEHUB_AGENT_TONE": tone,
+        "NOTICEHUB_AGENT_PERSONA": persona,
+        "NOTICEHUB_AGENT_ADDRESS": address,
+    }
+    applied = {"agent_tone": tone, "agent_persona": persona, "agent_address": address}
+    return updates, applied
+
+
 def _llm_setting_state(settings: Settings) -> dict[str, Any]:
     """回给页面的脱敏状态：当前选的哪家、模型名、key 只给尾 4 位。"""
     key = str(settings.dashscope_api_key or "")
@@ -288,6 +332,9 @@ class SettingsPostMixin:
         update_channel_keys = {"update_channel"}.intersection(payload)
         patch_keys = {"patch_auto"}.intersection(payload)
         tunnel_keys = {"tunnel_provider"}.intersection(payload)
+        agent_keys = {"agent_tone", "agent_persona", "agent_address"}.intersection(payload)
+        if agent_keys and any((catchup_keys, host_keys, push_keys, llm_keys, chaoxing_keys, dingtalk_keys, wechat_keys, napcat_keys, lab_keys, telemetry_keys, update_channel_keys, patch_keys, tunnel_keys)):
+            self._json(400, {"ok": False, "error": "语气与称呼设置请单独保存"}); return
         if tunnel_keys and any((catchup_keys, host_keys, push_keys, llm_keys, chaoxing_keys, dingtalk_keys, wechat_keys, napcat_keys, lab_keys, telemetry_keys, update_channel_keys, patch_keys)):
             self._json(400, {"ok": False, "error": "公网通道设置请单独保存"}); return
         if lab_keys and any((catchup_keys, host_keys, push_keys, llm_keys, chaoxing_keys, dingtalk_keys, wechat_keys, napcat_keys, update_channel_keys, telemetry_keys, patch_keys)):
@@ -337,6 +384,8 @@ class SettingsPostMixin:
                 self._save_push_settings(payload); return
             if catchup_keys:
                 self._save_catchup_settings(payload); return
+            if agent_keys:
+                self._save_agent_settings(payload); return
             self._save_hosting_settings(payload)
         except (ValueError, TypeError) as error:
             self._json(400, {"ok": False, "error": str(error)})
@@ -424,6 +473,31 @@ class SettingsPostMixin:
         settings.lab_rules = value == "1"
         os.environ["NOTICEHUB_LAB_RULES"] = value
         self._json(200, {"ok": True, "lab": {"rules": bool(settings.lab_rules)}})
+        return
+
+    def _save_agent_settings(self, payload: dict[str, Any]) -> None:
+        # 语气 / 人设 / 称呼：写 .env 的 NOTICEHUB_AGENT_*，并热更新当前 Settings——
+        # 下一句话就用新语气，不必重启。清空就是把那一行从 .env 删掉，别留空值。
+        settings = self.server.settings  # type: ignore[attr-defined]
+        if not str(settings.env_file or ""):
+            raise ValueError("找不到 .env 路径")
+        updates, applied = _agent_setting_updates(payload, settings)
+        env_path = Path(settings.env_file)
+        filled = {key: value for key, value in updates.items() if value}
+        blank = [key for key, value in updates.items() if not value]
+        if filled:
+            result = update_env_file(env_path, filled)
+            if not result.get("ok"):
+                raise ValueError(result.get("error") or ".env 写入失败")
+        if blank:
+            result = remove_env_keys(env_path, blank)
+            if not result.get("ok"):
+                raise ValueError(result.get("error") or ".env 写入失败")
+        for key, value in applied.items():
+            setattr(settings, key, value)
+        for key, value in updates.items():
+            os.environ[key] = value
+        self._json(200, {"ok": True, "agent": _agent_setting_state(settings)})
         return
 
     def _save_telemetry_settings(self, payload: dict[str, Any]) -> None:

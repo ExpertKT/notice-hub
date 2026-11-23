@@ -14,6 +14,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterator, Mapping, Sequence
 
+from noticehub import textnorm
 from noticehub.timeutil import iso, now_local, parse_iso
 
 LOGGER = logging.getLogger("noticehub.store")
@@ -165,9 +166,34 @@ CREATE TABLE IF NOT EXISTS dingtalk_sync (
     value TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
+
+-- 智能体的跨会话记忆：它自己记住的事（kind=auto）和用户让它记的事（kind=user）。
+-- mem_key 是归一化后的文本，只用来去重：同一句话记两遍还是那一条。
+CREATE TABLE IF NOT EXISTS agent_memory (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    text TEXT NOT NULL,
+    mem_key TEXT NOT NULL UNIQUE,
+    kind TEXT NOT NULL DEFAULT 'auto',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_agent_memory_updated ON agent_memory(updated_at);
 """
 
 _BROKEN_MARKERS = ("not a database", "malformed", "corrupt", "encrypted")
+
+# 一条记忆最多这么多字：提示词里放得下、用户也写得完一句话。
+MEMORY_MAX_CHARS = 200
+
+
+def _memory_row(row: Any) -> dict[str, Any]:
+    return {
+        "id": _as_int(row["id"]),
+        "text": str(row["text"] or ""),
+        "kind": str(row["kind"] or "auto"),
+        "created_at": str(row["created_at"] or ""),
+        "updated_at": str(row["updated_at"] or ""),
+    }
 
 _TASK_ACTIONS = frozenset({"confirm", "dismiss", "done", "snooze", "reopen", "delete"})
 
@@ -1680,6 +1706,57 @@ class Store:
             removed = connection.execute(
                 "DELETE FROM tasks WHERE id IN (%s)" % placeholders, ids
             ).rowcount
+        return max(_as_int(removed), 0)
+
+    # ---------------------------------------------------- 智能体记忆
+
+    def remember(self, text: str, kind: str = "auto") -> dict[str, Any]:
+        """记一条。归一化后同文的已经有了就只刷新时间（用户让它记的升成 user），不重复入库。"""
+        value = " ".join(str(text or "").split())
+        if not value:
+            raise ValueError("先写一句要记的事")
+        if len(value) > MEMORY_MAX_CHARS:
+            raise ValueError("一条最多 %d 字" % MEMORY_MAX_CHARS)
+        flag = "user" if str(kind or "") == "user" else "auto"
+        stamp = iso(now_local())
+        with self._connect() as connection:
+            connection.execute(
+                "INSERT INTO agent_memory (text, mem_key, kind, created_at, updated_at)"
+                " VALUES (?, ?, ?, ?, ?)"
+                " ON CONFLICT(mem_key) DO UPDATE SET"
+                " text = excluded.text,"
+                " updated_at = excluded.updated_at,"
+                " kind = CASE WHEN excluded.kind = 'user' THEN 'user' ELSE agent_memory.kind END",
+                (value, textnorm.key(value), flag, stamp, stamp),
+            )
+            row = connection.execute(
+                "SELECT * FROM agent_memory WHERE mem_key = ?", (textnorm.key(value),)
+            ).fetchone()
+        return _memory_row(row)
+
+    def memories(self, limit: int = 20) -> list[dict[str, Any]]:
+        """最近的记忆，新的在前。"""
+        with self._connect() as connection:
+            rows = connection.execute(
+                "SELECT * FROM agent_memory ORDER BY updated_at DESC, id DESC LIMIT ?",
+                (max(1, _as_int(limit)),),
+            ).fetchall()
+        return [_memory_row(row) for row in rows]
+
+    def forget(self, *, memory_id: int = 0, text: str = "") -> int:
+        """按 id 或按（归一化后的）原文删，返回删掉几条。"""
+        with self._connect() as connection:
+            if _as_int(memory_id):
+                removed = connection.execute(
+                    "DELETE FROM agent_memory WHERE id = ?", (_as_int(memory_id),)
+                ).rowcount
+            else:
+                wanted = textnorm.key(text)
+                if not wanted:
+                    return 0
+                removed = connection.execute(
+                    "DELETE FROM agent_memory WHERE mem_key = ?", (wanted,)
+                ).rowcount
         return max(_as_int(removed), 0)
 
     # -------------------------------------------------------- 群名

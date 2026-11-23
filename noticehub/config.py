@@ -392,6 +392,11 @@ class Settings:
     # 待回清单用来认「我」：QQ 号与昵称，都可留空，不写死。
     self_qq: str = ""
     self_nickname: str = ""
+    # 对话的语气 / 人设 / 怎么称呼用户：设置页可改，落在 .env 里（AGENT_TONE / AGENT_PERSONA /
+    # AGENT_ADDRESS）。三项都空就一个字都不往提示词里加，行为与以前逐字相同。
+    agent_tone: str = ""
+    agent_persona: str = ""
+    agent_address: str = ""
 
     http_timeout: int = 15
     llm_timeout: int = 60

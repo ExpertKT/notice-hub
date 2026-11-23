@@ -1980,6 +1980,7 @@ document.getElementById('wx-save').onclick=function(){var boxes=document.querySe
     campusBox.dataset.settingAnchor = 'campusmap';
     campusBox.innerHTML = '<h2 class="section-title">校园地图</h2>'
       + '<p class="setting-note">管两件事：底图 key（高德 / 百度 / OSM 瓦片源），以及地图上标出的地点。地点表由后端维护，这一页可以增删、改名、挪位、隐藏。</p>'
+      + '<div class="field"><button id="campus-poi-open" class="btn" type="button">添加地点</button></div>'
       + '<h3 class="settings-group-title">我在地图上的位置</h3>'
       + '<p id="campus-here" class="setting-note" role="status" aria-live="polite">读取中…</p>'
       + '<div class="field"><span>地点</span><input id="campus-poi-search" type="search" placeholder="按名称或分区筛选" aria-label="筛选地点"></div>'
@@ -1988,8 +1989,14 @@ document.getElementById('wx-save').onclick=function(){var boxes=document.querySe
       + '<h3 class="settings-group-title" id="campus-poi-form-title">新增地点</h3>'
       + '<p id="campus-poi-mode-note" class="setting-note" role="status" aria-live="polite" hidden></p>'
       + '<div class="field"><label for="campus-poi-name">名称</label><input id="campus-poi-name" type="text" maxlength="20" placeholder="20 字以内"></div>'
+      + '<div class="field"><label for="campus-poi-zone">片区</label><select id="campus-poi-zone"><option value="">不填</option><option value="教学区">教学区</option><option value="生活区">生活区</option><option value="文体区">文体区</option></select></div>'
+      + '<div class="field"><button id="campus-poi-pick" class="btn" type="button">在地图上点一下选位置</button></div>'
+      + '<p id="campus-poi-readout" class="setting-note" role="status" aria-live="polite">还没选位置，点「在地图上点一下选位置」</p>'
+      + '<div id="campus-poi-canvas-wrap" hidden><canvas id="campus-poi-canvas" width="304" height="452" aria-label="校园示意图：点一下选位置"></canvas></div>'
+      + '<details id="campus-poi-tune"><summary>精确坐标（一般不用改）</summary>'
       + '<div class="field"><label for="campus-poi-x">x</label><input id="campus-poi-x" type="number" min="0" max="950" step="1"></div>'
       + '<div class="field"><label for="campus-poi-y">y</label><input id="campus-poi-y" type="number" min="0" max="1450" step="1"></div>'
+      + '</details>'
       + '<p class="setting-note">坐标是校区图的内部格：左上角是 (0,0)，x 到 950，y 到 1450。名字 20 字以内。</p>'
       + '<div class="field"><button id="campus-poi-add" class="btn" type="button">新增地点</button>'
       + '<button id="campus-poi-cancel" class="btn" type="button" hidden>取消</button></div>'
@@ -2040,6 +2047,12 @@ function wireCampusMapCard() {
   var cancelBtn = document.getElementById('campus-poi-cancel');
   var formTitle = document.getElementById('campus-poi-form-title');
   var modeNote = document.getElementById('campus-poi-mode-note');
+  var openBtn = document.getElementById('campus-poi-open');
+  var zoneSelect = document.getElementById('campus-poi-zone');
+  var pickBtn = document.getElementById('campus-poi-pick');
+  var readout = document.getElementById('campus-poi-readout');
+  var canvasWrap = document.getElementById('campus-poi-canvas-wrap');
+  var canvas = document.getElementById('campus-poi-canvas');
   if (!list || !hereBox || !search || !poiResult || !mapResult || !submitBtn || !hiddenBox) return;
 
   var SOURCE_TEXT = { osm: 'OSM', 'osm-footprint': 'OSM 楼块', estimated: '估算', custom: '自定义' };
@@ -2094,6 +2107,10 @@ function wireCampusMapCard() {
     nameInput.value = '';
     xInput.value = '';
     yInput.value = '';
+    if (zoneSelect) zoneSelect.value = '';
+    picked = null;
+    if (canvasWrap) canvasWrap.hidden = true;
+    readoutIdle();
     setFormMode(null);
   }
   function readXY() {
@@ -2103,11 +2120,128 @@ function wireCampusMapCard() {
     };
   }
 
+  /* —— 选点：卡片里自己一块画布 ——
+     不复用行程地图那套游标（那边有自己的缩放和手势），这里只干一件事：在校园示意上点一下，
+     把这一点换成校区坐标写进 x/y。拖动过程只改读数，手指抬起（pointerup）才写值、才落点，
+     全程不发请求——每动一像素打一次后端会把库写爆。 */
+  var PICK_W = 950, PICK_H = 1450, PICK_PAD = 12;
+  var picked = null;      // 已经定下来的点（写进了 x/y 的那个）
+  var lastPlan = null;    // 最近一次 applyPlan 里的 plan，画布重画靠它
+  var READOUT_EMPTY = '还没选位置，点「在地图上点一下选位置」';
+  var READOUT_OUT = '这个点落在校园外面了，往校园里点';
+
+  function readoutIdle() { if (readout) readout.textContent = READOUT_EMPTY; }
+  function readoutPoint(x, y) { if (readout) readout.textContent = '位置：x ' + x + '，y ' + y + '（校园坐标）'; }
+
+  // 页面上没这条样式（page.html 不归这张卡管），在设置页注入一次即可。
+  function ensurePickStyle() {
+    if (document.getElementById('campus-poi-pick-style')) return;
+    var style = document.createElement('style');
+    style.id = 'campus-poi-pick-style';
+    style.textContent = '#campus-poi-canvas-wrap{margin:var(--space-2) 0}'
+      + '#campus-poi-canvas{display:block;width:100%;max-width:320px;height:auto;border-radius:var(--r-2);'
+      + 'background:var(--paper);border:1px solid var(--line);touch-action:none;cursor:crosshair}';
+    document.head.appendChild(style);
+  }
+
+  function canvasPick(event) {
+    var rect = canvas.getBoundingClientRect();
+    if (!rect.width || !rect.height) return { inside: false };
+    var px = (event.clientX - rect.left) * (canvas.width / rect.width);
+    var py = (event.clientY - rect.top) * (canvas.height / rect.height);
+    var innerW = canvas.width - PICK_PAD * 2;
+    var innerH = canvas.height - PICK_PAD * 2;
+    if (px < PICK_PAD || py < PICK_PAD || px > PICK_PAD + innerW || py > PICK_PAD + innerH) return { inside: false };
+    var x = Math.round((px - PICK_PAD) / innerW * PICK_W);
+    var y = Math.round((py - PICK_PAD) / innerH * PICK_H);
+    return { inside: true, x: Math.max(0, Math.min(PICK_W, x)), y: Math.max(0, Math.min(PICK_H, y)) };
+  }
+
+  function drawPick() {
+    if (!canvas || !canvas.getContext) return;
+    var ctx = canvas.getContext('2d');
+    if (!ctx) return;
+    var root = getComputedStyle(document.documentElement);
+    var ink = (root.getPropertyValue('--ink') || '#2a2a22').trim();
+    var line = (root.getPropertyValue('--line-strong') || '#c9c4b4').trim();
+    var dim = (root.getPropertyValue('--accent') || '#7a8a5a').trim();
+    var w = canvas.width, h = canvas.height;
+    var innerW = w - PICK_PAD * 2, innerH = h - PICK_PAD * 2;
+    ctx.clearRect(0, 0, w, h);
+    ctx.strokeStyle = line;
+    ctx.lineWidth = 1;
+    ctx.strokeRect(PICK_PAD + 0.5, PICK_PAD + 0.5, innerW - 1, innerH - 1);
+    function toPx(x, y) {
+      return [PICK_PAD + (Number(x) || 0) / PICK_W * innerW, PICK_PAD + (Number(y) || 0) / PICK_H * innerH];
+    }
+    ((lastPlan && lastPlan.pois) || []).forEach(function (poi) {
+      if (poi.x == null || poi.y == null) return;
+      var p = toPx(poi.x, poi.y);
+      ctx.fillStyle = dim;
+      ctx.globalAlpha = 0.5;
+      ctx.beginPath();
+      ctx.arc(p[0], p[1], 2, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.globalAlpha = 1;
+    });
+    if (picked) {
+      var q = toPx(picked.x, picked.y);
+      ctx.strokeStyle = ink;
+      ctx.lineWidth = 1.5;
+      ctx.beginPath();
+      ctx.moveTo(q[0] - 7, q[1]);
+      ctx.lineTo(q[0] + 7, q[1]);
+      ctx.moveTo(q[0], q[1] - 7);
+      ctx.lineTo(q[0], q[1] + 7);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.arc(q[0], q[1], 4, 0, Math.PI * 2);
+      ctx.stroke();
+    }
+  }
+
+  function openPicker() {
+    if (!canvasWrap || !canvas) return;
+    ensurePickStyle();
+    canvasWrap.hidden = false;
+    drawPick();
+    if (canvasWrap.scrollIntoView) canvasWrap.scrollIntoView({ block: 'nearest' });
+  }
+
+  if (pickBtn && canvas) {
+    pickBtn.onclick = openPicker;
+    canvas.addEventListener('pointermove', function (event) {
+      var p = canvasPick(event);
+      if (p.inside) readoutPoint(p.x, p.y);
+      else if (readout) readout.textContent = READOUT_OUT;
+    });
+    canvas.addEventListener('pointerup', function (event) {
+      var p = canvasPick(event);
+      if (!p.inside) { if (readout) readout.textContent = READOUT_OUT; return; }
+      // 只在这里写值和落点；pointermove 那一路不碰 x/y，也不发请求。
+      xInput.value = p.x;
+      yInput.value = p.y;
+      picked = { x: p.x, y: p.y };
+      readoutPoint(p.x, p.y);
+      drawPick();
+    });
+    canvas.addEventListener('pointercancel', function () { drawPick(); });
+  }
+  if (openBtn) {
+    openBtn.onclick = function () {
+      var form = document.getElementById('campus-poi-form-title');
+      if (form && form.scrollIntoView) form.scrollIntoView({ block: 'start', behavior: 'smooth' });
+      nameInput.focus();
+    };
+  }
+
   // 每个 poi POST 都返回整份 plan，统一用它重画，不自己猜 state。
   function applyPlan(plan) {
+    lastPlan = plan || null;
     renderHere(plan);
     renderPois(plan);
     renderHidden(plan);
+    if (canvas && canvasWrap && !canvasWrap.hidden) drawPick();
   }
   function postPoi(body, button, busyText) {
     if (button) button.disabled = true;
@@ -2209,6 +2343,9 @@ function wireCampusMapCard() {
         yInput.value = poi.y == null ? '' : poi.y;
         setFormMode({ kind: 'move', id: poi.id, name: poi.name });
         poiResult.textContent = '';
+        // 挪位走同一条选点路：把旧点画出来，直接在地图上点新位置。
+        if (poi.x != null && poi.y != null) { picked = { x: poi.x, y: poi.y }; readoutPoint(poi.x, poi.y); }
+        openPicker();
         xInput.focus();
       };
       actionButton('隐藏').onclick = function () {
@@ -2243,6 +2380,7 @@ function wireCampusMapCard() {
   submitBtn.onclick = function () {
     var name = String(nameInput.value || '').trim();
     var xy = readXY();
+    var zone = zoneSelect ? String(zoneSelect.value || '') : '';
     var body, busy, done;
     if (formMode && formMode.kind === 'edit') {
       body = { action: 'edit', id: formMode.id, name: name };
@@ -2253,13 +2391,29 @@ function wireCampusMapCard() {
       busy = '正在保存位置…';
       done = function (result) { return '已挪到 (' + result.poi.x + ', ' + result.poi.y + ')。'; };
     } else {
-      body = { action: 'add', name: name, x: xy.x, y: xy.y };
+      body = { action: 'add', name: name, zone: zone, x: xy.x, y: xy.y };
       busy = '正在新增…';
-      done = function (result) { return '已加「' + result.poi.name + '」（' + result.poi.x + ', ' + result.poi.y + '），共 ' + result.count + ' 处。'; };
+      done = function (result) {
+        return '已加「' + result.poi.name + '」（' + result.poi.x + ', ' + result.poi.y + '），共 ' + result.count + ' 处。';
+      };
     }
     submitBtn.disabled = true;
+    poiResult.textContent = busy;
     postPoi(body, null, busy).then(function (result) {
-      if (result) { poiResult.textContent = done(result); showFeedback('地点已保存', 'success'); resetForm(); }
+      if (result) {
+        poiResult.textContent = done(result);
+        var said = '';
+        if (!formMode || !formMode.kind) {
+          // 新增成功后读数直接说结果（片区用后端认下来的那个，没选就是自定义）。
+          var added = (result.plan && result.plan.pois) || [];
+          var fresh = added.filter(function (poi) { return poi.name === result.poi.name; })[0] || result.poi;
+          said = '「' + fresh.name + '」加好了，' + (fresh.zone || '自定义') + '，地图上已经能看见';
+        }
+        showFeedback('地点已保存', 'success');
+        // 先收起表单，再写读数——resetForm 会把读数复位成「还没选位置」。
+        resetForm();
+        if (said && readout) readout.textContent = said;
+      }
       submitBtn.disabled = false;
     });
   };

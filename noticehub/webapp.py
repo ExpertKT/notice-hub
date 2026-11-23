@@ -48,7 +48,7 @@ from .wechat_receiver import LOCATE_CACHE_SECONDS as WECHAT_LOCATE_CACHE_SECONDS
 from .wechat_receiver import _LOCATE_CACHE_KEY as WECHAT_LOCATE_CACHE_KEY
 from .config_audit import audit_config
 from . import lab
-from .settings_api import MAX_BODY_BYTES, PUSH_HELP_LINKS, SettingsPostMixin, _PUSH_SETTING_ENV_KEYS, _clean_chaoxing_cookie, _invalidate_update_cache, _llm_setting_state, _llm_setting_updates, _llm_test_error, _push_setting_state, _push_setting_values
+from .settings_api import MAX_BODY_BYTES, PUSH_HELP_LINKS, SettingsPostMixin, _PUSH_SETTING_ENV_KEYS, _agent_setting_state, _clean_chaoxing_cookie, _invalidate_update_cache, _llm_setting_state, _llm_setting_updates, _llm_test_error, _push_setting_state, _push_setting_values
 from . import routes
 from . import pairing
 from . import selfcheck
@@ -2922,10 +2922,16 @@ class _Handler(SettingsPostMixin, BaseHTTPRequestHandler):
             self._json(404, {"ok": False, "code": "database_missing", "error": "数据库文件不存在，无法备份"})
             return
         source = snapshot = None
+        # 临时文件落在数据目录下：这台机上 Python 写不了用户 %TEMP%，备份因此在所有实例里
+        # 一律 500。数据目录是我们确知可写的位置（数据库就在里面）。
+        settings = self.server.settings  # type: ignore[attr-defined]
+        data_dir = Path(getattr(settings, "data_dir", "") or database_path.parent)
+        temp_root = data_dir / "backups" / ".tmp"
         try:
+            temp_root.mkdir(parents=True, exist_ok=True)
             source_uri = database_path.resolve().as_uri() + "?mode=ro"
             source = sqlite3.connect(source_uri, uri=True, timeout=15)
-            with tempfile.TemporaryDirectory(prefix="notice-hub-backup-") as snapshot_dir:
+            with tempfile.TemporaryDirectory(prefix="notice-hub-backup-", dir=str(temp_root)) as snapshot_dir:
                 snapshot_path = Path(snapshot_dir) / "snapshot.sqlite3"
                 snapshot = sqlite3.connect(snapshot_path)
                 source.backup(snapshot)
@@ -2945,8 +2951,10 @@ class _Handler(SettingsPostMixin, BaseHTTPRequestHandler):
                     [("Content-Disposition", 'attachment; filename="%s"' % filename), ("X-Content-Type-Options", "nosniff")],
                 )
         except (OSError, sqlite3.Error, ValueError, zipfile.BadZipFile) as error:
-            LOGGER.warning("数据库备份生成失败: %s", type(error).__name__)
-            self._json(500, {"ok": False, "code": "backup_failed", "error": "数据库备份生成失败，请稍后重试"})
+            # 原因要跟着走：只说「备份失败」，用户和排查的人都只能靠猜。
+            reason = " ".join(str(error).split())[:120] or type(error).__name__
+            LOGGER.warning("数据库备份生成失败: %s: %s", type(error).__name__, error)
+            self._json(500, {"ok": False, "code": "backup_failed", "error": "数据库备份生成失败：%s" % reason})
         finally:
             if source is not None:
                 source.close()
@@ -3618,6 +3626,7 @@ class _Handler(SettingsPostMixin, BaseHTTPRequestHandler):
             with self.server.catchup_preferences_lock:  # type: ignore[attr-defined]
                 prefs.update(self.server.catchup_preferences)  # type: ignore[attr-defined]
             settings = self.server.settings  # type: ignore[attr-defined]
+            prefs["agent"] = _agent_setting_state(settings)
             cookie = str(settings.chaoxing_cookie or "")
             cx_status = chaoxing_status(settings, self.store)
             prefs.update({"dingtalk_enabled": bool(settings.dingtalk_enabled), "dingtalk_group_whitelist": list(settings.dingtalk_group_whitelist), "chaoxing_enabled": bool(settings.chaoxing_enabled), "chaoxing_group_whitelist": list(settings.chaoxing_group_whitelist), "chaoxing_scan_interval_seconds": int(settings.chaoxing_scan_interval_seconds), "chaoxing_cookie": {"has_cookie": bool(cookie)}, "chaoxing_status": cx_status, "last_sync_at": cx_status["last_sync_at"], "expired": cx_status["expired"], "has_cookie": bool(cookie), "wechat_enabled": bool(settings.wechat_enabled), "wechat_group_whitelist": list(settings.wechat_group_whitelist), "wechat_group_aliases": dict(settings.wechat_group_aliases), "wechat_scan_interval_seconds": int(settings.wechat_scan_interval_seconds), "lab_rules": bool(settings.lab_rules), "community_telemetry": bool(settings.community_telemetry), "manual_key": bool(str(getattr(settings, "wechat_key", "") or "").strip()), "wechat_dir": str(getattr(settings, "wechat_dir", "") or "")})
@@ -4836,6 +4845,36 @@ class _Handler(SettingsPostMixin, BaseHTTPRequestHandler):
         session_id = (query.get("session_id") or [""])[0]
         self._json(200, chat_history(session_id))
 
+    def _route_get_api_agent_memory(self, path: str) -> None:  # noqa: N802 - 路由处理
+        from noticehub.application.agent_chat import memory_payload
+
+        self._json(200, memory_payload(self.store))
+
+    def _route_post_api_agent_memory(self, path: str) -> None:  # noqa: N802 - 路由处理
+        """删一条记忆。按 id 或按（归一化后的）原文，和智能体 forget 工具同一套。"""
+        try:
+            payload = self._json_body()
+        except ValueError as error:
+            self._json(400, {"ok": False, "error": str(error)})
+            return
+        if str(payload.get("action") or "") != "delete":
+            self._json(400, {"ok": False, "error": "只支持删除：action=delete 加 id 或 text"})
+            return
+        memory_id = payload.get("id")
+        text = str(payload.get("text") or "")
+        if not memory_id and not text.strip():
+            self._json(400, {"ok": False, "error": "要删哪一条？给 id 或 text"})
+            return
+        try:
+            removed = self.store.forget(memory_id=int(memory_id or 0), text=text)
+        except (TypeError, ValueError):
+            self._json(400, {"ok": False, "error": "id 得是数字"})
+            return
+        if not removed:
+            self._json(404, {"ok": False, "error": "没有这条记忆"})
+            return
+        self._json(200, {"ok": True, "removed": removed})
+
     def _route_post_api_agent_chat(self, path: str) -> None:  # noqa: N802 - 路由处理
         from noticehub.application.agent_chat import chat_turn
 
@@ -4936,6 +4975,12 @@ class _Handler(SettingsPostMixin, BaseHTTPRequestHandler):
             self._json(200, routines_payload(settings))
             return
         self._json(200, schedule_payload(settings))
+
+    def _route_get_api_agent_poi(self, path: str) -> None:  # noqa: N802 - 路由处理
+        """地点表只读：不改盘、不排程，加/删地点仍走 POST。"""
+        from noticehub.application.agent_plan import poi_payload
+
+        self._json(200, poi_payload(self.server.settings))  # type: ignore[attr-defined]
 
     def _route_post_api_agent_poi(self, path: str) -> None:  # noqa: N802 - 路由处理
         """在地图上加/删一处自己的地点：写进数据目录的 campus_poi.json。"""
