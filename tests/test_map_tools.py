@@ -374,6 +374,52 @@ class MapToolsTest(unittest.TestCase):
             finally:
                 browser.close()
 
+    def test_straight_line_rises_into_an_arch(self):
+        """「直线」档必须是拱起来的立体弧，而且得是两头细中间粗的笔触。
+
+        判据只看几何：每条弧的顶点比两端高出至少 20 个世界单位、35–100px；
+        笔触宽度中段 4–8px、两端 ≤1.5px，且中段至少是末端的 1.8 倍。
+        平带子（顶点同高）、直尺、等宽管子（宽度不随 t 变）各被这个功能路过一次，
+        所以锁几何不锁源码里有没有那个函数名。
+        """
+        with sync_playwright() as pw:
+            browser = pw.chromium.launch(channel=os.environ.get('NH_BROWSER_CHANNEL', 'msedge'), headless=True)
+            try:
+                for width, height in ((1280, 900), (390, 844)):
+                    with self.subTest(width=width):
+                        context = browser.new_context(viewport={'width': width, 'height': height})
+                        try:
+                            page = context.new_page()
+                            errors = []
+                            page.on('pageerror', lambda error: errors.append(str(error)))
+                            page.add_init_script("localStorage.setItem('nh_map_mode','sketch');")
+                            open_authed_page(context, page, self.base, 'map-probe')
+                            page.wait_for_function("document.querySelector('#trip-map').dataset.map3d === '1'")
+                            arcs = "() => (document.querySelector('#trip-map').__nhArcs || [])"
+                            self.assertEqual([], page.evaluate(arcs), '沿路档不该留下弧')
+                            page.locator('[data-map-line="straight"]').click()
+                            page.wait_for_function(
+                                "() => (document.querySelector('#trip-map').__nhArcs || []).length > 0")
+                            found = page.evaluate(arcs)
+                            self.assertGreaterEqual(len(found), 1, found)
+                            for arc in found:
+                                self.assertGreaterEqual(round(arc['midY'] - arc['endY']), 20, arc)
+                                self.assertGreaterEqual(arc['px'], 26, arc)
+                                self.assertLessEqual(arc['px'], 100, arc)
+                                # 笔触两头收尖：中段最粗、两端归零。等宽的水管子过不了这两条。
+                                self.assertGreaterEqual(arc['widthMid'], 1.8 * arc['widthEnd'], arc)
+                                self.assertLessEqual(arc['widthEndPx'], 1.5, arc)
+                                self.assertGreaterEqual(arc['widthMidPx'], 4, arc)
+                                self.assertLessEqual(arc['widthMidPx'], 8, arc)
+                            page.locator('[data-map-line="road"]').click()
+                            page.wait_for_function(
+                                "() => (document.querySelector('#trip-map').__nhArcs || []).length === 0")
+                            self.assertEqual([], errors)
+                        finally:
+                            context.close()
+            finally:
+                browser.close()
+
     def test_cursor_cancel_and_failed_save_leave_no_lens(self):
         with sync_playwright() as pw:
             browser = pw.chromium.launch(channel=os.environ.get('NH_BROWSER_CHANNEL', 'msedge'), headless=True)

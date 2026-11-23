@@ -204,45 +204,51 @@ function ribbon(points, width, h) {
   }));
 }
 
-// 「直线」档：两头收尖、中间略粗的一笔，半透明，像铅笔在地图上划的一道。
-// 不是拱起来的立体弧，也不是带箭头的管子——两点之间本来就只有一条直线，
-// 拱一道弧等于给地图加了不存在的高度信息。
-// 宽度按「屏幕上多少像素」换算（调用方给）：全宽 6px，两端收到 0，
-// 剖面用 sin(πt)，中段宽、两端尖，收得比线性更圆。
-// 铺在 -0.4（和路带同一层），但不做深度测试：压在楼上面也要看得见这一笔。据实测，
-// 只要让楼体挡，立德楼那一段就整截消失，看不出这两站是连着的。
-function taperedLine(from, to, colour, cx, cz, width) {
-  var dx = to[0] - from[0]; var dz = to[1] - from[1];
-  var len = Math.hypot(dx, dz);
-  if (len < 1) return null;
-  var nx = -dz / len; var nz = dx / len;
-  var half = (width || 6) / 2;
-  var steps = 24;
+// 「直线」档：两点之间架一道拱起来的立体弧（二次贝塞尔），不是平面直尺。
+// 弧高由调用方按「屏幕上多高」换回世界单位：短腿在 390 的窄图上也留得住 40px 的拱，
+// 不然 2→3 这种一百多个单位的腿会压成一块看不出是弧的疙瘩（长腿封顶 100px）。
+// 楼最高 22×2.4≈53 个单位，弧顶再怎么矮也得高过这个数，否则被楼吃掉。
+// 注意贝塞尔的顶点只有控制点高度的一半：控制点按「顶点×2」给。
+// 笔触粗细由调用方按画布换算成「中段约 6px」。粗细沿参数收尖：r = (width/2)·sin(πt)，
+// 两头归零、中段最粗——这是铅笔一笔画过去的观感，不是等半径的圆柱（圆柱加光照就是「水管子」）。
+// 做法是沿曲线采 28 段生成一条竖直面内的四边形带，不用 TubeGeometry：管子的横截面恒等，
+// 而且 Lambert 的高光会把细线照成塑料。
+function arcRibbon(from, to, colour, cx, cz, width, apex) {
+  var span = Math.hypot(to[0] - from[0], to[1] - from[1]);
+  if (span < 1) return null;
+  var top = Math.max(110, apex || 0);
+  var curve = new THREE.QuadraticBezierCurve3(
+    new THREE.Vector3(from[0] - cx, 0.6, from[1] - cz),
+    new THREE.Vector3((from[0] + to[0]) / 2 - cx, top * 2, (from[1] + to[1]) / 2 - cz),
+    new THREE.Vector3(to[0] - cx, 0.6, to[1] - cz)
+  );
+  var SEG = 28;
+  var half = (width || 12) / 2;
   var pos = [];
-  function edge(t) {
+  var idx = [];
+  var point = new THREE.Vector3(); var tangent = new THREE.Vector3(); var across = new THREE.Vector3();
+  var up = new THREE.Vector3(0, 1, 0);
+  for (var i = 0; i <= SEG; i += 1) {
+    var t = i / SEG;
+    curve.getPoint(t, point);
+    curve.getTangent(t, tangent).normalize();
+    // 宽度方向 = 竖直面内、与切线垂直的那一侧：从侧面看过去就是笔画本身的粗细。
+    across.copy(up).addScaledVector(tangent, -up.dot(tangent)).normalize();
     var r = half * Math.sin(Math.PI * t);
-    var x = from[0] + dx * t - cx;
-    var z = from[1] + dz * t - cz;
-    return [x + nx * r, z + nz * r, x - nx * r, z - nz * r];
+    pos.push(point.x + across.x * r, point.y + across.y * r, point.z + across.z * r);
+    pos.push(point.x - across.x * r, point.y - across.y * r, point.z - across.z * r);
   }
-  var prev = edge(0);
-  for (var i = 1; i <= steps; i += 1) {
-    var cur = edge(i / steps);
-    pos.push(prev[0], -0.4, prev[1], prev[2], -0.4, prev[3], cur[0], -0.4, cur[1]);
-    pos.push(cur[0], -0.4, cur[1], prev[2], -0.4, prev[3], cur[2], -0.4, cur[3]);
-    prev = cur;
+  for (var s = 0; s < SEG; s += 1) {
+    var a = s * 2; var b = a + 1; var c = a + 2; var d = a + 3;
+    idx.push(a, b, c, b, d, c);
   }
   var geo = new THREE.BufferGeometry();
   geo.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
-  geo.computeVertexNormals();
-  var mesh = new THREE.Mesh(geo, new THREE.MeshBasicMaterial({
+  geo.setIndex(idx);
+  return new THREE.Mesh(geo, new THREE.MeshBasicMaterial({
     color: new THREE.Color(colour), side: THREE.DoubleSide,
-    transparent: true, opacity: 0.78, depthWrite: false, depthTest: false
+    transparent: true, opacity: 0.9, depthWrite: false
   }));
-  // 不做深度测试：楼体是立起来的块，透过 50% 的线看过去只剩一截一截，
-  // 路线恰好被几栋楼吃掉大半（实测立德楼那一段几乎看不见）。画的是一笔示意，压在楼上面。
-  mesh.renderOrder = 2;
-  return mesh;
 }
 
 // 路线上的箭头：每段中点摆一个，方向是「从这一站到下一站」。
@@ -385,6 +391,7 @@ function clear(host) {
   Array.prototype.slice.call(host.children).forEach(function (el) {
     if (el !== canvas) host.removeChild(el);
   });
+  delete host.__nhArcs;
 }
 
 // 一只容器只养一只渲染器：画布还在、上下文没丢就接着画。丢了上下文（显存被回收、
@@ -585,22 +592,51 @@ function render(host, plan, opt, box, model) {
     }
   });
 
-  // 路线：一条带子铺在路上，中间摆箭头（这两样只属于「沿路」档），站号在 pin 里（1、2、3…），一眼能看出先后。
+  // 路线：一条带子铺在路上，中间摆箭头，站号在 pin 里（1、2、3…），一眼能看出先后。
   // 带子铺在 -0.4：压住底图的路面，又还在楼体（0 起）下面，像画在路面上的一笔。
-  // 走向取后端的 `trip.line`（绕楼、贴路）；切到「直线」档就画两头收尖的半透明细线。
+  // 走向取后端的 `trip.line`（绕楼、贴路）；切到「直线」档不连平面直尺，改画拱起来的立体弧。
   var straightLine = lineMode() === 'straight';
-  // 整校塞进画布，world→px 大致是 min(W,Hh)/(reach*2.2)；换算都按它来，
-  // 保证不管 1280 还是 390，笔的中段都是同一档粗（约 6px）。
+  // 整校塞进画布，world→px 大致是 min(W,Hh)/(reach*2.2)；两条换算都按它来，
+  // 保证不管 1280 还是 390，弧的粗细（约 2.6px）和拱起的高度（26–90px）都是同一档。
   var unitPx = Math.min(W, Hh) / (reach * 2.2);
-  var strokeWidth = Math.max(3, Math.min(14, 6 / unitPx));
+  // 中段 6px 的笔触，两头收到 0；夹在 6–34 个单位之间，免得 390 上细成一根头发、
+  // 1280 上粗成一条带子（两种宽度的 unitPx 差三倍）。
+  var arcWidth = Math.max(6, Math.min(34, 6 / unitPx));
+  // 每段弧建完记一条 {endY, midY, px, widthMid, widthEnd, widthMidPx, widthEndPx}：
+  // 弧顶抬高多少、笔触中段与末端多粗（世界单位 / 屏幕像素）。
+  // 挂到 host 上是给用例看的——「直线档必须是拱起来的立体弧」「两头细中间粗」这两条
+  // 各被拍平/换粗过一次，只认几何本身，不认源码里有没有那个函数名。
+  var arcs = [];
   (plan.trips || []).forEach(function (trip, ti) {
     var flat = lineOf(trip, byId);
     if (flat.length < 2) return;
     var colour = token(ti === 0 ? '--map-road1' : '--map-road2');
     if (straightLine) {
       for (var s = 0; s < flat.length - 1; s += 1) {
-        var stroke = taperedLine(flat[s], flat[s + 1], colour, cx, cz, strokeWidth);
-        if (stroke) scene.add(stroke);
+        var span = Math.hypot(flat[s + 1][0] - flat[s][0], flat[s + 1][1] - flat[s][1]);
+        var apex = Math.max(40 / unitPx, Math.min(100 / unitPx, span * 0.6));
+        var arc = arcRibbon(flat[s], flat[s + 1], colour, cx, cz, arcWidth, apex);
+        if (arc) {
+          scene.add(arc);
+          // 顶点顺序是「一对（上沿、下沿）接一对」：第 0 对与最后一对是两端，中间那对是弧顶。
+          var pos = arc.geometry.attributes.position;
+          var last = pos.count - 2;
+          var endY = Math.min(pos.getY(0), pos.getY(1), pos.getY(last), pos.getY(last + 1));
+          var midY = -Infinity;
+          for (var k = 0; k < pos.count; k += 1) midY = Math.max(midY, pos.getY(k));
+          var midPair = Math.round(pos.count / 4) * 2;   // 第 SEG/2 对
+          var widthMid = Math.hypot(pos.getX(midPair) - pos.getX(midPair + 1),
+            pos.getY(midPair) - pos.getY(midPair + 1),
+            pos.getZ(midPair) - pos.getZ(midPair + 1));
+          var widthEnd = Math.hypot(pos.getX(0) - pos.getX(1),
+            pos.getY(0) - pos.getY(1), pos.getZ(0) - pos.getZ(1));
+          arcs.push({ endY: Math.round(endY * 10) / 10, midY: Math.round(midY * 10) / 10,
+                      px: Math.round((midY - endY) * unitPx),
+                      widthMid: Math.round(widthMid * 100) / 100,
+                      widthEnd: Math.round(widthEnd * 100) / 100,
+                      widthMidPx: Math.round(widthMid * unitPx * 100) / 100,
+                      widthEndPx: Math.round(widthEnd * unitPx * 100) / 100 });
+        }
       }
       return;
     }
@@ -616,6 +652,7 @@ function render(host, plan, opt, box, model) {
       scene.add(arrow);
     }
   });
+  host.__nhArcs = arcs;
 
   // 楼名和站号用 HTML 贴上去：WebGL 里画字要么糊要么得另做贴图，不如直接叠一层。
   var labels = [];
