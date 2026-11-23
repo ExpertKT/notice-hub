@@ -979,7 +979,10 @@ class QrViewportBrowserTest(unittest.TestCase):
                     page.mouse.down()
                     page.mouse.move(start_x + 4, start_y + 4)
 
-                    # ① 指到第 1、2 站之间：线是竖的、跟这一排一样高、正压在那条缝上。
+                    # ① 指到第 1、2 站之间：线是竖的、跟这一排一样高，而且要画在
+                    # 「这一站插进来以后会落下的那道缝」上。位次是摘掉被拖的那一站（B）以后数的：
+                    # 剩下 A 与 C 相邻，缝就落在 B 自己这一格的中间（实测线心 989.59、未摘除的
+                    # A|B 缝 898.37，差的 91.2 正是半格；拿 A|B 缝去比等于拿两个布局互比）。
                     page.mouse.move((rows[0]["x"] + rows[0]["w"] + rows[1]["x"]) / 2,
                                     rows[1]["y"] + rows[1]["h"] / 2, steps=8)
                     geom = trip_geom()
@@ -988,10 +991,17 @@ class QrViewportBrowserTest(unittest.TestCase):
                     self.assertLess(line["w"], 5, "横排两站之间的缝是竖线，不是横线：%s" % line)
                     self.assertGreater(line["h"], rows[1]["h"] - 4,
                                        "竖线要跟这一排一样高：%s" % line)
-                    seam_x = (rows[0]["x"] + rows[0]["w"] + rows[1]["x"]) / 2
+                    landing_x = (rows[0]["x"] + rows[0]["w"] + rows[2]["x"]) / 2
                     self.assertAlmostEqual(
-                        line["x"] + line["w"] / 2, seam_x, delta=2,
-                        msg="线要压在两站中间那条缝上：%s vs %.1f" % (line, seam_x))
+                        line["x"] + line["w"] / 2, landing_x, delta=2,
+                        msg="线要画在摘掉自己之后 A 与 C 之间那道缝上：%s vs %.1f"
+                            % (line, landing_x))
+                    self.assertGreaterEqual(
+                        line["x"], rows[1]["x"] - 2,
+                        "这道缝落在 B 自己那一格里（松手等于没动）：%s / %s" % (line, rows[1]))
+                    self.assertLessEqual(
+                        line["x"] + line["w"], rows[1]["x"] + rows[1]["w"] + 2,
+                        "线不许越出 B 这一格：%s / %s" % (line, rows[1]))
 
                     # ② Esc 放弃：线、纱、拖起来的胶囊全部收回去，一个顺序请求都不许发。
                     page.keyboard.press("Escape")
@@ -1183,31 +1193,79 @@ class QrViewportBrowserTest(unittest.TestCase):
                     page.mouse.down()
                     page.mouse.move(chip["x"] + 30, chip["y"] + chip["height"] / 2 + 6, steps=4)
                     page.wait_for_timeout(300)  # 让 .18s 的淡入走完
+                    # 虚化不挂在那层纱的 backdrop-filter 上：全屏 backdrop-filter 糊的是画在它下面的
+                    # 像素，行程列表与它不在同一个层叠上下文、抬不起来，结果行程自己也被糊掉。
+                    # page.html:808 改成点名白名单，一块块加 filter:blur(2px)，纱只负责压暗 + 淡入。
+                    # 所以这里按「谁被糊」来验：行程与胶囊清晰、其余虚化。不查 CSS 字符串。
                     veil = page.evaluate("""() => {
                         const el = document.querySelector('.trip-drag-veil');
+                        const cs = el ? getComputedStyle(el) : null;
+                        const blurOf = sel => {
+                            const node = document.querySelector(sel);
+                            return node ? (getComputedStyle(node).filter || 'none') : null;
+                        };
+                        const rest = {};
+                        ['#overview', '.trip-map-wrap', 'header.top-shell',
+                         '.task-board-block'].forEach(sel => {
+                            const v = blurOf(sel);
+                            if (v !== null) rest[sel] = v;
+                        });
                         return {cls: document.body.classList.contains('is-chip-drag'),
                                 veils: document.querySelectorAll('.trip-drag-veil').length,
-                                opacity: el ? getComputedStyle(el).opacity : null,
-                                filter: el ? (getComputedStyle(el).backdropFilter
-                                              || getComputedStyle(el).webkitBackdropFilter || '') : ''};
+                                opacity: cs ? cs.opacity : null,
+                                pointerEvents: cs ? cs.pointerEvents : null,
+                                trip: blurOf('#trip-list'),
+                                chips: blurOf('#trip-routine-chips'),
+                                rest: rest};
                     }""")
                     self.assertTrue(veil["cls"], "390 上按住拖动也要挂 is-chip-drag")
                     self.assertEqual(1, veil["veils"], "390 上也要有那一层纱")
                     self.assertEqual("1", veil["opacity"], "按住时纱要淡到不透明：%s" % veil)
-                    self.assertIn("blur", veil["filter"], "纱要用模糊，不是只压暗：%s" % veil)
+                    self.assertEqual("none", veil["pointerEvents"],
+                                     "纱不许吃指针事件，否则落点判定全落在纱上：%s" % veil)
+                    self.assertNotIn("blur", veil["trip"] or "",
+                                     "行程列表要留清晰（用户要的是除胶囊和行程之外都虚化）：%s" % veil)
+                    self.assertNotIn("blur", veil["chips"] or "",
+                                     "常做事项那一行不许糊，拖的就是它：%s" % veil)
+                    self.assertTrue(veil["rest"], "白名单里至少要有一块在页面上：%s" % veil)
+                    for sel, value in veil["rest"].items():
+                        self.assertIn("blur", value,
+                                      "%s 该被虚化（按住时只有胶囊和行程是清晰的）：%s"
+                                      % (sel, veil))
 
-                    # 指到第一站左边：第一趟最上面那个位置也要有线，线贴在第一站左侧。
-                    page.mouse.move(row["x"] - 2, row["y"] + row["height"] / 2, steps=8)
-                    head = page.evaluate("""() => {
-                        const el = document.querySelector('.trip-drop-line');
-                        if (!el || el.hidden) return null;
-                        const b = el.getBoundingClientRect();
-                        return {x: b.x, y: b.y, w: b.width, h: b.height};
-                    }""")
-                    self.assertIsNotNone(head, "390 上第一站左边也要画落点线")
-                    self.assertLess(head["w"], 5, "横排的缝是竖线：%s" % (head,))
-                    self.assertAlmostEqual(head["x"] + head["w"] / 2, row["x"], delta=3,
-                                           msg="index 0 的线要贴在第一站左边：%s" % (head,))
+                    # 插到最前面（index 0）：390 上三站是竖着叠的，每站一整行 326×40.7
+                    # （实测 y=633.7/678.4/723.0），所以缝是横线、横贯整行，不是 1280 那种竖线。
+                    # 而且要指在卡片抬头那一条（第一行上方）：指在第一站自己的中线上算的是
+                    # 「跟在这一站后面」，线会落在被拖那一站自己那一格，等于没动。
+                    def phone_geom() -> dict:
+                        return page.evaluate("""() => {
+                            const box = el => { const b = el.getBoundingClientRect();
+                                return {x: b.x, y: b.y, w: b.width, h: b.height}; };
+                            const rows = Array.from(
+                                document.querySelectorAll('#trip-list .trip-row')).map(box);
+                            const card = document.querySelector('#trip-list .trip-card');
+                            const el = document.querySelector('.trip-drop-line');
+                            return {rows: rows, card: card ? box(card) : null,
+                                    line: el && !el.hidden ? box(el) : null};
+                        }""")
+
+                    geom = phone_geom()
+                    rows, card = geom["rows"], geom["card"]
+                    self.assertEqual(3, len(rows), geom)
+                    self.assertGreater(rows[1]["y"], rows[0]["y"] + 10,
+                                       "前提：390 上站点是竖着叠的，缝才是横线：%s" % (rows,))
+                    self.assertLess(card["y"], rows[0]["y"] - 4,
+                                    "前提：卡片抬头在第一行上方：%s / %s" % (card, rows[0]))
+                    page.mouse.move(rows[0]["x"] + 12, card["y"] + 6, steps=8)
+                    page.wait_for_timeout(60)
+                    head = phone_geom()["line"]
+                    self.assertIsNotNone(head, "390 上第一趟最上面（抬头那一条）也要画落点线")
+                    self.assertLess(head["h"], 5, "竖排的缝是横线：%s" % (head,))
+                    self.assertGreater(head["w"], rows[0]["w"] * 0.8,
+                                       "横线要横贯这一排：%s / %s" % (head, rows[0]))
+                    self.assertAlmostEqual(head["y"] + head["h"] / 2, rows[0]["y"], delta=3,
+                                           msg="index 0 的线画在第一站上沿：%s vs %.1f"
+                                               % (head, rows[0]["y"]))
 
                     page.mouse.up()
                     self._wait_orders(page, orders, 1)
@@ -1800,6 +1858,163 @@ class QrViewportBrowserTest(unittest.TestCase):
                     all_picked = page.evaluate(self._GROUP_PICKER_STATE)
                     self.assertEqual(all_picked["picked"], "已选 3 个",
                                      "「全选建议」应把已选数改成建议数：%s" % all_picked)
+                finally:
+                    safe_close(context)
+            finally:
+                browser.close()
+
+    _CAMPUS_JUMP_STATE = """() => {
+        const card = document.querySelector('#tab-settings [data-setting-anchor="campusmap"]');
+        const main = document.querySelector('main');
+        const sc = (main && /(auto|scroll)/.test(getComputedStyle(main).overflowY)
+                    && main.scrollHeight > main.clientHeight + 4) ? main : document.scrollingElement;
+        const box = card ? card.getBoundingClientRect() : null;
+        const active = document.querySelector('#tab-settings .settings-subnav button.is-active');
+        return {
+            vh: window.innerHeight,
+            scrollTop: Math.round(sc.scrollTop),
+            cardTop: box ? Math.round(box.top) : null,
+            cardH: box ? Math.round(box.height) : null,
+            marginTop: card ? card.style.scrollMarginTop : null,
+            active: active ? active.getAttribute('data-goto') : null,
+            visible: !!box && box.top >= 0 && box.top <= window.innerHeight - 72
+        };
+    }"""
+
+    _SETTINGS_DEAD_LINK_STATE = """() => {
+        const alias = {hosting: 'hosting'};
+        const buttons = Array.from(
+            document.querySelectorAll('#tab-settings .settings-subnav button[data-goto]'));
+        const dead = [];
+        buttons.forEach(function (b) {
+            const a = alias[b.getAttribute('data-goto')] || b.getAttribute('data-goto');
+            if (!document.querySelector('#tab-settings [data-setting-anchor="' + a + '"]')) {
+                dead.push(a);
+            }
+        });
+        return {total: buttons.length, dead: dead};
+    }"""
+
+    _SETTINGS_DEAD_LINK_FALLBACK = """() => {
+        const card = document.querySelector('#tab-settings [data-setting-anchor="campusmap"]');
+        const btn = document.querySelector(
+            '#tab-settings .settings-subnav button[data-goto="campusmap"]');
+        const opt = document.querySelector('#settings-jump option[value="campusmap"]');
+        card.setAttribute('data-setting-anchor', 'campusmap-broken');
+        btn.click();
+        const out = {
+            btnHidden: !!btn.hidden,
+            stillPainted: !!btn.offsetParent,
+            optHidden: opt ? !!opt.hidden : null
+        };
+        card.setAttribute('data-setting-anchor', 'campusmap');
+        btn.hidden = false;
+        if (opt) opt.hidden = false;
+        return out;
+    }"""
+
+    def test_settings_jump_lands_the_campus_card_in_view_on_a_phone(self) -> None:
+        """窄屏下拉选「校园地图」后卡片真的进视口，不是只把高亮挪过去。
+
+        390 下页头被改成贴底标签栏（`@media(max-width:760px) .masthead-row{top:auto;bottom:0}`），
+        早期 scrollTargetIntoView 无条件拿页头底边当吸顶偏移，`scroll-margin-top` 就成了 852px
+        （整屏），卡片被精确停在折线以下——实测 scrollTop 14935、cardTop 1417、visible false，
+        用户看到的就是「点了没反应」。
+        """
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch(channel=BROWSER_CHANNEL, headless=True)
+            try:
+                context = browser.new_context(viewport={"width": 390, "height": 844})
+                page = context.new_page()
+                try:
+                    self._open_settings(context, page)
+                    page.wait_for_selector(
+                        '#tab-settings [data-setting-anchor="campusmap"]',
+                        state="attached", timeout=30000)
+                    before = page.evaluate(self._CAMPUS_JUMP_STATE)
+                    page.select_option("#settings-jump", "campusmap", timeout=8000)
+                    # 高亮在 lockSpy 窗口内是钉住的（1600ms），过期后滚动高亮会按位置重算，
+                    # 所以「点了有没有跳到这一项」在窗口内看，落点几何等滚完再看。
+                    page.wait_for_timeout(700)
+                    mid = page.evaluate(self._CAMPUS_JUMP_STATE)
+                    self.assertEqual(mid["active"], "campusmap",
+                                     "下拉选完没跳到校园地图：%s" % mid)
+                    page.wait_for_timeout(1600)
+                    after = page.evaluate(self._CAMPUS_JUMP_STATE)
+                    self.assertGreater(after["scrollTop"], before["scrollTop"],
+                                       "下拉选完页面没滚：%s → %s" % (before, after))
+                    self.assertTrue(after["visible"],
+                                    "校园地图卡片停在视口外，等于点了没反应：%s" % after)
+                    self.assertGreaterEqual(after["cardTop"], 0, after)
+                    self.assertLessEqual(after["cardTop"], after["vh"] - 72, after)
+                finally:
+                    safe_close(context)
+            finally:
+                browser.close()
+
+    def test_settings_nav_click_lands_the_campus_card_in_view_on_wide(self) -> None:
+        """1280 点侧栏「校园地图」要落在卡片上；同一个 helper 的宽屏分支不能被改坏。
+
+        这里用 DOM click 而不是鼠标点：1280 的侧栏是一长条竖排，按钮本身可能滚在视口外，
+        这条锁的是落点几何，不是命中测试。
+        """
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch(channel=BROWSER_CHANNEL, headless=True)
+            try:
+                context = browser.new_context(viewport={"width": 1280, "height": 900})
+                page = context.new_page()
+                try:
+                    self._open_settings(context, page)
+                    page.wait_for_selector(
+                        '#tab-settings [data-setting-anchor="campusmap"]',
+                        state="attached", timeout=30000)
+                    page.evaluate(
+                        "() => document.querySelector("
+                        "'#tab-settings .settings-subnav button[data-goto=\"campusmap\"]').click()")
+                    page.wait_for_timeout(2200)
+                    after = page.evaluate(self._CAMPUS_JUMP_STATE)
+                    self.assertEqual(after["active"], "campusmap", after)
+                    self.assertTrue(after["visible"],
+                                    "宽屏点「校园地图」后卡片不在视口里：%s" % after)
+                    self.assertGreaterEqual(after["cardTop"], 0, after)
+                    self.assertLessEqual(after["cardTop"], 200,
+                                         "宽屏落点应贴在页头下面：%s" % after)
+                finally:
+                    safe_close(context)
+            finally:
+                browser.close()
+
+    def test_settings_every_nav_entry_finds_its_panel(self) -> None:
+        """侧栏每个 `data-goto` 都能找到对应 `data-setting-anchor`，断链一次全查出来。
+
+        设置卡是 settings.js 运行时挂的（`/api/overview` 回来后才 append 校园地图、洞察），
+        静态文本断言抓不到；同时锁住「找不到面板就把这一项拿掉」的兜底，
+        不许再留一个点了没反应、还不吭声的按钮。
+        """
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch(channel=BROWSER_CHANNEL, headless=True)
+            try:
+                context = browser.new_context(viewport={"width": 1280, "height": 900})
+                page = context.new_page()
+                try:
+                    self._open_settings(context, page)
+                    page.wait_for_selector(
+                        '#tab-settings [data-setting-anchor="campusmap"]',
+                        state="attached", timeout=30000)
+                    page.wait_for_timeout(600)
+                    state = page.evaluate(self._SETTINGS_DEAD_LINK_STATE)
+                    self.assertGreater(state["total"], 10,
+                                       "侧栏导航项数量不对：%s" % state)
+                    self.assertEqual(state["dead"], [],
+                                     "这些导航项点了找不到面板：%s" % state["dead"])
+
+                    fallback = page.evaluate(self._SETTINGS_DEAD_LINK_FALLBACK)
+                    self.assertTrue(fallback["btnHidden"],
+                                    "面板缺了按钮还留在侧栏上：%s" % fallback)
+                    self.assertFalse(fallback["stillPainted"],
+                                     "面板缺了按钮还画在页面上：%s" % fallback)
+                    self.assertTrue(fallback["optHidden"],
+                                    "面板缺了窄屏下拉里还留着这一项：%s" % fallback)
                 finally:
                     safe_close(context)
             finally:

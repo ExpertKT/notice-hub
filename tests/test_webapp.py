@@ -1480,12 +1480,14 @@ class DashboardThemeTest(unittest.TestCase):
 
     def test_narrow_trip_row_hides_connector_instead_of_dangling(self) -> None:
         """窄屏三站排不进一行：换行处那段连接线会挂在行尾指着空白，窄屏干脆不画，
-        并把每站收成三分之一宽让三站回到同一行。不靠量布局（量完一藏布局又变会来回抖）。"""
+        并且改成一站占满一行——挤三分之一宽会把站名截成「图文信息…」。不靠量布局（量完一藏布局又变会来回抖）。"""
         css = PAGE_SOURCE.split("<style", 1)[1].split("</style>", 1)[0]
         narrow = css.split("@media (max-width:520px){", 1)[1].split("\n}", 1)[0]
         self.assertIn(".trip-link{display:none}", narrow, "窄屏不许画站与站之间的连接线")
-        self.assertIn(".trip-row{max-width:calc((100% - 2 * var(--space-2)) / 3)}", narrow,
-                      "窄屏每站收成三分之一宽，三站才排得进一行")
+        self.assertIn(".trip-rows{gap:4px 0;flex-direction:column}", narrow,
+                      "窄屏一站一行：竖排，三站各占一行")
+        self.assertIn(".trip-row{flex:0 0 auto;max-width:100%;width:100%;padding:3px 0}", narrow,
+                      "窄屏每站占满一行，不再收成三分之一宽把站名截掉")
         page = PAGE_DIR.joinpath("js", "trip.js").read_text(encoding="utf-8")
         self.assertNotIn("pruneLinks", page, "连接线该不该藏不许靠量布局定（量完一藏布局又变，会来回抖）")
 
@@ -2597,8 +2599,14 @@ class DashboardThemeTest(unittest.TestCase):
         # 以前是把它搬到左列 + 压扁地图 + 收起待办，一次点击重排三处，输入框从指针底下挪走，
         # 真实点击永远醒不过来——所以这里锁「不重排」。
         self.assertIn("grid-template-rows:auto minmax(0,1fr) auto", PAGE_SOURCE)
-        # 第 3 行只在唤醒对话时才放开到 40% 上限；待机时收缩成内容高，棋盘才吃得到整行。
-        self.assertIn("main:has(#agent-dock[data-state=awake]){grid-template-rows:auto minmax(0,1fr) minmax(0,40%)}", PAGE_SOURCE)
+        # 唤醒时第 3 行按 dock 内容高走（auto）：40% 封顶在 1280×900 上算下来是 267px，
+        # 扣掉头部与输入栏后记录区只剩 123px，长答案被裁成三行不到。棋盘那行是 minmax(0,1fr)，
+        # 自己让位并内部滚动；高度上限改挂在记录区自己身上，第 3 行才敢用 auto。
+        self.assertIn("main:has(#agent-dock[data-state=awake]){grid-template-rows:auto minmax(0,1fr) auto}", PAGE_SOURCE,
+                      "唤醒时第 3 行按 dock 内容高走，棋盘让位但仍在")
+        self.assertNotIn("minmax(0,40%)", PAGE_SOURCE, "40% 封顶已经删掉，不许再回来")
+        self.assertIn("main>#agent-dock[data-state=awake] .agent-log{flex:none;height:min(240px,30dvh);min-height:0}", PAGE_SOURCE,
+                      "唤醒后记录区自己封顶，整块才不会把 main 顶出屏幕")
         self.assertNotIn("grid-template-rows:auto minmax(0,1fr) 70px", PAGE_SOURCE)
         self.assertNotIn("position:absolute;left:0;right:0;bottom:0;height:auto;max-height:min(62vh,540px)", PAGE_SOURCE)
         self.assertIn(".agent-dock[data-state=idle] .agent-form{width:min(480px,70%)", PAGE_SOURCE)
@@ -3141,6 +3149,39 @@ class TaskApiTest(unittest.TestCase):
         self.assertIn("function refreshAnnouncements(", body.decode("utf-8"))
         status, _headers, _body = self._raw_request("/js/%2e%2e/web_static/page.html", token="")
         self.assertNotEqual(status, 200, "只放行 web_static/js 下的 .js，别把整棵树暴露出去")
+
+    def test_campus_geo_json_is_served_without_token(self) -> None:
+        # 前端两处 fetch('js/campus-geo.json')（campus-snapshot.js:22、trip.js:1616）不带 X-Token。
+        # 这里过去只放行 .js，配置文件被挡成 404：页面一直用默认快照，planToSnapshot 那套
+        # 平面坐标 -> 快照像素的变换从来没生效过，而且没人报错（只是静默走回退）。
+        status, headers, body = self._raw_request("/js/campus-geo.json", token="")
+        self.assertEqual(status, 200)
+        self.assertEqual(headers.get("Content-Type"), "application/json; charset=utf-8")
+        geo = json.loads(body.decode("utf-8"))
+        self.assertIn("projection", geo, "配置里的 projection 是前端换算的基准，必须真的送出去")
+        self.assertIn("pois", geo)
+
+    def test_js_route_does_not_widen_its_suffix_whitelist(self) -> None:
+        """放行 .json 不等于放行任意文件：后缀白名单仍只有 .js/.json，且仍只认 js 目录直接子文件。"""
+        for path in ("/js/campus-geo.json.bak", "/js/../webapp.py", "/js/x.txt", "/js/campus-geo.json/../page.html"):
+            status, _headers, _body = self._raw_request(path, token="")
+            self.assertNotEqual(status, 200, f"{path} 不该被 /js/ 这层放出去")
+
+    def test_custom_snapshot_path_from_config_stays_inside_the_js_whitelist(self) -> None:
+        """自定义快照会被动态注入（campus-snapshot.js:27-36 appendChild 一个 <script src>），
+        注入前要过 validSnapshotPath：必须以 js/ 开头、以 .js 结尾、不含 ..。
+        也就是说注入的路径必然落在 /js/ + .js 这条白名单里，不需要再为它开一条路由；
+        反过来说，谁要是放松了这个校验，注入点就会绕过白名单去取任意文件。"""
+        status, _headers, body = self._raw_request("/js/campus-snapshot.js", token="")
+        self.assertEqual(status, 200)
+        source = body.decode("utf-8")
+        self.assertIn("value.slice(0, 3) !== 'js/'", source, "注入路径必须限定在 js/ 下")
+        self.assertIn("value.slice(-3) !== '.js'", source, "注入路径必须仍是 .js")
+        self.assertIn("value.indexOf('..') !== -1", source, "注入路径不许含 ..")
+        # 默认那份快照同样走这条路由，两档一视同仁。
+        status, headers, _body = self._raw_request("/js/campus-osm.js", token="")
+        self.assertEqual(status, 200)
+        self.assertEqual(headers.get("Content-Type"), "text/javascript; charset=utf-8")
 
     def test_floatball_page_requires_token_and_is_not_cached(self) -> None:
         request = urllib.request.Request(self.base + "/floatball", headers={"X-Token": "secret"})
@@ -8985,10 +9026,13 @@ class TaskApiTest(unittest.TestCase):
             ensure_ascii=False,
         )
         asked = []
+        # 工具结果那一跳到了，就说明这一轮的模型两跳都走完了：打桩可以撤了。
+        second_round = threading.Event()
 
         def fake_post(settings, messages, **kwargs):
             asked.append(kwargs.get("stream"))
             if messages[-1].get("content", "").startswith("工具结果："):
+                second_round.set()
                 return json.dumps({"say": "", "calls": []})
             return reply
 
@@ -9024,10 +9068,15 @@ class TaskApiTest(unittest.TestCase):
                 sock.close()
             self.assertIn(b"text/event-stream", buf)
             self.assertIn(b'"type": "start"', buf)
+            # 等这一轮把模型那两跳走完再离开打桩作用域：客户端一关就撤打桩的话，
+            # 服务端线程下一跳会打到真网络（sk-test 必 401），成不成就看谁先跑赢。
+            second_round.wait(20)
             found = False
             deadline = time.time() + 20
             while time.time() < deadline:
-                if any("交实验报告" in str(task.get("summary")) for task in self.store.list_tasks()):
+                # 只认这一轮新建的那条：setUp 预置的「提交实验报告」里就含「交实验报告」，
+                # 用子串匹配会把夹具当成本轮的改动，取样一到手就撤了打桩。
+                if any(str(task.get("summary")) == "交实验报告" for task in self.store.list_tasks()):
                     found = True
                     break
                 time.sleep(0.05)
@@ -9352,6 +9401,8 @@ function makeEnv(ids, options) {
     createElement() { return makeElement(''); },
     querySelector() { return null; }, querySelectorAll() { return []; },
     addEventListener() {},
+    // pointToConnect 会滚到目标位置，scrollBoxOf 找不到滚动容器时读 document.scrollingElement（真实浏览器里是 <html>）。
+    scrollingElement: { scrollTop: 0, scrollHeight: 0, clientHeight: 0 },
   };
   // fastTimers：setTimeout 立即同步执行，让 90 次轮询在毫秒内跑完；防护上限防止死循环。
   let fastGuard = 0;
@@ -10235,7 +10286,9 @@ function scenarioFirewallScriptDownloadFailureHint() {
 }
 
 function extractColdStartModule(env) {
-  const parts = ['scrollTargetIntoView', 'applyNapcatQrState', 'updateColdStartGuide', 'setColdStartTasks', 'setColdStartQq', 'pointToConnect']
+  // scrollTargetIntoView 用的「页头底边」和「滚完校正」是 page.html 里的兄弟函数，
+  // 只抽它自己会把这两个名字漏在外面（未注入时一调用就 ReferenceError）。
+  const parts = ['stickyHeaderBottom', 'scrollBoxOf', 'reanchorAfterSettle', 'scrollTargetIntoView', 'applyNapcatQrState', 'updateColdStartGuide', 'setColdStartTasks', 'setColdStartQq', 'pointToConnect']
     .map((name) => extractFunction(page, name)).join('\n');
   const prelude = "var COLD_KEY = 'nh_coldstart_guide_closed';\n"
     + "var coldState = {tasks: null, qqOnline: false};\n"
@@ -10690,16 +10743,24 @@ function scenarioWizardScroll() {
     const doc = {
       querySelector(sel) { return sel === '.masthead-row' ? header : null; },
       getElementById(id) { return options.getElementById ? options.getElementById(id) : (id === 'mock-target' ? target : null); },
+      // scrollBoxOf 找不到滚动容器时会退到 document.scrollingElement（真实浏览器里是 <html>）。
+      scrollingElement: { scrollTop: 0, scrollHeight: 0, clientHeight: 0 },
     };
     const win = { requestAnimationFrame: raf, innerHeight: options.vh || 200 };
     const parts = ['var requestAnimationFrame = window.requestAnimationFrame;\n'];
+    // scrollTargetIntoView 现在依赖同文件的 stickyHeaderBottom / reanchorAfterSettle（后者再用 scrollBoxOf），
+    // 只抽它自己会在 eval 里留下未定义的名字。
+    const scrollDeps = ['stickyHeaderBottom', 'scrollBoxOf', 'reanchorAfterSettle']
+      .map((name) => extractFunction(page, name) + '\n').join('');
     if (options.wizard) {
       parts.push('var setupTargets = {qq: "mock-target"};\nfunction closeWizard() {}\n');
+      parts.push(scrollDeps);
       parts.push(extractFunction(page, 'scrollTargetIntoView') + '\n');
       parts.push(extractFunction(page, 'scrollWizardTarget') + '\n');
       parts.push(extractFunction(page, 'settleScrollWizardTarget') + '\n');
       parts.push(extractFunction(page, 'openPlatformSetupTarget') + '\nreturn {open: openPlatformSetupTarget};');
     } else {
+      parts.push(scrollDeps);
       parts.push(extractFunction(page, 'scrollTargetIntoView') + '\n');
       parts.push(extractFunction(page, 'scrollWizardTarget') + '\n');
       parts.push(extractFunction(page, 'settleScrollWizardTarget') + '\nreturn {settle: settleScrollWizardTarget};');
@@ -10779,10 +10840,16 @@ function scenarioWizardScroll() {
     // 超高目标 start + scroll-margin-top=页头底边+8；behavior 原样透传、不传就不加这个键。
     function stubModule(headerBottom, vh) {
       const head = { getBoundingClientRect() { return { top: 0, bottom: headerBottom, height: headerBottom }; } };
-      const doc = { querySelector(sel) { return sel === '.masthead-row' ? head : null; } };
+      const doc = {
+        querySelector(sel) { return sel === '.masthead-row' ? head : null; },
+        scrollingElement: { scrollTop: 0, scrollHeight: 0, clientHeight: 0 },
+      };
       const factory = new Function(
         'document', 'window',
-        extractFunction(page, 'scrollTargetIntoView') + '\nreturn scrollTargetIntoView;'
+        extractFunction(page, 'stickyHeaderBottom') + '\n'
+        + extractFunction(page, 'scrollBoxOf') + '\n'
+        + extractFunction(page, 'reanchorAfterSettle') + '\n'
+        + extractFunction(page, 'scrollTargetIntoView') + '\nreturn scrollTargetIntoView;'
       );
       return factory(doc, { innerHeight: vh });
     }

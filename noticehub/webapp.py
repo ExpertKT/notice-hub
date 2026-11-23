@@ -3770,10 +3770,15 @@ class _Handler(SettingsPostMixin, BaseHTTPRequestHandler):
 
     # GET /js/*（前缀模式，免鉴权；未命中返回 False，让调用方继续走鉴权与 404）
     def _route_get_js(self, path: str) -> bool:  # noqa: N802 - 路由处理
+        # 前端有两处 fetch('js/campus-geo.json')（campus-snapshot.js:22、trip.js:1616）：
+        # 这里过去只放行 .js，配置文件被挡成 404，页面一直用默认快照、planToSnapshot 变换
+        # 从来没生效过。放行 .json，但白名单仍然只有这两种后缀、仍然只认 js 目录的直接子文件。
         js_root = (Path(__file__).parent / "web_static" / "js").resolve()
         script = (js_root / path[len("/js/"):]).resolve()
-        if script.parent == js_root and script.suffix == ".js" and script.is_file():
-            self._asset(script.read_text(encoding="utf-8"), "text/javascript; charset=utf-8")
+        kinds = {".js": "text/javascript; charset=utf-8", ".json": "application/json; charset=utf-8"}
+        kind = kinds.get(script.suffix)
+        if kind is not None and script.parent == js_root and script.is_file():
+            self._asset(script.read_text(encoding="utf-8"), kind)
             return True
         return False
 

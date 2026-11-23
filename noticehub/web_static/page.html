@@ -2627,9 +2627,37 @@ html[data-device="1"] #device-mode{display:none}
 .agent-form input{min-height:44px}
 /* 输入区到底部的余量：390 上 formBottom 只比 dock 底高 1px，字一高就被切。留 8px。 */
 main>#agent-dock{padding-bottom:8px}
+/* ── 21. 开场：整屏纸色 + 中间 logo 入场 ─────────────────────────────
+   遮罩底色就用 --paper，暗色主题下不会闪白；pointer-events:none，入场那 830ms 里
+   页面照常能点（万一脚本没跑起来，它也只是一层看不见的罩子，不会把人关在外面）。
+   时间轴：logo 0→240ms（0.92→1.00 并淡入）· 白色对勾 150→430ms 收线 · 停到 610ms
+   · 610→830ms 整层淡出。页面在纸色上透出来，等于主界面渐显，不再给整页子节点挂动画。 */
+.nh-intro{position:fixed;inset:0;z-index:9999;display:grid;place-items:center;
+  background:var(--paper);pointer-events:none;
+  animation:nh-intro-out 220ms linear 610ms forwards}
+.nh-intro-logo{width:92px;height:92px;display:block;opacity:0;
+  animation:nh-intro-logo 240ms var(--ease-out) 0ms both}
+.nh-intro-tick{stroke-dasharray:270;stroke-dashoffset:270;
+  animation:nh-intro-tick 280ms cubic-bezier(.4,0,.2,1) 150ms forwards}
+@keyframes nh-intro-out{to{opacity:0}}
+@keyframes nh-intro-logo{from{opacity:0;transform:scale(.92)}to{opacity:1;transform:none}}
+@keyframes nh-intro-tick{to{stroke-dashoffset:0}}
+/* 关动效：不画线、直接给完整字形，淡出交给脚本里那次 120ms 的交叉（WAAPI，绕开
+   全局 animation:none!important，否则遮罩会硬切）。 */
+html[data-motion=paused] .nh-intro,html[data-motion=paused] .nh-intro-logo,
+html[data-motion=paused] .nh-intro-tick{animation:none!important}
+html[data-motion=paused] .nh-intro{opacity:1}
+html[data-motion=paused] .nh-intro-logo{opacity:1}
+html[data-motion=paused] .nh-intro-tick{stroke-dashoffset:0}
+@media (prefers-reduced-motion:reduce){
+  .nh-intro,.nh-intro-logo,.nh-intro-tick{animation:none!important}
+  .nh-intro-logo{opacity:1}
+  .nh-intro-tick{stroke-dashoffset:0}
+}
 </style>
 </head>
 <body>
+<div class="nh-intro" id="nh-intro" aria-hidden="true"><svg class="nh-intro-logo" viewBox="0 0 512 512"><defs><linearGradient id="nh-intro-g" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#12695b"/><stop offset="1" stop-color="#173b34"/></linearGradient></defs><rect width="512" height="512" rx="112" fill="#0f2a24"/><rect x="64" y="64" width="384" height="384" rx="96" fill="url(#nh-intro-g)"/><path class="nh-intro-tick" d="M168 264l58 58 122-142" pathLength="270" fill="none" stroke="#fff" stroke-width="36" stroke-linecap="round" stroke-linejoin="round"/></svg></div>
 <dialog id="pwa-help" class="trip-dialog" aria-labelledby="pwa-help-title"><h2 id="pwa-help-title">装到桌面</h2><p id="pwa-help-text">在 Safari 底部点「分享」，再选「添加到主屏幕」。以后点桌面上的「群务台」就能打开。</p><p>断网时只能看上次保存的排法；保存课表、改待办和对话要等服务连上。</p><form method="dialog"><button class="btn" type="submit">知道了</button></form></dialog>
 <div id="token-hint" class="token-hint" role="alert" hidden></div>
 <div id="net-bar" role="status" hidden><span id="net-bar-text"></span><button id="net-bar-retry" type="button">重试</button></div>
@@ -3003,14 +3031,56 @@ main>#agent-dock{padding-bottom:8px}
 // 矮目标居中（与历史行为一致）；比视口还高的目标用顶边对齐——center 会把整块大目标居中，
 // 顶边埋进 sticky 页头（8767 实测 #connect 3027px 高，center 落点 connectTop=-1034、页头底边 76）。
 // 顶边对齐时给 scroll-margin-top=页头底边+8，正好落在页头正下方。
-function scrollTargetIntoView(target, behavior) {
+// 页头占住视口上沿的那一条：宽屏是吸顶浮岛（底边 87），窄屏被改成贴底标签栏
+// （@media(max-width:760px) .masthead-row{top:auto;bottom:0}，底边就是视口高）。
+// 贴底时它不占顶部空间，返回 0——否则拿它当吸顶偏移会把目标整块推到折线以下。
+function stickyHeaderBottom() {
   var header = document.querySelector('.masthead-row');
-  var headerBottom = header ? header.getBoundingClientRect().bottom : 0;
+  if (!header) return 0;
+  var bottom = header.getBoundingClientRect().bottom;
+  return bottom <= window.innerHeight * 0.5 ? bottom : 0;
+}
+function scrollTargetIntoView(target, behavior) {
+  var headerBottom = stickyHeaderBottom();
   var opts = {block: target.getBoundingClientRect().height >= window.innerHeight ? 'start' : 'center'};
   if (behavior) opts.behavior = behavior;
   if (opts.block === 'start') target.style.scrollMarginTop = Math.round(headerBottom + 8) + 'px';
   target.scrollIntoView(opts);
+  if (behavior === 'smooth') reanchorAfterSettle(target, opts, headerBottom);
   return opts.block;
+}
+// 目标所在的滚动容器：设置页可能滚 main，也可能滚文档。
+function scrollBoxOf(el) {
+  for (var n = el.parentElement; n && n !== document.body; n = n.parentElement) {
+    var style = getComputedStyle(n);
+    if (/(auto|scroll)/.test(style.overflowY) && n.scrollHeight > n.clientHeight + 4) return n;
+  }
+  return document.scrollingElement || document.documentElement;
+}
+// 面板内容是陆续到的（版本号、备份列表、地点列表……）：平滑滚动跑到一半，上面那张卡长高
+// 1030px，落点就短一整屏——实测 390 上点「校园地图」后 cardTop 停在 1039 处、看不见。
+// 滚停并且布局不再变之后再看一眼，还偏就补一次瞬时对齐；只补一次，不跟用户抢滚动。
+function reanchorAfterSettle(target, opts, headerBottom) {
+  var want = opts.block === 'start'
+    ? headerBottom + 8
+    : Math.max(0, (window.innerHeight - target.getBoundingClientRect().height) / 2);
+  var lastTop = null;
+  var lastDoc = null;
+  var still = 0;
+  var ticks = 0;
+  var timer = setInterval(function () {
+    ticks++;
+    var top = Math.round(scrollBoxOf(target).scrollTop);
+    var doc = Math.round(top + target.getBoundingClientRect().top);
+    if (top === lastTop && doc === lastDoc) still++; else still = 0;
+    lastTop = top;
+    lastDoc = doc;
+    if (still < 2 && ticks < 25) return;
+    clearInterval(timer);
+    if (Math.abs(target.getBoundingClientRect().top - want) > 24) {
+      target.scrollIntoView({block: opts.block, behavior: 'auto'});
+    }
+  }, 90);
 }
 </script>
 <script>
@@ -3167,6 +3237,10 @@ function scrollTargetIntoView(target, behavior) {
   function panelEl(anchor) {
     if (ALIAS[anchor]) anchor = ALIAS[anchor];
     var el = settings.querySelector('[data-setting-anchor="' + anchor + '"]');
+    // settings.js 是 /api/overview 回来后才挂「校园地图」「洞察」两卡的，那时 waitForPanels()
+    // 已经停了，applyGroups() 不会再跑，卡片就被晾在 .settings-body 末尾（不在「系统与维护」
+    // 组里，order:140 也不生效）。这里补一次：有 groupedCorrectly() 守着，已归好就空转。
+    if (el && !el.closest('.settings-group')) collectPanels();
     openGroupFor(el);
     return el;
   }
@@ -3221,7 +3295,14 @@ function scrollTargetIntoView(target, behavior) {
     if (!button) return;
     var target = panelEl(button.getAttribute('data-goto'));
     setActive(button);
-    if (!target) return;
+    if (!target) {
+      // 断链不许静默吞掉（点了没反应最难查）：这一项从侧栏和窄屏下拉里一起拿掉。
+      button.hidden = true;
+      var dead = document.querySelector('#settings-jump option[value="' +
+        button.getAttribute('data-goto') + '"]');
+      if (dead) dead.hidden = true;
+      return;
+    }
     lockSpy(motionIsPaused() ? 400 : 1600);
     scrollTargetIntoView(target, motionIsPaused() ? 'auto' : 'smooth');
   });
@@ -3236,8 +3317,8 @@ function scrollTargetIntoView(target, behavior) {
   }
   function sync() {
     if (spyLocked || Date.now() < spyPaused) return;
-    var header = document.querySelector('.masthead-row');
-    var line = (header ? header.getBoundingClientRect().bottom : 0) + 24;
+    // 参考线与跳转落点用同一个判据，否则窄屏（页头贴底）参考线会掉到视口外 868px 处。
+    var line = stickyHeaderBottom() + 24;
     var current = null;
     // 视觉顺序由 CSS order 决定，跟 DOM 顺序无关——必须按实际位置排一遍，
     // 否则「最后一个越过参考线的面板」会算成 DOM 里靠后的那个（实测滚到 3000 高亮停在第 2 项）。
@@ -6543,14 +6624,20 @@ function agentTraceRow(step) {
       outLine.textContent = outText;
     }
     row.appendChild(outLine);
-    // 摘要那三行照旧摊开（材料里「它做了什么不藏在折叠里」说的就是它们）；
+    // 摘要那三行照旧摊开（材料里「过程摘要不藏在折叠里」说的就是它们）；
     // 原始记录（工具 id、全部入参、后端返回的原始字段）默认收着，长回合不把对话顶走。
     var more = document.createElement('details');
     more.className = 'agent-step-more';
     var moreSum = document.createElement('summary');
     moreSum.textContent = '原始记录';
     var morePre = document.createElement('pre');
-    morePre.textContent = JSON.stringify(step, null, 1);
+    // 收起状态不把整段 JSON 留在 DOM 里：第一次展开时才填，之后开合不再重算。
+    var moreFilled = false;
+    more.addEventListener('toggle', function () {
+      if (!more.open || moreFilled) return;
+      morePre.textContent = JSON.stringify(step, null, 1);
+      moreFilled = true;
+    });
     more.appendChild(moreSum);
     more.appendChild(morePre);
     row.appendChild(more);
@@ -8075,6 +8162,33 @@ maybeOpenUpdateGuide();
     </div>
   </div>
 </div>
+<script>
+/* 开场遮罩的下场：animationend 到了就摘节点，setTimeout 兜底（后台标签页动画会被挂起，
+   只挂 animationend 的话切回来会看到一层罩子）。关动效时这里补一次 120ms 的交叉——
+   全局规则把 CSS 动画全关了，WAAPI 不受它影响。 */
+(function () {
+  var el = document.getElementById('nh-intro');
+  if (!el) return;
+  var gone = false;
+  function lift() {
+    if (gone) return;
+    gone = true;
+    if (el.parentNode) el.parentNode.removeChild(el);
+  }
+  var paused = document.documentElement.getAttribute('data-motion') === 'paused' ||
+    (window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
+  if (paused) {
+    if (el.animate) el.animate([{ opacity: 1 }, { opacity: 0 }], { duration: 120, easing: 'linear' })
+      .addEventListener('finish', lift);
+    window.setTimeout(lift, 120 + 150);
+    return;
+  }
+  el.addEventListener('animationend', function (e) {
+    if (e.target === el && e.animationName === 'nh-intro-out') lift();
+  });
+  window.setTimeout(lift, 830 + 150);
+})();
+</script>
 </body>
 </html>
 
