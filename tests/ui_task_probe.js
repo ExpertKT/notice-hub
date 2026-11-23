@@ -103,7 +103,9 @@
     // 「三格数字 + 明细抽屉」那套（.ov-strip / #ov-more / #ov-close / body[data-ov-open]）已经删掉，
     // 40vh 限高那条契约一并作废。新契约就一条：概览只占一小条、地图照样看得见，且不再有抽屉。
     check(summaryStyle.display !== 'none' && summaryBox.height > 0, '手机待办概览被隐藏');
-    check(summaryBox.height <= 160, '手机概览没收回一小条，还占着 ' + Math.round(summaryBox.height) + 'px');
+    // 阈值 135 不是随手收的：实测这条内联概览是 99px，卡在 160 就只防「整块没被收回」
+    // （哪怕它涨回 155px、吃掉一半屏也照样绿）。135 留 36px 余量，40% 级的回退会红。
+    check(summaryBox.height <= 135, '手机概览没收回一小条，还占着 ' + Math.round(summaryBox.height) + 'px');
     var ovDetail = document.getElementById('ov-detail');
     check(ovDetail && ovDetail.getClientRects().length > 0, '手机概览的正文没有直接摊开');
     var ovHead = document.getElementById('headline'), ovEyes = document.getElementById('overview-title');
@@ -113,7 +115,8 @@
       && !document.querySelector('.ov-strip') && !document.body.hasAttribute('data-ov-open'),
       '明细抽屉已经删掉，不该再出现入口/面板');
     var mapBox = document.getElementById('trip-map').getBoundingClientRect();
-    check(mapBox.height >= 200, '手机概览把地图压成一条缝：' + Math.round(mapBox.height) + 'px');
+    // 实测 386px。200 只防「地图没了」，被压到 250 也算过；300 才是「地图还能看」。
+    check(mapBox.height >= 300, '手机概览把地图压成一条缝：' + Math.round(mapBox.height) + 'px');
     check(card.getBoundingClientRect().height > 0, '手机概览把待办列表顶没了');
     var askButton = card.querySelector('.task-ask'), askBox = askButton.getBoundingClientRect(), askHit = document.elementFromPoint(askBox.left + askBox.width / 2, askBox.top + askBox.height / 2);
     check(askBox.top >= 0 && askBox.bottom <= innerHeight && (askHit === askButton || askButton.contains(askHit)), '问智能体入口被遮住');

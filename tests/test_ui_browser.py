@@ -5081,6 +5081,160 @@ class QrViewportBrowserTest(unittest.TestCase):
             finally:
                 browser.close()
 
+    def test_agent_trace_opens_on_click_and_the_last_step_clears_the_form(self) -> None:
+        """默认折起，真实点开之后行真的长进滚动区，且摘要在原地不动（点一次就够）。
+
+        `test_agent_trace_scrolls_with_long_places` 量的是同一组几何，但它是靠
+        add_init_script 把 `nh-proc-mode=full` 种进 localStorage 起量的 —— 那是
+        「渲染出来就是展开态」的时序。用户实际走的是另一条：默认折起 → 点那行摘要 →
+        180ms 淡入之后行才出来。这条只走点击那条路，并且在点之前先确认默认真的是折起的
+        （行在 DOM 里但一行都不显示）。
+
+        实测（两个视口各一次）：点击这条路**不会**把末步自动滚到输入栏上方 ——
+        `procToggle` 的约定是把刚点的那行摘要按住不动（`_holdUntil` + 两次 `fix()`），
+        展开只往下面长，`scrollTop` 一点没动、`scrollMax` 各长了 252/185px，末步因此落在
+        滚动视口下沿之外。所以这里锁产品真正保证的两件事，而不是去断言一件它没做的事：
+        摘要行位置不动（±8px，点开不把用户正在读的地方顶走），以及行没有被裁掉（滚到底
+        之后末步完整落在输入栏上方、可滚高度归零）。
+        """
+        shell = mock.patch.dict(os.environ, {"NOTICEHUB_AGENT_SHELL": "1"})
+        shell.start()
+        self.addCleanup(shell.stop)
+        fixture = {"/api/agent/plan": {"ok": True, "plan": {
+            "pois": [], "trips": [], "counts": {}, "checks": [], "warnings": [],
+        }}}
+        places = "博雅居学生公寓服务中心、立功楼实验教学管理办公室、图文信息楼图书借阅与资料服务中心"
+        reply = {"ok": True, "say": "已按顺序查看这三个地点。", "trace": [
+            {"kind": "read", "text": "读了今天的待办与校园地点：" + places},
+            {"kind": "plan", "text": "比较三个地点的顺序，保留今天已经确定的时间。"},
+            {"kind": "call", "tool": "plan_route", "args": {"points": places},
+             "ok": True, "detail": "已检查三个站点，和输入顺序一致，没有更顺的顺序。"},
+        ]}
+
+        def sse_body(payload: dict) -> str:
+            frames = ['data: ' + json.dumps({"type": "start", "session_id": "s-click"},
+                                           ensure_ascii=False) + '\n\n']
+            for step in payload.get("trace") or []:
+                frames.append('data: ' + json.dumps({"type": "step", "step": step},
+                                                    ensure_ascii=False) + '\n\n')
+            frames.append('data: ' + json.dumps(dict(payload, type="done"),
+                                                ensure_ascii=False) + '\n\n')
+            return "".join(frames)
+
+        def api_stub(route) -> None:
+            path = route.request.url.split("?", 1)[0].split(self.base, 1)[-1]
+            if path == "/api/agent/chat/stream":
+                route.fulfill(status=200, content_type="text/event-stream; charset=utf-8",
+                              body=sse_body(reply))
+                return
+            body = reply if path == "/api/agent/chat" else fixture.get(path)
+            if body is None:
+                route.continue_()
+            else:
+                route.fulfill(status=200, content_type="application/json",
+                              body=json.dumps(body))
+
+        submit_round = """(text) => {
+            document.getElementById('agent-input').value = text;
+            document.getElementById('agent-form').requestSubmit();
+        }"""
+        folded = """() => {
+            const sums = Array.from(document.querySelectorAll('.agent-proc-sum'));
+            const box = Array.from(document.querySelectorAll('.agent-trace')).pop();
+            const rows = box ? Array.from(box.querySelectorAll('li')) : [];
+            return {
+                sums: sums.length,
+                expanded: sums.map((s) => s.getAttribute('aria-expanded')),
+                rows: rows.length,
+                visible: rows.filter((row) => row.getClientRects().length > 0).length,
+            };
+        }"""
+        opened = """() => {
+            const sums = Array.from(document.querySelectorAll('.agent-proc-sum'));
+            const sum = sums[sums.length - 1];
+            const box = Array.from(document.querySelectorAll('.agent-trace')).pop();
+            const rows = box ? Array.from(box.querySelectorAll('li')) : [];
+            const form = document.getElementById('agent-form').getBoundingClientRect();
+            const log = document.getElementById('agent-log');
+            const logBox = log.getBoundingClientRect();
+            return {
+                expanded: sum ? sum.getAttribute('aria-expanded') : null,
+                visible: rows.filter((row) => row.getClientRects().length > 0).length,
+                tags: rows.map((row) => (row.querySelector('b') || {}).textContent || ''),
+                lastBottom: rows.length ? rows[rows.length - 1].getBoundingClientRect().bottom : null,
+                rowsTop: rows.map((r) => Math.round(r.getBoundingClientRect().top)),
+                formTop: form.top,
+                scrolled: log.scrollHeight > log.clientHeight,
+                scrollTop: Math.round(log.scrollTop),
+                scrollMax: Math.round(log.scrollHeight - log.clientHeight),
+                logTop: Math.round(logBox.top),
+                logBottom: Math.round(logBox.bottom),
+                logH: log.clientHeight,
+                sumTop: sum ? Math.round(sum.getBoundingClientRect().top) : null,
+            };
+        }"""
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch(channel=BROWSER_CHANNEL, headless=True)
+            try:
+                for width, height in ((390, 844), (1280, 900)):
+                    with self.subTest(width=width, height=height):
+                        context = browser.new_context(viewport={"width": width, "height": height})
+                        try:
+                            page = context.new_page()
+                            page.route("**/api/**", api_stub)
+                            # 刻意不种 nh-proc-mode：要用户的新鲜浏览器状态（默认折起）。
+                            open_authed_page(context, page, self.base, TOKEN)
+                            page.wait_for_function("() => typeof submitAgent === 'function'")
+                            for round_index in range(6):
+                                page.evaluate(submit_round, "把这三个地点排顺路：" + places)
+                                page.wait_for_function(
+                                    "(n) => document.querySelectorAll('.agent-trace').length === n",
+                                    arg=round_index + 1, timeout=15000)
+                            page.wait_for_function(
+                                "() => document.querySelectorAll('.agent-proc-sum').length === 6",
+                                timeout=15000)
+                            before = page.evaluate(folded)
+                            beforeGeom = page.evaluate(opened)
+                            # 默认折起：六行摘要都在、都是折的，最后那一轮的行一行都不显示。
+                            self.assertEqual(6, before["sums"], before)
+                            self.assertEqual(["false"] * 6, before["expanded"], before)
+                            self.assertEqual(3, before["rows"], before)
+                            self.assertEqual(0, before["visible"], before)
+                            self.assertTrue(beforeGeom["scrolled"], beforeGeom)
+                            # 点一次，就一次：像用户自己点的那样。
+                            page.locator(".agent-proc-sum").last.click()
+                            page.wait_for_function(
+                                "() => { const s = Array.from(document.querySelectorAll('.agent-proc-sum')).pop();"
+                                " return !!s && s.getAttribute('aria-expanded') === 'true'; }",
+                                timeout=5000)
+                            page.wait_for_function(
+                                "() => { const box = Array.from(document.querySelectorAll('.agent-trace')).pop();"
+                                " const rows = box ? Array.from(box.querySelectorAll('li')) : [];"
+                                " return rows.length === 3 && rows[2].getClientRects().length > 0; }",
+                                timeout=15000)
+                            page.wait_for_timeout(400)   # 让 180ms 淡入与它的补位都走完
+                            after = page.evaluate(opened)
+                            self.assertEqual("true", after["expanded"], after)
+                            self.assertEqual(3, after["visible"], after)
+                            self.assertEqual(["读", "想", "调"], after["tags"], after)
+                            # 点开的是历史里的一轮：产品按 procToggle 的约定把摘要那行按住不动
+                            # （展开往下面长，那行不能跟着往上跑），所以「末步自动停在输入栏上方」
+                            # 在点击这条路上并不成立 —— 实测 scrollTop 一点没动、可滚高度长了 252px，
+                            # 行长在视口外面。这里锁产品真正保证的两件事：
+                            #   1) 摘要行位置不动（±8px），点开不会把用户正在读的地方顶走；
+                            #   2) 行没有被裁掉 —— 滚到底之后末步完整落在输入栏上方。
+                            self.assertLessEqual(abs(after["sumTop"] - beforeGeom["sumTop"]), 8, (beforeGeom, after))
+                            self.assertGreater(after["scrollMax"], beforeGeom["scrollMax"], (beforeGeom, after))
+                            page.evaluate("() => { const log = document.getElementById('agent-log');"
+                                          " log.scrollTop = log.scrollHeight; }")
+                            scrolled = page.evaluate(opened)
+                            self.assertLessEqual(scrolled["lastBottom"], scrolled["formTop"] + 1, scrolled)
+                            self.assertLessEqual(scrolled["scrollMax"] - scrolled["scrollTop"], 2, scrolled)
+                        finally:
+                            safe_close(context)
+            finally:
+                browser.close()
+
     def test_agent_fallback_keeps_the_rule_answer(self) -> None:
         """没有模型时后端仍按本地规则真办（带 say 和工具调用），前端不许把这句扔掉。
 
@@ -6158,7 +6312,12 @@ class QrViewportBrowserTest(unittest.TestCase):
                             if width <= 760:
                                 self.assertGreaterEqual(collapsed["sumSize"]["h"], 44, collapsed)
                             else:
-                                self.assertGreater(collapsed["sumSize"]["h"], 0, collapsed)
+                                # 旧断言 assertGreater(h, 0) 是空转的：上面那条
+                                # assertTrue(sumVisible) 已经蕴含「盒子非零」。桌面实测这一行
+                                # 是 20px（一行字），所以改锁「至少一整行、且还是紧凑一行」，
+                                # 塌成 0 或涨成一大块都会红。
+                                self.assertGreaterEqual(collapsed["sumSize"]["h"], 16, collapsed)
+                                self.assertLessEqual(collapsed["sumSize"]["h"], 40, collapsed)
                             self.assertEqual("false", collapsed["expanded"], collapsed)
                             # 行已经在 DOM 里（数据没有，也就没得展开），但折叠时一行都不显示。
                             self.assertEqual(3, collapsed["rows"], collapsed)
