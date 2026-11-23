@@ -1,0 +1,27 @@
+<view class="page">
+  <view class="head">
+    <text class="title">群务台</text>
+    <text class="sub">填一次电脑端的地址和令牌，之后整页直接打开手机版网页。</text>
+  </view>
+
+  <view class="card">
+    <text class="label">服务地址</text>
+    <input class="input" value="{{baseUrl}}" placeholder="http://192.168.1.20:8902" bindinput="onAddress" confirm-type="next" />
+    <text class="hint">协议 + 局域网 IP + 端口，不要加路径或查询参数。</text>
+
+    <text class="label">访问令牌</text>
+    <input class="input" value="{{token}}" placeholder="群务台的访问令牌" bindinput="onToken" confirm-type="done" />
+    <text class="hint">电脑端实例的访问令牌，存本机，不上传。</text>
+
+    <view wx:if="{{error}}" class="error">
+      <text>{{error}}</text>
+    </view>
+
+    <button class="primary" bindtap="connect" loading="{{busy}}" disabled="{{busy}}">连接并打开</button>
+    <button class="ghost" bindtap="reenter">用上次的连接</button>
+  </view>
+
+  <view class="foot">
+    <text>真机上网页需要 HTTPS 业务域名；开发期在开发者工具「详情 → 本地设置」勾「不校验合法域名」才连得上 http。手机想免掉这些限制，用浏览器把网页「加到主屏」。</text>
+  </view>
+</view>

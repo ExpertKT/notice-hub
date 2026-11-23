@@ -1,0 +1,67 @@
+.page {
+  min-height: 100vh;
+  box-sizing: border-box;
+  padding: 48rpx 40rpx 64rpx;
+  background: #F4EFE3;
+  color: #2B2B21;
+  font-family: -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif;
+}
+
+.head { margin-bottom: 40rpx; }
+.title { display: block; font-size: 56rpx; font-weight: 600; letter-spacing: 2rpx; }
+.sub { display: block; margin-top: 16rpx; font-size: 28rpx; line-height: 1.6; color: #6B6B5A; }
+
+.card {
+  padding: 32rpx;
+  border-radius: 24rpx;
+  background: #EDE7D6;
+}
+
+.label { display: block; font-size: 28rpx; font-weight: 600; margin: 24rpx 0 12rpx; }
+.label:first-child { margin-top: 0; }
+
+.input {
+  box-sizing: border-box;
+  width: 100%;
+  height: 96rpx;
+  padding: 0 24rpx;
+  border-radius: 16rpx;
+  background: #FBF8EF;
+  font-size: 30rpx;
+}
+
+.hint { display: block; margin-top: 12rpx; font-size: 24rpx; line-height: 1.5; color: #7A7A66; }
+
+.error {
+  margin-top: 24rpx;
+  padding: 20rpx 24rpx;
+  border-radius: 16rpx;
+  background: #F6E2DC;
+  color: #8B3A2A;
+  font-size: 26rpx;
+  line-height: 1.6;
+}
+
+.primary, .ghost {
+  height: 88rpx;
+  min-height: 88rpx;
+  margin-top: 32rpx;
+  border-radius: 16rpx;
+  font-size: 30rpx;
+  line-height: 88rpx;
+}
+
+.primary { background: #6F7A54; color: #FBF8EF; }
+.ghost { background: transparent; color: #6F7A54; border: 1rpx solid #C9C2AC; }
+
+.foot { margin-top: 40rpx; font-size: 24rpx; line-height: 1.7; color: #7A7A66; }
+
+@media (prefers-color-scheme: dark) {
+  .page { background: #23231B; color: #EDE6D2; }
+  .sub, .foot, .hint { color: #A8A292; }
+  .card { background: #2B2B21; }
+  .input { background: #33332A; color: #EDE6D2; }
+  .error { background: #3C2A24; color: #E7B3A3; }
+  .primary { background: #97A878; color: #23231B; }
+  .ghost { color: #97A878; border-color: #4A4A3C; }
+}
