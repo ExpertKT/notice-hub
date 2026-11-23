@@ -2627,21 +2627,26 @@ html[data-device="1"] #device-mode{display:none}
 .agent-form input{min-height:44px}
 /* 输入区到底部的余量：390 上 formBottom 只比 dock 底高 1px，字一高就被切。留 8px。 */
 main>#agent-dock{padding-bottom:8px}
-/* ── 21. 开场：整屏纸色 + 中间 logo 入场 ─────────────────────────────
-   遮罩底色就用 --paper，暗色主题下不会闪白；pointer-events:none，入场那 830ms 里
-   页面照常能点（万一脚本没跑起来，它也只是一层看不见的罩子，不会把人关在外面）。
-   时间轴：logo 0→240ms（0.92→1.00 并淡入）· 白色对勾 150→430ms 收线 · 停到 610ms
-   · 610→830ms 整层淡出。页面在纸色上透出来，等于主界面渐显，不再给整页子节点挂动画。 */
+/* ── 21. 开场：整屏纸色 + 中间品牌标记入场（1750ms）──────────────────
+   遮罩底色用 --paper，暗色主题下不闪白；pointer-events:none，这几秒里页面照常能点
+   （万一脚本没跑起来，它也只是一层罩子，不会把人关在外面）。
+   时间轴（共 1750ms）：标记 0→420ms 淡入并 0.86→1.00 · 对勾 320→1000ms 收线
+   · 右上角小圆 620→900ms 弹到位 · 停到 1400ms · 1400→1750ms 整层淡出。
+   标记就是页头那个 #brand-mark 的同一套字形（大圆 --brand-ink、挖空与对勾
+   --brand-cut、右上小圆 --brand-accent），暗色下自动翻色，和界面里看到的是同一个。 */
 .nh-intro{position:fixed;inset:0;z-index:9999;display:grid;place-items:center;
   background:var(--paper);pointer-events:none;
-  animation:nh-intro-out 220ms linear 610ms forwards}
-.nh-intro-logo{width:92px;height:92px;display:block;opacity:0;
-  animation:nh-intro-logo 240ms var(--ease-out) 0ms both}
-.nh-intro-tick{stroke-dasharray:270;stroke-dashoffset:270;
-  animation:nh-intro-tick 280ms cubic-bezier(.4,0,.2,1) 150ms forwards}
+  animation:nh-intro-out 350ms cubic-bezier(.4,0,.6,1) 1400ms forwards}
+.nh-intro-logo{width:104px;height:104px;display:block;opacity:0;
+  animation:nh-intro-logo 420ms cubic-bezier(.16,1,.3,1) 0ms both}
+.nh-intro-tick{stroke-dasharray:300;stroke-dashoffset:300;
+  animation:nh-intro-tick 680ms cubic-bezier(.65,0,.35,1) 320ms forwards}
+.nh-intro-dot{opacity:0;transform:scale(.4);transform-origin:399.36px 107.52px;
+  animation:nh-intro-dot 280ms cubic-bezier(.34,1.56,.64,1) 620ms forwards}
 @keyframes nh-intro-out{to{opacity:0}}
-@keyframes nh-intro-logo{from{opacity:0;transform:scale(.92)}to{opacity:1;transform:none}}
+@keyframes nh-intro-logo{from{opacity:0;transform:scale(.86)}to{opacity:1;transform:none}}
 @keyframes nh-intro-tick{to{stroke-dashoffset:0}}
+@keyframes nh-intro-dot{to{opacity:1;transform:none}}
 /* 关动效：不画线、直接给完整字形，淡出交给脚本里那次 120ms 的交叉（WAAPI，绕开
    全局 animation:none!important，否则遮罩会硬切）。 */
 html[data-motion=paused] .nh-intro,html[data-motion=paused] .nh-intro-logo,
@@ -2649,10 +2654,12 @@ html[data-motion=paused] .nh-intro-tick{animation:none!important}
 html[data-motion=paused] .nh-intro{opacity:1}
 html[data-motion=paused] .nh-intro-logo{opacity:1}
 html[data-motion=paused] .nh-intro-tick{stroke-dashoffset:0}
+html[data-motion=paused] .nh-intro-dot{animation:none!important;opacity:1;transform:none}
 @media (prefers-reduced-motion:reduce){
-  .nh-intro,.nh-intro-logo,.nh-intro-tick{animation:none!important}
+  .nh-intro,.nh-intro-logo,.nh-intro-tick,.nh-intro-dot{animation:none!important}
   .nh-intro-logo{opacity:1}
   .nh-intro-tick{stroke-dashoffset:0}
+  .nh-intro-dot{opacity:1;transform:none}
 }
 </style>
 </head>

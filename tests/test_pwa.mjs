@@ -150,7 +150,9 @@ test('assistant replies preserve lines and bold text safely; user text and saved
   log.addEventListener = () => {};
   log.style = {};
   const document = { createElement: tag => new Node(tag), createTextNode: value => { const node = new Node('#text'); node.textContent = value; return node; }, getElementById: () => log };
-  const context = { document, MutationObserver: class { observe() {} }, localStorage: { setItem: (key, value) => storage.set(key, value) } };
+  // agentLine 收尾会顺手收示例提问，这里量的是行怎么画，示例区不参与。
+  const context = { document, MutationObserver: class { observe() {} }, agentSamplesSync() {},
+    localStorage: { setItem: (key, value) => storage.set(key, value) } };
   vm.runInNewContext(page.slice(page.indexOf('function agentReplyText('), page.indexOf('function paintAgentHistory(')), context);
   const raw = '1166 米\n**第一趟（15:40）：**\n1. **立德楼512** <img src=x onerror=alert(1)>\n2. 图书馆';
   const make = kind => { context.agentLine(kind, raw); const node = log.children.at(-1); node.classList = { contains: name => name === 'agent-line-user' && kind === 'user' }; return node; };
@@ -186,8 +188,11 @@ test('chat waits five minutes; elapsed wording advances and stops when the reply
   vm.runInNewContext(page.slice(page.indexOf('function keepAgentLogPinned('), page.indexOf('var agentPending =')), context);
   const waiting = context.agentWait(), label = waiting.children[0];
   assert.equal(label.textContent, '思考中 · 0 秒');
-  now = 12000; next(); assert.equal(label.textContent, '正在调用工具 · 12 秒');
-  now = 45000; next(); assert.match(label.textContent, /45 秒 · 还在跑/);
+  now = 12000; next(); assert.equal(label.textContent, '思考中 · 12 秒');
+  // 状态词只认真帧：调工具的 step 帧到了才换词，计时器只负责补秒数。
+  context.agentWaitState(waiting, '正在调用工具', '改期');
+  assert.equal(label.textContent, '正在调用工具 · 改期');
+  now = 45000; next(); assert.match(label.textContent, /正在调用工具 · 改期 · 45 秒 · 还在跑/);
   now = 151000; next(); assert.match(label.textContent, /151 秒/);
   context.agentWaitDone(waiting); assert.equal(cleared, 1); assert(waiting.removed);
   const submit = page.slice(page.indexOf('function submitAgent('), page.indexOf('function handleAgent('));
@@ -232,14 +237,20 @@ test('external abort remains cancelled rather than timed out', async () => {
 
 test('failed chat exposes a one-click retry of the original message and repeated failure stays retryable', async () => {
   const page = source('page.html'), buttons = [], requests = [], subjects = [];
-  const pending = { appendChild: button => buttons.push(button), before: node => subjects.push(node.textContent) };
+  // parentNode 不为空 = 等待行已经挂进记录区，重试按钮会挂在它后面（否则回落到 agent-log）。
+  const pending = { parentNode: {}, appendChild: button => buttons.push(button), before: node => subjects.push(node.textContent) };
   let fail = true;
   const context = { String, JSON, el: (tag, cls, text) => ({ textContent: text }), wakeAgentDock() {}, agentLine() {}, agentWait: () => pending,
-    agentWaitDone() {}, agentTrace() {}, loadTasks() {}, handleAgent() {},
+    agentWaitDone() {}, agentTrace() {}, loadTasks() {}, handleAgent() {}, agentThinkSeal() {},
+    // 这条量的是「接不上流」时退回旧接口后的重试按钮，所以流这一步直接回 false。
+    agentStreamTurn: async () => false,
     sessionStorage: { getItem: () => 'session', setItem() {} },
     document: { getElementById: () => ({ scrollHeight: 100 }), createElement: () => ({ addEventListener(name, fn) { this[name] = fn; }, remove() { this.removed = true; } }) },
     api: async (path, options) => { requests.push(JSON.parse(options.body)); if (fail) throw Error('HTTP 503'); return { say: '已恢复' }; } };
-  vm.runInNewContext(page.slice(page.indexOf('function submitAgent('), page.indexOf('function handleAgent(')), context);
+  const submit = page.slice(page.indexOf('function submitAgent('), page.indexOf('function handleAgent('));
+  // 断线的处理作在 agentStreamBroken 里（重试按钮就是它挂上去的），跟 submitAgent 一起切出来。
+  const broken = page.slice(page.indexOf('function agentStreamBroken('), page.indexOf('function agentGather('));
+  vm.runInNewContext(submit + broken, context);
   const settle = () => new Promise(resolve => setImmediate(resolve));
   context.submitAgent('原来的问题', '交班会材料'); await settle();
   assert.equal(buttons[0].textContent, '重试这句话');
@@ -256,14 +267,15 @@ test('chat maps only the last successful route tool result', async () => {
   const page = source('page.html'), mapped = [];
   const first = { poi_ids: ['first'] }, last = { poi_ids: ['last'] };
   const context = { window: { nhTrip: { renderRoute: async route => { mapped.push(route); } } },
-    wakeAgentDock() {}, agentLine() {}, agentWait() {}, agentWaitDone() {}, agentTrace() {},
-    sessionStorage: { getItem: () => '' }, api: async () => ({ trace: [
-      { kind: 'call', tool: 'plan_route', ok: true, result: first },
-      { kind: 'call', tool: 'plan_route', ok: true, result: last },
-      { kind: 'call', tool: 'plan_route', ok: false, result: { poi_ids: ['failed'] } }
-    ] }) };
-  vm.runInNewContext(page.slice(page.indexOf('function submitAgent('), page.indexOf('function handleAgent(')), context);
-  context.submitAgent('顺路办'); await new Promise(resolve => setImmediate(resolve));
+    agentLine() {}, agentWaitDone() {}, agentThinkSeal() {}, agentTrace() {} };
+  // 流式之后 submitAgent 只管把流接起来，trace 交给地图这一步挪到了 done，
+  // 所以这里切 done 那一段，喂同一个 trace：只有最后一条成功的算路结果该落到地图上。
+  vm.runInNewContext(page.slice(page.indexOf('function agentStreamDone('), page.indexOf('function agentStreamBroken(')), context);
+  await context.agentStreamDone({ settled: false, text: '', box: null, reply: null }, { trace: [
+    { kind: 'call', tool: 'plan_route', ok: true, result: first },
+    { kind: 'call', tool: 'plan_route', ok: true, result: last },
+    { kind: 'call', tool: 'plan_route', ok: false, result: { poi_ids: ['failed'] } }
+  ] });
   assert.deepEqual(mapped, [last]);
 });
 
@@ -300,14 +312,15 @@ test('chat maps only the last successful route tool result', async () => {
   const page = source('page.html'), mapped = [];
   const first = { poi_ids: ['first'] }, last = { poi_ids: ['last'] };
   const context = { window: { nhTrip: { renderRoute: async route => { mapped.push(route); } } },
-    wakeAgentDock() {}, agentLine() {}, agentWait() {}, agentWaitDone() {}, agentTrace() {},
-    sessionStorage: { getItem: () => '' }, api: async () => ({ trace: [
-      { kind: 'call', tool: 'plan_route', ok: true, result: first },
-      { kind: 'call', tool: 'plan_route', ok: true, result: last },
-      { kind: 'call', tool: 'plan_route', ok: false, result: { poi_ids: ['failed'] } }
-    ] }) };
-  vm.runInNewContext(page.slice(page.indexOf('function submitAgent('), page.indexOf('function handleAgent(')), context);
-  context.submitAgent('顺路办'); await new Promise(resolve => setImmediate(resolve));
+    agentLine() {}, agentWaitDone() {}, agentThinkSeal() {}, agentTrace() {} };
+  // 流式之后 submitAgent 只管把流接起来，trace 交给地图这一步挪到了 done，
+  // 所以这里切 done 那一段，喂同一个 trace：只有最后一条成功的算路结果该落到地图上。
+  vm.runInNewContext(page.slice(page.indexOf('function agentStreamDone('), page.indexOf('function agentStreamBroken(')), context);
+  await context.agentStreamDone({ settled: false, text: '', box: null, reply: null }, { trace: [
+    { kind: 'call', tool: 'plan_route', ok: true, result: first },
+    { kind: 'call', tool: 'plan_route', ok: true, result: last },
+    { kind: 'call', tool: 'plan_route', ok: false, result: { poi_ids: ['failed'] } }
+  ] });
   assert.deepEqual(mapped, [last]);
 });
 
