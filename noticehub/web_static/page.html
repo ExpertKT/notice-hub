@@ -1171,13 +1171,17 @@ details.section:not([open])>ul{display:none}
 /* 原文摘录一行：卡面上就能判断「要不要现在做」，不必先点开详情。
    左边那道沙色竖线把「别人的原话」和「我们写的标题」分开；正文吃掉剩余宽度、
    超了用省略号，出处（谁 · 何时）钉在右端不换行。整行可点，展开的是下面已有的
-   那个 details，全文只走这一条路径（见 taskNode 里的 openFullText）。 */
-.task .quote{display:flex;align-items:baseline;gap:var(--space-2);min-width:0;
+   那个 details，全文只走这一条路径（见 taskNode 里的 openFullText）。
+   前缀不带 .task：上面那张轮播卡（.sp-slide）里同一行也用它，颜色和间距只写这一处。 */
+.quote{display:flex;align-items:baseline;gap:var(--space-2);min-width:0;
   margin:1px 0 0;padding-left:var(--space-2);border-left:2px solid var(--sand);
   font-size:var(--fs-2);line-height:1.4;color:var(--muted);cursor:pointer}
-.task .quote:focus-visible{outline:2px solid var(--accent);outline-offset:1px;border-radius:var(--r-1)}
-.task .quote-text{flex:1 1 auto;min-width:0;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
-.task .quote-src{flex:none;color:var(--faint);white-space:nowrap}
+.quote:focus-visible{outline:2px solid var(--accent);outline-offset:1px;border-radius:var(--r-1)}
+.quote-text{flex:1 1 auto;min-width:0;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+.quote-src{flex:none;color:var(--faint);white-space:nowrap}
+/* 轮播卡里那一行：整张卡本身是 button，摘录只当文本，省略号照旧由 .quote-text 收，
+   这里只保证它不把卡撑宽（button 是 flex 列，nowrap 的子元素会把 min-content 顶出去）。 */
+.sp-slide .quote{min-width:0;max-width:100%;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
 .chip.hot,.tag.urgent,.tag.effective-urgent,.deadline-chip.over,.overdue-chip{
   color:var(--bad);border-color:color-mix(in srgb,var(--bad) 45%,transparent);background:transparent;
 }
@@ -2288,7 +2292,7 @@ html[data-theme=dark][style*="--teal"] .map-tools>button[aria-pressed=true]{
   .calendar-panel .month-controls{flex-wrap:wrap}
   .calendar-panel .month-controls button{flex-shrink:0;white-space:nowrap}
   :root{--island-pad:var(--space-6)}
-  body{padding-bottom:calc(72px + env(safe-area-inset-bottom))}
+  body{padding-bottom:calc(var(--nh-botbar-h, 72px) + env(safe-area-inset-bottom))}
   .masthead-row{
     top:auto;bottom:0;left:0;right:0;transform:none;
     /* 桌面浏览器缩到 390 时右侧还有一条 15px 滚动条槽，left/right:0 只铺到滚动条左边、
@@ -2365,16 +2369,20 @@ html[data-theme=dark][style*="--teal"] .map-tools>button[aria-pressed=true]{
   }
   /* 待机输入条是钉在滚动区底部的，390 下底边原本藏到 -16px：输入框落在 808–852，
      而底部 tab 栏从 826 起、层叠更高，下半截被盖住，首屏看不见输入框，只剩半行
-     「待办 N 件」从栏缝里露出来。改成固定贴在 tab 栏上方（72px + 安全区），
+     「待办 N 件」从栏缝里露出来。改成固定贴在 tab 栏上方（栏的真实高度 + 安全区），
      栏本身竖排：计数贴左上角、常做事项一行、输入框在最下。 */
   body:has(#agent-dock[data-state=idle]) .agent-dock[data-state=idle]{
-    position:fixed;left:0;right:0;z-index:6;margin:0;width:auto;max-width:none;
-    bottom:calc(72px + env(safe-area-inset-bottom,0px));
+    /* 和底部标签栏同一套：html 上的 scrollbar-gutter:stable 常留 15px，left/right:0
+    只铺到 375，右侧比栏短一截（用户 11-23 报「对话框和底部栏没有紧靠」）。100vw 连槽一起盖。
+    栏高不写死：它随字号档变，390 实测 62.5，写 72 就留一条 9.5px 的缝。--nh-botbar-h 由
+    syncBotbarHeight() 量出来写在 <html> 上，量不到才退回 72。 */
+    position:fixed;left:0;right:auto;width:100vw;z-index:6;margin:0;max-width:none;
+    bottom:calc(var(--nh-botbar-h, 72px) + env(safe-area-inset-bottom,0px));
     padding:calc(var(--space-2) / 2) 0;
   }
   /* 输入条固定之后要多让一段出来，否则滑到底时最后一行被它压住。 */
   body:has(#agent-dock[data-state=idle]) main{
-    padding-bottom:calc(72px + 120px + env(safe-area-inset-bottom,0px));
+    padding-bottom:calc(var(--nh-botbar-h, 72px) + 120px + env(safe-area-inset-bottom,0px));
   }
   /* 待机态竖排三行：「待办 N 件」贴左上角，常做事项一条横向可滚，输入框在底下。
      行布局时计数只能挤在输入框左边，常做事项没地方放，用户要的是「标签在对话框上面」。 */
@@ -4413,6 +4421,19 @@ function correctionPanel(task) {
   box.appendChild(panel);
   return box;
 }
+// 一行原文摘录：source_text 压成一行（换行压成空格，省略号由 CSS 收），出处 = 谁 · 何时。
+// 列表卡和上面那张轮播卡都走这一份，字段别在别处再写一遍；交互（可点、可聚焦）由调用方加，
+// 轮播卡整张就是 button，摘录在里面只当文本。
+function quoteRow(task) {
+  var excerpt = String((task && task.source_text) || '').replace(/\s+/g, ' ').trim();
+  if (!excerpt) return null;
+  var row = el('span', 'quote');
+  row.appendChild(el('span', 'quote-text', excerpt));
+  var at = railParseDate(task.created_at);
+  var who = [String(task.sender || '').trim(), at ? railAgo(at) : ''].filter(Boolean).join(' · ');
+  if (who) row.appendChild(el('span', 'quote-src', who));
+  return row;
+}
 function taskNode(task) {
   var status = task.status || (task.done ? 'done' : 'open');
   var candidate = status === 'candidate';
@@ -4437,14 +4458,9 @@ function taskNode(task) {
   body.appendChild(el('div', 't', task.summary || task.text || ''));
   // 一行原文摘录：把 source_text 压成一行摆在标题下面（换行符压成空格，省略号由 CSS 收）。
   // 点它展开的是下面那个已有的 details，同一份全文，不另建第二条全文路径。
-  var excerpt = String(task.source_text || '').replace(/\s+/g, ' ').trim();
-  var quoteNode = null;
-  if (excerpt) {
-    quoteNode = el('p', 'quote');
-    quoteNode.appendChild(el('span', 'quote-text', excerpt));
-    var quoteAt = railParseDate(task.created_at);
-    var quoteWho = [String(task.sender || '').trim(), quoteAt ? railAgo(quoteAt) : ''].filter(Boolean).join(' · ');
-    if (quoteWho) quoteNode.appendChild(el('span', 'quote-src', quoteWho));
+  // 取字段的逻辑只在 quoteRow 里写一次，轮播卡用的也是那一份。
+  var quoteNode = quoteRow(task);
+  if (quoteNode) {
     quoteNode.title = '点开看完整原文';
     quoteNode.setAttribute('role', 'button');
     quoteNode.tabIndex = 0;
@@ -4921,6 +4937,10 @@ function renderSpotlight(columns) {
     var slide = el('button', 'sp-slide');
     slide.type = 'button';
     slide.appendChild(el('span', 'sp-title', task.summary || task.text || ''));
+    // 手机上第一眼看到的就是这张轮播卡，原文那行必须跟下面的列表卡一模一样（同一个 quoteRow），
+    // 不然要滚下去才看得见原文。点击不另挂：整张卡本来就是 focusTaskCard。
+    var spotQuote = quoteRow(task);
+    if (spotQuote) slide.appendChild(spotQuote);
     var meta = el('span', 'sp-meta');
     if (task.deadline_text) meta.appendChild(el('span', 'chip ' + (task.overdue ? 'hot' : 'soon'), task.deadline_text));
     if (task.overdue) meta.appendChild(el('span', 'chip hot', '已逾期'));
@@ -7959,6 +7979,33 @@ function initAgentDock() {
 initAgentDock();
 initPaneSplits();
 primeTasks();
+// 底部标签栏的真实高度：随字号档变，390 上实测 62.5px，写死 72 就在待机输入条和栏之间
+// 留一条 9.5px 的缝（用户 11-23 报「对话框和底部栏没有紧靠」）。三处 CSS 读这一个值：
+// body 的 padding-bottom、待机输入条的 bottom、main 的让位高度。量不到（元素没了或高度 0）
+// 就把变量摘掉，CSS 里的 72px 兜底接手——宁可差几像素，也不能把 NaN 写进布局。
+var botbarLast = null;
+function botbarHeight() {
+var bar = document.querySelector('#stage > header.top-shell > div.masthead-row');
+var h = bar ? Math.round(bar.getBoundingClientRect().height * 10) / 10 : 0;
+return h > 1 ? h : 0;
+}
+function syncBotbarHeight() {
+var next = botbarHeight();
+next = next > 0 ? next + 'px' : '';
+// 写回 <html> 会再触发下面那个 MutationObserver：值没变就直接退出，不然是死循环。
+if (next === botbarLast) return;
+botbarLast = next;
+if (next) document.documentElement.style.setProperty('--nh-botbar-h', next);
+else document.documentElement.style.removeProperty('--nh-botbar-h');
+}
+syncBotbarHeight();
+window.addEventListener('resize', syncBotbarHeight);
+// --ui-scale 由设置页写在 <html style> 上，栏高跟着变；盯 style 属性比到处挂钩子稳。
+if (window.MutationObserver) {
+new MutationObserver(syncBotbarHeight).observe(document.documentElement, {attributes: true, attributeFilter: ['style']});
+}
+// 字体真正到位后行高还会变一次（首屏可能用回退字体画的）。
+if (document.fonts && document.fonts.ready) document.fonts.ready.then(syncBotbarHeight, function () {});
 
 // 置顶日程面板：手动拖高（用户希望把不要紧的 QQ 接入面板挤下去）。
 function initPinnedResize(){
