@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import json
 import sys
 import tempfile
 import unittest
@@ -505,6 +506,68 @@ class ServiceTest(unittest.TestCase):
 
         self.assertNotIn("deadline_dt", item)
         self.assertEqual(self.store.list_tasks(), [])
+
+    def test_verdict_layer_crash_still_creates_the_task(self) -> None:
+        # 裁决层整层炸掉：宁可多一条待办，也不许一条通知因为裁决挂掉而丢失。
+        item = {
+            "message": SimpleNamespace(text="明天下午3点半在A楼202开会", sender="李老师"),
+            "category": "action",
+            "action": "开会",
+            "summary": "开会",
+            "details": [],
+            "group_name": "学院通知群",
+            "msg_id": "m-verdict-crash",
+        }
+        digest = Digest(kind="window", window_start=NOW, window_end=NOW, items=[item], id=1)
+        with mock.patch(
+            "noticehub.application.schedule.decide_verdict", side_effect=RuntimeError("裁决炸了")
+        ):
+            changed = self.svc._sync_tasks(digest)
+
+        tasks = self.store.list_tasks()
+        self.assertEqual(len(tasks), 1)
+        self.assertEqual(tasks[0]["summary"], "开会")
+        self.assertEqual([row["id"] for row in changed], [tasks[0]["id"]])
+        self.assertEqual(item.get("task_id"), tasks[0]["id"])
+
+    def test_verdict_dismiss_cancels_the_old_task_and_creates_nothing(self) -> None:
+        # 新通知取消旧待办：旧条 dismiss，新条不建、也不许挂已取消条目的 id。
+        existing = self.store.upsert_task(
+            task_key="old", summary="周五下午三点大礼堂开班会", status="open"
+        )
+        item = {
+            "message": SimpleNamespace(text="班会取消，另行通知", sender="李老师"),
+            "category": "action",
+            "action": "班会取消",
+            "summary": "班会取消",
+            "details": [],
+            "group_name": "学院通知群",
+            "msg_id": "m-verdict-dismiss",
+        }
+        digest = Digest(kind="window", window_start=NOW, window_end=NOW, items=[item], id=1)
+        with mock.patch(
+            "noticehub.application.schedule.decide_verdict",
+            return_value={
+                "action": "dismiss",
+                "target": existing,
+                "reason": "通知取消",
+                "elapsed": 0.1,
+            },
+        ):
+            changed = self.svc._sync_tasks(digest)
+
+        self.assertEqual(changed, [])
+        self.assertEqual(self.store.get_task(existing)["status"], "dismissed")
+        self.assertEqual(len(self.store.list_tasks()), 1, "取消通知不该另建待办")
+        self.assertNotIn("task_id", item)
+        audit = [row for row in self.store.list_task_events(existing) if row["event"] == "verdict"]
+        self.assertEqual(len(audit), 1, "一次裁决必须留一行审计")
+        detail = json.loads(audit[0]["detail"])
+        self.assertEqual(detail["action"], "dismiss")
+        self.assertEqual(detail["target_id"], existing)
+        self.assertEqual(detail["item_key"], "m-verdict-dismiss")
+        self.assertEqual(detail["reason"], "通知取消")
+        self.assertGreaterEqual(detail["elapsed_ms"], 0)
 
     def test_location_detail_is_not_duplicated_when_merged_twice(self) -> None:
         # 回填合并一次、_sync_tasks 再合并一次：地点只能留一条。

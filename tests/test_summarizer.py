@@ -258,6 +258,175 @@ class SummarizerTest(unittest.TestCase):
         self.assertTrue(digest.llm_retryable)
         self.assertIn("规则筛选", digest.body)
 
+    def test_refine_http_401_costs_one_transport_call_and_falls_back(self) -> None:
+        # 401 再说一遍也一样：只许打一次网络，然后回退本地规则（可重试=False）。
+        import urllib.error
+
+        settings = settings_for(
+            dashscope_api_key="sk-invalid",
+            llm_backend="openai",
+            llm_max_retries=2,
+            llm_retry_backoff=0.0,
+        )
+        failure = urllib.error.HTTPError("http://127.0.0.1:9/v1", 401, "Unauthorized", {}, None)
+        with mock.patch(
+            "noticehub.summarizer._local_refine_target", return_value=None
+        ), mock.patch("noticehub.summarizer.qq_digest._post_chat", side_effect=failure) as post:
+            digest = build_digest(settings, [record("m1", "请各班班长今天18:00前提交材料")], now=NOW)
+
+        self.assertEqual(post.call_count, 1, "401 不许重试")
+        self.assertFalse(digest.llm_used)
+        self.assertFalse(digest.llm_retryable)
+        self.assertIn("401", digest.llm_error)
+        self.assertEqual(len(digest.items), 1)
+
+    def test_refine_http_503_is_retried_before_the_local_fallback(self) -> None:
+        import urllib.error
+
+        settings = settings_for(
+            dashscope_api_key="sk-invalid",
+            llm_backend="openai",
+            llm_max_retries=2,
+            llm_retry_backoff=0.0,
+        )
+        failure = urllib.error.HTTPError("http://127.0.0.1:9/v1", 503, "Unavailable", {}, None)
+        with mock.patch(
+            "noticehub.summarizer._local_refine_target", return_value=None
+        ), mock.patch("noticehub.summarizer.qq_digest._post_chat", side_effect=failure) as post:
+            digest = build_digest(settings, [record("m1", "请各班班长今天18:00前提交材料")], now=NOW)
+
+        self.assertEqual(post.call_count, 3, "一次原始调用 + 两次重试")
+        self.assertTrue(digest.llm_retryable)
+        self.assertIn("规则筛选", digest.body)
+
+    def test_broken_model_json_is_retried_before_giving_up(self) -> None:
+        # 解析挪进重试范围：坏 JSON 也要重试，而不是打一次就放弃。
+        settings = settings_for(
+            dashscope_api_key="sk-invalid",
+            llm_backend="openai",
+            llm_max_retries=2,
+            llm_retry_backoff=0.0,
+        )
+        with mock.patch(
+            "noticehub.summarizer._local_refine_target", return_value=None
+        ), mock.patch(
+            "noticehub.summarizer.qq_digest._post_chat", return_value="not json at all"
+        ) as post:
+            digest = build_digest(settings, [record("m1", "请各班班长今天18:00前提交材料")], now=NOW)
+
+        self.assertEqual(post.call_count, 3)
+        self.assertFalse(digest.llm_used)
+        self.assertTrue(digest.llm_retryable)
+        self.assertIn("JSON", digest.llm_error)
+        self.assertEqual(len(digest.items), 1)
+
+    def test_a_cloud_failure_is_rescued_by_a_warm_local_model(self) -> None:
+        settings = settings_for(
+            dashscope_api_key="sk-invalid",
+            llm_backend="openai",
+            llm_max_retries=0,
+            llm_retry_backoff=0.0,
+        )
+        seen = []
+
+        def fake(items, api_key, model, endpoint, timeout, **kwargs):
+            seen.append((model, endpoint, timeout, kwargs.get("backend")))
+            if kwargs.get("backend") == "ollama":
+                return [dict(STUB_ITEM, summary="本机改写")]
+            raise RuntimeError("云端炸了")
+
+        with mock.patch(
+            "noticehub.summarizer._local_refine_target",
+            return_value=("http://127.0.0.1:11434/v1/chat/completions", "qwen3.5:9b"),
+        ), mock.patch("noticehub.summarizer.qq_digest.refine_with_dashscope", side_effect=fake):
+            digest = build_digest(settings, [record("m1", "请各班班长今晚18:00前提交材料")], now=NOW)
+
+        self.assertEqual(len(seen), 2, "一次云端 + 一次本机")
+        self.assertEqual(seen[-1][0], "qwen3.5:9b")
+        self.assertEqual(seen[-1][3], "ollama")
+        self.assertLessEqual(seen[-1][2], summarizer_module.LOCAL_FALLBACK_SECONDS)
+        self.assertTrue(digest.llm_used)
+        self.assertEqual(digest.llm_error, "")
+        self.assertFalse(digest.llm_retryable)
+        self.assertIn("本机改写", json.dumps(digest.items, ensure_ascii=False, default=str))
+
+    def test_a_cold_local_model_is_never_loaded_to_rescue_a_cloud_failure(self) -> None:
+        from noticehub.retry import LLMRequestError
+
+        settings = settings_for(
+            dashscope_api_key="sk-invalid",
+            llm_backend="openai",
+            llm_max_retries=0,
+            llm_retry_backoff=0.0,
+        )
+        calls = []
+
+        def fake(items, api_key, model, endpoint, timeout, **kwargs):
+            calls.append(kwargs.get("backend"))
+            raise LLMRequestError("LLM 请求失败: HTTP 503", status=503)
+
+        with mock.patch(
+            "noticehub.summarizer._local_refine_target", return_value=None
+        ), mock.patch("noticehub.summarizer.qq_digest.refine_with_dashscope", side_effect=fake):
+            digest = build_digest(settings, [record("m1", "请各班班长今晚18:00前提交材料")], now=NOW)
+
+        self.assertEqual(calls, ["openai"], "本机没热就不许再发一次请求")
+        self.assertFalse(digest.llm_used)
+        self.assertTrue(digest.llm_retryable)
+        self.assertIn("503", digest.llm_error)
+        self.assertEqual(len(digest.items), 1)
+
+    def test_no_local_attempt_once_the_budget_is_gone(self) -> None:
+        settings = settings_for(
+            dashscope_api_key="sk-invalid",
+            llm_backend="openai",
+            llm_max_retries=0,
+            llm_retry_backoff=0.0,
+        )
+        calls = []
+
+        def fake(items, api_key, model, endpoint, timeout, **kwargs):
+            calls.append(kwargs.get("backend"))
+            raise RuntimeError("云端超时")
+
+        with mock.patch.object(summarizer_module, "LOCAL_FALLBACK_SECONDS", 0.0), mock.patch(
+            "noticehub.summarizer._local_refine_target",
+            return_value=("http://127.0.0.1:11434/v1/chat/completions", "qwen3.5:9b"),
+        ), mock.patch("noticehub.summarizer.qq_digest.refine_with_dashscope", side_effect=fake):
+            with self.assertLogs("noticehub.summarizer", "WARNING") as logs:
+                digest = build_digest(
+                    settings, [record("m1", "请各班班长今晚18:00前提交材料")], now=NOW
+                )
+
+        self.assertEqual(calls, ["openai"], "预算不足就不许试本机")
+        self.assertFalse(digest.llm_used)
+        self.assertIn("预算不足", "\n".join(logs.output))
+
+    def test_a_401_still_costs_one_cloud_call_and_then_uses_the_local_model(self) -> None:
+        import urllib.error
+
+        settings = settings_for(
+            dashscope_api_key="sk-invalid",
+            llm_backend="openai",
+            llm_max_retries=2,
+            llm_retry_backoff=0.0,
+        )
+        unauthorized = urllib.error.HTTPError("http://127.0.0.1:9/v1", 401, "Unauthorized", {}, None)
+        local_body = json.dumps({"items": [dict(STUB_ITEM, summary="本机改写")]}, ensure_ascii=False)
+        with mock.patch(
+            "noticehub.summarizer._local_refine_target",
+            return_value=("http://127.0.0.1:11434/v1/chat/completions", "qwen3.5:9b"),
+        ), mock.patch(
+            "noticehub.summarizer.qq_digest._post_chat",
+            side_effect=[unauthorized, local_body],
+        ) as post:
+            digest = build_digest(settings, [record("m1", "请各班班长今晚18:00前提交材料")], now=NOW)
+
+        self.assertEqual(post.call_count, 2, "401 只打一次云端，然后本机一次")
+        self.assertIn("11434", str(post.call_args_list[1].args[0]))
+        self.assertTrue(digest.llm_used)
+        self.assertEqual(digest.llm_error, "")
+
     def test_ollama_backend_does_not_call_codebuddy(self) -> None:
         settings = settings_for(
             dashscope_api_key="sk-test",
@@ -266,7 +435,9 @@ class SummarizerTest(unittest.TestCase):
             llm_max_retries=0,
             llm_retry_backoff=0.0,
         )
-        with mock.patch("qq_digest.run_codebuddy") as codebuddy:
+        with mock.patch(
+            "noticehub.summarizer._local_refine_target", return_value=None
+        ), mock.patch("qq_digest.run_codebuddy") as codebuddy:
             build_digest(settings, [record("m1", "请各班班长今天18:00前提交材料")], now=NOW)
         codebuddy.assert_not_called()
 

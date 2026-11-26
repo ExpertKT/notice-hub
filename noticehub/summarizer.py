@@ -12,9 +12,14 @@ from __future__ import annotations
 
 import datetime as dt
 import html as html_module
+import json
 import logging
 import re
+import time
+import urllib.parse
+import urllib.request
 from dataclasses import dataclass, field
+from types import SimpleNamespace
 from typing import Any, Iterable, Mapping, Sequence
 
 import qq_digest
@@ -529,6 +534,54 @@ def _order_key(item: Mapping[str, Any]) -> tuple:
     )
 
 
+LOCAL_FALLBACK_ENDPOINT = "http://127.0.0.1:11434/v1/chat/completions"
+# 实测（2026-11-26，本机 qwen3.5:9b，6 条）：冷启动 11.5s、热态 5.96s、热态首字 0.09s。
+# 云端失败后最多再等这么久；剩余不足一次热态全量（LOCAL_MIN_SECONDS）就不试。
+LOCAL_FALLBACK_SECONDS = 20.0
+LOCAL_MIN_SECONDS = 6.0
+
+
+def _local_endpoint(settings: Any) -> str:
+    """本机模型端点：配置里本来就指回环就沿用，否则用默认本机地址。"""
+    endpoint = str(getattr(settings, "dashscope_endpoint", "") or "")
+    host = urllib.parse.urlsplit(endpoint).hostname or ""
+    if host in {"127.0.0.1", "localhost", "::1"}:
+        return endpoint
+    return LOCAL_FALLBACK_ENDPOINT
+
+
+def _local_refine_target(settings: Any) -> tuple[str, str] | None:
+    """本机模型可用且**已经热着**才返回 (endpoint, model)。
+
+    只看 `/api/ps`（已加载的模型），不触发任何加载：冷加载 11.5s 会直接顶到推送路径上。
+    模型名复用 `group_suggest._local_model`（带 TTL 缓存、优先 qwen3.5:9b）。
+    """
+    from . import group_suggest  # 延迟导入，避开 summarizer↔group_suggest 环
+
+    endpoint = _local_endpoint(settings)
+    probe = SimpleNamespace(
+        dashscope_endpoint=endpoint,
+        dashscope_model=str(getattr(settings, "dashscope_model", "") or ""),
+        llm_timeout=getattr(settings, "llm_timeout", 60),
+    )
+    model = group_suggest._local_model(probe)
+    if not model:
+        return None
+    try:
+        url = endpoint.split("/v1/", 1)[0].rstrip("/") + "/api/ps"
+        with urllib.request.urlopen(urllib.request.Request(url, method="GET"), timeout=2) as response:
+            loaded = [
+                str(item.get("name") or item.get("model") or "")
+                for item in json.loads(response.read().decode()).get("models", [])
+                if isinstance(item, dict)
+            ]
+    except Exception:
+        return None
+    if not any(name.split(":")[0] == model.split(":")[0] for name in loaded):
+        return None
+    return endpoint, model
+
+
 def _refine_with_model(
     items: list[dict[str, Any]],
     settings: Any,
@@ -546,6 +599,7 @@ def _refine_with_model(
         # 配置缺失不是可重试故障：重试也变不出密钥，只会把消息一直推迟。
         return items, False, "未配置 DASHSCOPE_API_KEY", False
 
+    started = time.monotonic()
     try:
         refined = qq_digest.refine_with_dashscope(
             items,
@@ -558,8 +612,60 @@ def _refine_with_model(
             backend=backend,
         )
     except RuntimeError as error:
-        LOGGER.warning("LLM 精炼失败，回退本地规则：%s", error)
-        return items, False, str(error), bool(llm_should_retry(error))
+        return _local_fallback(items, settings, started, error)
+    return list(refined), True, "", False
+
+
+def _local_fallback(
+    items: list[dict[str, Any]],
+    settings: Any,
+    started: float,
+    cloud_error: Exception,
+) -> tuple[list[dict[str, Any]], bool, str, bool]:
+    """云端失败后先试本机模型，再掉本地规则。
+
+    只有「本机已热」且「剩余预算够」才试——推送同步段里不能把 3 秒降级换成 20 秒卡住。
+    返回四元组语义与 `_refine_with_model` 一致；走了哪条路都留一行日志。
+    """
+    target = _local_refine_target(settings)
+    if target is None:
+        LOGGER.warning("LLM 精炼失败，回退本地规则（本机模型未热）：%s", cloud_error)
+        return items, False, str(cloud_error), bool(llm_should_retry(cloud_error))
+    remaining = LOCAL_FALLBACK_SECONDS - (time.monotonic() - started)
+    if remaining < LOCAL_MIN_SECONDS:
+        LOGGER.warning(
+            "LLM 精炼失败，回退本地规则（预算不足，剩 %.1fs < %.1fs）：%s",
+            remaining,
+            LOCAL_MIN_SECONDS,
+            cloud_error,
+        )
+        return items, False, str(cloud_error), bool(llm_should_retry(cloud_error))
+    endpoint, model = target
+    try:
+        refined = qq_digest.refine_with_dashscope(
+            items,
+            "",
+            model,
+            endpoint,
+            int(remaining),
+            retries=0,
+            backoff=0.0,
+            backend="ollama",
+        )
+    except RuntimeError as error:
+        LOGGER.warning("本机模型兜底也失败，回退本地规则：%s（云端：%s）", error, cloud_error)
+        return (
+            items,
+            False,
+            "%s；本机兜底失败：%s" % (cloud_error, error),
+            bool(llm_should_retry(error)),
+        )
+    LOGGER.warning(
+        "云端精炼失败，已用本机 %s 兜底（%.1fs）：%s",
+        model,
+        time.monotonic() - started,
+        cloud_error,
+    )
     return list(refined), True, "", False
 
 
