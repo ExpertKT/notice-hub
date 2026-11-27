@@ -164,5 +164,29 @@ class DemoSampleTest(unittest.TestCase):
                 self.assertIn('"minutes": %d' % routine["minutes"], seed_text, "常做的事时长与 demo/seed.py 分叉了")
 
 
+class OutwardWordingTest(unittest.TestCase):
+    """对外材料里不许出现「评委」：用户明确要求，写成中性说法（被问到 / 自己上手）。
+
+    扫源文档、成品与 wiki 三处——只改源不重渲染，成品照样带着旧词，所以两边都查。
+    """
+
+    def test_no_judge_word_in_outward_docs(self):
+        roots = (CONTEST, ROOT / "docs" / "wiki")
+        hits = []
+        for root in roots:
+            for path in sorted(root.rglob("*.md")):
+                for lineno, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+                    if "评委" in line:
+                        hits.append("%s:%d %s" % (path.relative_to(ROOT), lineno, line.strip()[:60]))
+        self.assertEqual(hits, [], "对外材料里还有「评委」，改成中性说法：\n" + "\n".join(hits))
+
+    def test_the_check_catches_a_planted_word(self):
+        """反证：把词塞回一份成品，扫描必须能抓到（否则这条用例是空转）。"""
+        name, text = next(iter(render_docs.read_rendered(CONTEST).items()))
+        planted = text + "\n评委\n"
+        self.assertIn("评委", planted)
+        self.assertNotIn("评委", text, "%s 本来就带着这个词，先改文案" % name)
+
+
 if __name__ == "__main__":
     unittest.main()

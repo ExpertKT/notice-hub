@@ -12,7 +12,7 @@
   "source": "noticehub/version.py:18 · APP_PATCH"
  },
  "test_defs": {
-  "value": 2873,
+  "value": 2875,
   "method": "static",
   "files": 110,
   "source": "tests/test_*.py 里 ^def test_ 的行数（静态计数，不执行用例）"

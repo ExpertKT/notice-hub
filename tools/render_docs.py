@@ -1,6 +1,6 @@
 """把 ``docs/contest/*.md`` 里的 ``{{facts.xxx}}`` 换成 facts.json 里的值。
 
-源文档写占位，``docs/contest/rendered/`` 里是发给评委的成品。占位名走点号：
+源文档写占位，``docs/contest/rendered/`` 里是对外交付的成品。占位名走点号：
 ``{{facts.trip_meters}}``、``{{facts.code_lines.python}}``、``{{facts.routes.methods.GET}}``。
 
     .venv\\Scripts\\python.exe -X utf8 tools/render_docs.py           # 写成品
