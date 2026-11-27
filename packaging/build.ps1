@@ -82,11 +82,12 @@ foreach ($item in @('LICENSE')) {
 # 包里就不带某次手跑留下的残留快照。
 $demoLauncher = Join-Path $root 'demo\启动演示-安装版.cmd'
 if (-not (Test-Path -LiteralPath $demoLauncher)) { throw "Missing demo launcher: $demoLauncher" }
-Copy-Item -LiteralPath $demoLauncher -Destination (Join-Path $appRoot '启动演示.cmd') -Force
+Copy-Item -LiteralPath $demoLauncher -Destination (Join-Path $appRoot '0-开始演示（双击这个）.cmd') -Force
 $demoGuide = Join-Path $root 'demo\演示先看.txt'
-if (Test-Path -LiteralPath $demoGuide) { Copy-Item -LiteralPath $demoGuide -Destination (Join-Path $appRoot '演示先看.txt') -Force }
+if (-not (Test-Path -LiteralPath $demoGuide)) { throw "Missing demo guide: $demoGuide" }
+Copy-Item -LiteralPath $demoGuide -Destination (Join-Path $appRoot '00-演示先看.txt') -Force
 # 模型钥匙（demo\llm.key）不进包：交出去的是演示包，不是谁的私人 key，
-# 要用真对话的人自己把 key 放到解压后的 启动演示.cmd 同目录。
+# 要用真对话的人自己把 key 放到解压后的 0-开始演示（双击这个）.cmd 同目录。
 # 底图钥匙（demo\map.keys）是唯一例外，用户 2026-11-19 拍板随包交付：评审机器上
 # 没有高德/百度的 key，不随包带走这两档就永远灰着。只带底图 key，模型 key 仍不进包，
 # 下面的凭据检查继续拦 llm.key 与 .env。

@@ -18,7 +18,7 @@ self.addEventListener('install', event => {
 });
 self.addEventListener('activate', event => {
   event.waitUntil(caches.keys().then(names => Promise.all(names
-    .filter(name => name !== CACHE)
+    .filter(name => name !== CACHE && name.startsWith(CACHE.slice(0, -SHELL_VERSION.length)))
     .map(name => caches.delete(name)))).then(() => self.clients.claim()));
 });
 self.addEventListener('fetch', event => {

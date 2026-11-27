@@ -3,23 +3,34 @@ import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
 import test from 'node:test';
 const source = name => readFileSync(new URL('../noticehub/web_static/' + name, import.meta.url), 'utf8');
+// 从 page.html 里截一段函数出来单测。锚点找不到就当场报错：indexOf 返回 -1 时 slice 会把
+// 整份 HTML 交给 vm，报出来的却是「Unexpected token '<'」，看不出是哪个函数改了名。
+function section(text, from, to) {
+  const start = text.indexOf(from);
+  assert.notEqual(start, -1, 'page.html 里找不到锚点：' + from);
+  const end = text.indexOf(to, start + from.length);
+  assert.notEqual(end, -1, 'page.html 里找不到结束锚点：' + to);
+  return text.slice(start, end);
+}
 
 test('shell is network first; API, mutations and unknown assets never enter cache', async () => {
   const events = {}, saved = new Map(), writes = [], opened = [];
   let offline = false, reply = new Response('fresh');
   const cache = { addAll: async urls => { assert(urls.includes('/js/three.module.min.js')); },
     put: async (key, value) => { writes.push(key); saved.set(key, value); }, match: async key => saved.get(key) };
-  const deleted = [];
+  const deleted = [], cacheNames = ['foreign-cache', 'other-app-cache', 'noticehub-pwa-shell-v6', 'noticehub-pwa-shell-v7', 'noticehub-pwa-shell-v8'];
   const context = { URL, caches: { open: async name => { opened.push(name); return cache; },
-    keys: async () => ['foreign-cache', 'noticehub-pwa-shell-v6', 'noticehub-pwa-shell-v7'], delete: async key => { deleted.push(key); } },
+    keys: async () => [...cacheNames], delete: async key => { deleted.push(key); cacheNames.splice(cacheNames.indexOf(key), 1); } },
     fetch: async () => { if (offline) throw Error('offline'); return reply.clone(); },
     self: { location: { origin: 'https://test.local' }, clients: { claim() {} }, skipWaiting() {}, addEventListener: (name, fn) => { events[name] = fn; } } };
   vm.runInNewContext(source('js/sw.js'), context);
   for (const name of ['install', 'activate']) { let done; events[name]({ waitUntil: promise => { done = promise; } }); await done; }
   // 「开着哪个缓存」和「留下哪个缓存」都得真断言：只写在失败文案里的版本号，把生产代码停在 v4 也照样绿。
   assert.deepEqual(opened, ['noticehub-pwa-shell-v8'], 'install 开的不是当前版本的缓存');
-  assert.deepEqual(deleted.sort(), ['foreign-cache', 'noticehub-pwa-shell-v6', 'noticehub-pwa-shell-v7'],
-    'activate 只清旧版本，当前版本的缓存要留着');
+  assert.deepEqual(deleted.sort(), ['noticehub-pwa-shell-v6', 'noticehub-pwa-shell-v7'],
+    'activate 只清当前应用的旧版本缓存');
+  assert.deepEqual(cacheNames.sort(), ['foreign-cache', 'noticehub-pwa-shell-v8', 'other-app-cache'],
+    'activate 必须保留当前版本与其他应用的缓存');
   async function request(path, method = 'GET') {
     let result;
     events.fetch({ request: { url: 'https://test.local' + path, method }, respondWith: promise => { result = promise; } });
@@ -143,8 +154,10 @@ test('assistant replies preserve lines and bold text safely; user text and saved
   const document = { createElement: tag => new Node(tag), createTextNode: value => { const node = new Node('#text'); node.textContent = value; return node; }, getElementById: () => log };
   // agentLine 收尾会顺手收示例提问，这里量的是行怎么画，示例区不参与。
   const context = { document, MutationObserver: class { observe() {} }, agentSamplesSync() {},
+    keepAgentLogPinned() {}, agentMoreSync() {},
     localStorage: { setItem: (key, value) => storage.set(key, value) } };
-  vm.runInNewContext(page.slice(page.indexOf('function agentReplyText('), page.indexOf('function paintAgentHistory(')), context);
+  vm.runInNewContext(section(page, 'function agentReplyText(', '// 回复是分几步画上去的')
+    + section(page, 'function rememberAgentLog(', '// 顶上那颗「看更早的」'), context);
   const raw = '1166 米\n**第一趟（15:40）：**\n1. **立德楼512** <img src=x onerror=alert(1)>\n2. 图书馆';
   const make = kind => { context.agentLine(kind, raw); const node = log.children.at(-1); node.classList = { contains: name => name === 'agent-line-user' && kind === 'user' }; return node; };
   // agentLine persists immediately, so the mock supplies classList before appending.
@@ -174,9 +187,9 @@ test('chat waits five minutes; elapsed wording advances and stops when the reply
   log.addEventListener = () => {};
   log.style = {};
   const context = { Date: { now: () => now }, document: { getElementById: () => log, createElement: () => new Node() },
-    MutationObserver: class { observe() {} },
+    MutationObserver: class { observe() {} }, keepAgentLogPinned() {}, agentStampLine() {},
     window: { setTimeout: fn => { next = fn; return 1; }, clearTimeout: () => { cleared++; } }, agentReplyText() {}, rememberAgentLog() {} };
-  vm.runInNewContext(page.slice(page.indexOf('function keepAgentLogPinned('), page.indexOf('var agentPending =')), context);
+  vm.runInNewContext(section(page, 'function agentWait(', 'var agentPending ='), context);
   const waiting = context.agentWait(), label = waiting.children[0];
   assert.equal(label.textContent, '思考中 · 0 秒');
   now = 12000; next(); assert.equal(label.textContent, '思考中 · 12 秒');
@@ -195,14 +208,14 @@ test('chat waits five minutes; elapsed wording advances and stops when the reply
 // 读者得自己往下拨。这条锁住跟着长高贴底，以及「读者往上翻过就不抢位置」。
 test('the reply log follows content that grows after the last scroll, unless the reader scrolled up', () => {
   const page = source('page.html');
-  const body = page.slice(page.indexOf('function keepAgentLogPinned('), page.indexOf('function paintAgentHistory('));
-  const log = { scrollHeight: 400, clientHeight: 100, scrollTop: 300, style: {}, addEventListener(name, fn) { this['on_' + name] = fn; } };
+  const log = { scrollHeight: 400, clientHeight: 100, scrollTop: 300, style: {}, dataset: {}, addEventListener(name, fn) { this['on_' + name] = fn; } };
   let grew = null, frame = null, listening = 0;
   const context = {
     MutationObserver: class { constructor(fn) { grew = fn; } observe() { listening++; } },
-    requestAnimationFrame: fn => { frame = fn; }
+    requestAnimationFrame: fn => { frame = fn; },
+    syncAgentLogScrollbar() {}
   };
-  vm.runInNewContext(body, context);
+  vm.runInNewContext(section(page, 'function keepAgentLogPinned(', '// 自己画的那条滚动条'), context);
   context.keepAgentLogPinned(log);
   assert.equal(listening, 1);
   // html 上那句 scroll-behavior:smooth 会继承下来，记录区必须是 instant，否则每贴一次底都是一段动画

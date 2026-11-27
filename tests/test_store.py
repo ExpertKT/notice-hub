@@ -444,6 +444,100 @@ class StoreTest(TestCase):
         self.assertEqual(3, len(self.store.list_tasks(limit=None)))
         self.assertEqual(3, len(self.store.list_tasks()))
 
+    def test_list_tasks_batch_reads_match_single_row_reads(self):
+        """列表批取要和逐条 get_task 逐字段等价，三个补查的边界值都要对上。
+
+        candidate_detail 取最新一条候选事件；source_text 回落到正文，查不到是 None；
+        duplicate_summary 只认活着的那条，指向已删任务时为空串。
+        """
+        self.insert_msg("m-full", "群通知正文", source_text="原文完整内容")
+        self.assertFalse(self.insert_msg("m-full", "重复投递", source_text="不该覆盖"))
+        self.insert_msg("m-content", "只有正文没有原文")
+        full_id = self.task("m-full", "有原文的任务")
+        content_id = self.task("m-content", "只有正文的任务")
+        missing_id = self.task("m-missing", "原文已不在")
+        plain_id = self.task("t-plain", "无来源记录")
+        candidate_id = self.task("t-cand", "候选任务", status="candidate", confidence=0.42)
+        copy_id = self.task("t-copy", "重复通知")
+        dangling_id = self.task("t-dangling", "指向已删除任务")
+
+        raw = sqlite3.connect(self.store.path)
+        try:
+            raw.execute("UPDATE tasks SET duplicate_of = ? WHERE id = ?", (full_id, copy_id))
+            raw.execute("UPDATE tasks SET duplicate_of = ? WHERE id = ?", (999999, dangling_id))
+            raw.execute(
+                "INSERT INTO task_events (task_id, event, detail, created_at)"
+                " VALUES (?, 'candidate_detected', ?, ?)",
+                (candidate_id, '{"reason": "第二次识别"}', "2026-10-01 09:00:00"),
+            )
+            raw.commit()
+        finally:
+            raw.close()
+
+        batch = {item["id"]: item for item in self.store.list_tasks(limit=None)}
+        self.assertEqual(
+            sorted([full_id, content_id, missing_id, plain_id, candidate_id, copy_id, dangling_id]),
+            sorted(batch),
+        )
+        for task_id, item in batch.items():
+            self.assertEqual(self.store.get_task(task_id), item)
+
+        self.assertEqual("", batch[plain_id]["candidate_detail"])
+        self.assertIn("第二次识别", batch[candidate_id]["candidate_detail"])
+        self.assertEqual("原文完整内容", batch[full_id]["source_text"])
+        self.assertEqual("只有正文没有原文", batch[content_id]["source_text"])
+        self.assertIsNone(batch[missing_id]["source_text"])
+        self.assertIsNone(batch[plain_id]["source_text"])
+        self.assertEqual("有原文的任务", batch[copy_id]["duplicate_summary"])
+        self.assertEqual("", batch[dangling_id]["duplicate_summary"])
+        self.assertEqual("", batch[plain_id]["duplicate_summary"])
+
+    def test_list_tasks_statements_stay_flat_as_rows_grow(self):
+        """批取的意义就在这里：SQL 条数不随行数增长，别退回逐行补查。"""
+        original = sqlite3.connect
+
+        def traced_connect(*args, **kwargs):
+            connection = original(*args, **kwargs)
+            connection.set_trace_callback(seen.append)
+            return connection
+
+        def statements(count):
+            store = Store(self.root / ("trace-%d.sqlite3" % count))
+            for index in range(count):
+                store.upsert_task(
+                    task_key="trace-%d" % index,
+                    summary="任务%d" % index,
+                    status="candidate",
+                    confidence=0.5,
+                )
+            seen.clear()
+            with mock.patch.object(sqlite3, "connect", traced_connect):
+                self.assertEqual(count, len(store.list_tasks(limit=None)))
+            return len(seen)
+
+        seen: list[str] = []
+        small = statements(3)
+        large = statements(40)
+        self.assertGreater(small, 0)
+        self.assertEqual(small, large)
+
+    def test_list_tasks_filters_keep_order_and_counts(self):
+        """statuses / include_done / limit 的语义不变：有截止日的在前（截止日升序），重要度降序兜底。"""
+        self.task("t-empty", "无截止日", importance=5)
+        self.task("t-late", "晚截止", importance=3, deadline="2026-12-01 00:00:00")
+        self.task("t-soon-low", "早截止低重要", importance=4, deadline="2026-11-30 00:00:00")
+        done_id = self.task("t-done", "已办完成", importance=5, deadline="2026-11-30 00:00:00")
+        self.assertTrue(self.store.apply_task_action(done_id, "done"))
+
+        def keys(**kwargs):
+            return [item["task_key"] for item in self.store.list_tasks(**kwargs)]
+
+        self.assertEqual(["t-done", "t-soon-low", "t-late", "t-empty"], keys())
+        self.assertEqual(["t-soon-low", "t-late", "t-empty"], keys(include_done=False))
+        self.assertEqual(["t-done"], keys(statuses=("done",)))
+        self.assertEqual(["t-done", "t-soon-low"], keys(limit=2))
+        self.assertEqual(4, len(self.store.list_tasks(limit=None)))
+
     def test_task_actions_and_event_metrics(self):
         task_id = self.store.upsert_task(**dict(
             task_key="candidate-1",

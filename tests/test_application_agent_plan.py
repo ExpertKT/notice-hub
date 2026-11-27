@@ -891,6 +891,38 @@ class HereByCoordinatesTest(unittest.TestCase):
             saved = save_here(SimpleNamespace(data_dir=Path(tmp)), {"place": "第一餐厅"})
         self.assertEqual((saved["here"]["place_id"], saved["here"]["name"]), ("canteen1", "第一餐厅"))
 
+    def test_named_place_reaches_the_page_with_coordinates(self) -> None:
+        """认楼名只存编号和名字，页面那颗「我在哪」的针要 x/y 才画得出来。
+
+        用户实测那一轮：选完「图书馆」，服务端说标上了，地图上却一直没有针——
+        plan.here 少了两个坐标数，前端算不出屏幕位置就把它藏了。
+        """
+        geo = json.loads(
+            (Path(__file__).resolve().parent.parent / "noticehub" / "web_static" / "js" / "campus-geo.json")
+            .read_text(encoding="utf-8"))
+        library_px = geo["pois"]["library"]["px"]
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = SimpleNamespace(data_dir=Path(tmp))
+            save_here(settings, {"place": "图书馆"})
+            plan = today_plan(_Store([]), settings)
+        here = plan["here"]
+        self.assertIsNotNone(here)
+        for axis, expected in zip(("x", "y"), library_px):
+            self.assertIn(axis, here, "缺 %s 地图就画不出起点针" % axis)
+            self.assertAlmostEqual(here[axis], float(expected), places=3)
+
+    def test_dropped_point_keeps_its_own_spot_not_the_building_centre(self) -> None:
+        """拖到楼旁边 15 米：吸附只是认楼，落点仍是拖到的那一点，不许被楼心覆盖。"""
+        offset = 15.0 / self.MPP
+        dropped_x = self.LIBRARY_PX[0] + offset
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = SimpleNamespace(data_dir=Path(tmp))
+            save_here(settings, {"x": dropped_x, "y": self.LIBRARY_PX[1]})
+            plan = today_plan(_Store([]), settings)
+        self.assertEqual(plan["here"]["id"], "library")
+        self.assertAlmostEqual(plan["here"]["x"], dropped_x, places=1)
+        self.assertNotAlmostEqual(plan["here"]["x"], float(self.LIBRARY_PX[0]), places=1)
+
     def test_string_xy_is_rejected(self) -> None:
         """x/y 传字符串（不是地图上取到的数字）要被拒，报错点明要重新取位置。"""
         with tempfile.TemporaryDirectory() as tmp:

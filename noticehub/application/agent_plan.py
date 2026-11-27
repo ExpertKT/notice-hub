@@ -186,9 +186,19 @@ def today_plan(
         now=now,
         day_start=day_start or DAY_START,
     )
-    if here is not None and not str(here.get("at") or "").startswith(now.date().isoformat()):
-        # 起点不是那天标的、是沿用最近一次：说出来，别装成那天标的就是了。
-        here["borrowed_from"] = str(here.get("at") or "")[:10]
+    if here is not None:
+        # 认楼名存下来的只有编号和名字（老记法没有 x/y），地图那颗「我在哪」的针要坐标才画得出来。
+        # 排程用的起点已经从地点表取回完整那条，这里把同一份坐标补给页面，别让针因为缺两个数就藏着。
+        # 拖出来的自由位置不在表里，它自己带的落点坐标不能被楼心覆盖。
+        origin = _here_origin(pois, here)
+        if origin is not None and ("x" not in here or "y" not in here):
+            for axis in ("x", "y"):
+                value = origin.get(axis)
+                if isinstance(value, (int, float)) and not isinstance(value, bool):
+                    here[axis] = float(value)
+        if not str(here.get("at") or "").startswith(now.date().isoformat()):
+            # 起点不是那天标的、是沿用最近一次：说出来，别装成那天标的就是了。
+            here["borrowed_from"] = str(here.get("at") or "")[:10]
     plan["here"] = here
     if order_warning:
         plan["warnings"].insert(0, order_warning + (

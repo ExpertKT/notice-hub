@@ -1164,10 +1164,9 @@ class Store:
             list(fields.values()) + [_as_int(task_id)],
         )
 
-    def _task_row(self, connection: sqlite3.Connection, row: sqlite3.Row) -> dict[str, Any]:
+    @staticmethod
+    def _task_base(row: sqlite3.Row) -> dict[str, Any]:
         data = dict(row)
-        task_id = _as_int(data.get("id"))
-        key = str(data.get("task_key") or "")
         data["groups"] = _json_list(data.get("groups"))
         data["details"] = _json_list(data.get("details"))
         data["condition"] = data.pop("condition_text", "")
@@ -1178,10 +1177,68 @@ class Store:
         data["importance"] = _as_int(data.get("importance"), 3)
         data["digest_id"] = _as_int(data.get("digest_id"))
         data["confidence"] = _as_float(data.get("confidence"))
+        return data
+
+    def _task_row(self, connection: sqlite3.Connection, row: sqlite3.Row) -> dict[str, Any]:
+        data = self._task_base(row)
+        task_id = _as_int(data.get("id"))
+        key = str(data.get("task_key") or "")
         data["candidate_detail"] = self._candidate_detail(connection, task_id)
         data["source_text"] = self._task_source_text(connection, key)
         data["duplicate_summary"] = self._duplicate_summary(connection, data["duplicate_of"])
         return data
+
+    @staticmethod
+    def _task_rows(
+        connection: sqlite3.Connection, rows: Sequence[sqlite3.Row]
+    ) -> list[dict[str, Any]]:
+        items = [Store._task_base(row) for row in rows]
+        if not items:
+            return []
+        ids = [_as_int(item.get("id")) for item in items]
+        details: dict[int, str] = {}
+        sources: dict[str, str] = {}
+        duplicates: dict[int, str] = {}
+        for start in range(0, len(ids), 900):
+            batch_ids = ids[start : start + 900]
+            marks = ", ".join("?" for _ in batch_ids)
+            for row in connection.execute(
+                "SELECT task_id, detail FROM task_events"
+                " WHERE event = 'candidate_detected' AND task_id IN (%s)"
+                " ORDER BY id DESC" % marks,
+                batch_ids,
+            ).fetchall():
+                details.setdefault(_as_int(row["task_id"]), str(row["detail"] or ""))
+        keys = [str(item.get("task_key") or "") for item in items]
+        for start in range(0, len(keys), 900):
+            batch_keys = [key for key in keys[start : start + 900] if key]
+            if not batch_keys:
+                continue
+            marks = ", ".join("?" for _ in batch_keys)
+            for row in connection.execute(
+                "SELECT msg_id, source_text, content FROM messages WHERE msg_id IN (%s)" % marks,
+                batch_keys,
+            ).fetchall():
+                sources[str(row["msg_id"])] = str(row["source_text"] or row["content"] or "")
+        duplicate_ids = [
+            _as_int(item.get("duplicate_of"))
+            for item in items
+            if _as_int(item.get("duplicate_of"))
+        ]
+        for start in range(0, len(duplicate_ids), 900):
+            batch_ids = duplicate_ids[start : start + 900]
+            marks = ", ".join("?" for _ in batch_ids)
+            for row in connection.execute(
+                "SELECT id, summary FROM tasks WHERE id IN (%s)" % marks,
+                batch_ids,
+            ).fetchall():
+                duplicates[_as_int(row["id"])] = str(row["summary"] or "")
+        for item, task_id, key in zip(items, ids, keys):
+            item["candidate_detail"] = details.get(task_id, "")
+            item["source_text"] = sources.get(key) if key else None
+            duplicate_id = _as_int(item["duplicate_of"])
+            item["duplicate_summary"] = duplicates.get(duplicate_id, "") if duplicate_id else ""
+        return items
 
     @staticmethod
     def _candidate_detail(connection: sqlite3.Connection, task_id: int) -> str:
@@ -1247,7 +1304,7 @@ class Store:
         params.append(-1 if limit is None else _as_int(limit))
         with self._connect() as connection:
             rows = connection.execute(sql, params).fetchall()
-            return [self._task_row(connection, row) for row in rows]
+            return self._task_rows(connection, rows)
 
     def list_open_tasks(self, *, limit: int = 800) -> list[dict[str, Any]]:
         return self.list_tasks(statuses=("open",), limit=limit)

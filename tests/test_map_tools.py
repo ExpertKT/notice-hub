@@ -53,10 +53,14 @@ class MapToolsTest(unittest.TestCase):
 
     def shot(self, page, name):
         output = os.environ.get("NH_MAP_SHOTS")
-        if output:
-            folder = Path(output)
-            folder.mkdir(parents=True, exist_ok=True)
-            page.screenshot(path=str(folder / (name + ".png")))
+        if not output:
+            return
+        # 启动遮罩 nh-intro 要等 1400ms 延迟 + 350ms 淡出才被摘掉（page.html 的 lift）。
+        # 不等就拍，交出去的是 logo 屏：controls/2d/demo 十二张曾全是 6.9–9.7KB 的空图。
+        page.wait_for_function("!document.querySelector('#nh-intro')")
+        folder = Path(output)
+        folder.mkdir(parents=True, exist_ok=True)
+        page.screenshot(path=str(folder / (name + ".png")))
 
     def test_views_cursor_lens_and_persistence(self):
         with sync_playwright() as pw:
@@ -106,8 +110,17 @@ class MapToolsTest(unittest.TestCase):
                         self.assertFalse(page.locator('#map-channels').is_visible())
                         page.locator('[data-map-view="3d"]').click()
                         page.wait_for_function("document.querySelector('#trip-map').dataset.map3d === '1'")
+                        # 针只认起点：没标过「我在哪」就不画（免得停在图正中冒充我在这儿）。
+                        # 准星按钮 11-24 删掉后，选楼是唯一入口；选项等 plan.pois 到了才有。
+                        page.locator('#map-here-select option[value="place:图书馆"]').wait_for(state='attached')
+                        page.select_option('#map-here-select', 'place:图书馆')
                         marker = page.locator('.map-here-marker')
                         marker.wait_for(state='visible')
+                        # 启动画面淡出（nh-intro-out，1400ms 延迟 + 350ms）和地图入场 rail-in 都带 transform，
+                        # 跑到一半时 getBoundingClientRect 会差几万分之一个像素。等它们收工再量尺寸，
+                        # 量的才是稳定态的 44×44，不是动画中间帧。
+                        page.wait_for_function("!document.querySelector('#nh-intro')")
+                        page.wait_for_function("document.getAnimations().every(a => a.playState !== 'running')")
                         box = marker.bounding_box()
                         self.assertGreaterEqual(box['width'], 44)
                         self.assertGreaterEqual(box['height'], 44)
@@ -115,9 +128,12 @@ class MapToolsTest(unittest.TestCase):
                         page.mouse.move(box['x'] + 22, box['y'] + 22)
                         page.mouse.down()
                         page.mouse.move(box['x'] + 47, box['y'] + 35, steps=5)
-                        self.assertTrue(page.locator('.map-cursor-lens.is-visible').is_visible())
-                        self.assertGreater(page.locator('.map-cursor-lens svg polyline').count(), 10)
+                        lens = page.locator('.map-cursor-lens.is-visible')
+                        # 放大镜是 180ms 淡入；opacity 还在 0 的时候 Playwright 判它不可见。
+                        # 先等淡入走完再看可见性，断言的仍是「拖起来就有放大镜」这件事。
                         page.wait_for_function("getComputedStyle(document.querySelector('.map-cursor-lens')).opacity === '1'")
+                        self.assertTrue(lens.is_visible())
+                        self.assertGreater(page.locator('.map-cursor-lens svg polyline').count(), 10)
                         self.assertEqual('2D · 2×', page.locator('.map-lens-scale').inner_text())
                         self.assertEqual('solid', page.locator('.map-cursor-lens').evaluate("el=>getComputedStyle(el,'::after').borderTopStyle"))
                         self.assertEqual(camera, page.locator('.map3d-label').first.get_attribute('style'))
@@ -243,6 +259,9 @@ class MapToolsTest(unittest.TestCase):
                 page.wait_for_function("document.querySelector('#trip-map').dataset.map3d === '1'")
                 page.evaluate('document.fonts.ready')
                 self.assertEqual(0, page.locator('.map-cursor-tool').count(), '起点只留一条路：别再有第二颗画准星的按钮')
+                # 3D（WebGL）这条路以前直接 return，没填「我在…」的选项，下拉是空的：
+                # 手机默认就是 3D，等于标不了起点。这条断言把那个洞钉住。
+                page.locator('#map-here-select option[value="place:图书馆"]').wait_for(state='attached')
                 # 选一栋楼当起点：选了针就得自己出现在图上，不用另外把它叫出来。
                 page.select_option('#map-here-select', 'place:图书馆')
                 marker = page.locator('.map-here-marker')
@@ -311,8 +330,10 @@ class MapToolsTest(unittest.TestCase):
                 self.assertNotEqual('1', page.locator('#trip-map').get_attribute('data-map3d'))
                 page.locator('[data-map-view="2d"]').click()
                 page.locator('[data-map-view="2d"]').press('Escape')
+                page.locator('#map-here-select option[value="place:图书馆"]').wait_for(state='attached')
                 page.select_option('#map-here-select', 'place:图书馆')
                 marker = page.locator('.map-here-marker')
+                marker.wait_for(state='visible')
                 self.assertTrue(marker.is_visible())
                 box = marker.bounding_box()
                 x, y = box['x'] + 22, box['y'] + 22
@@ -422,18 +443,28 @@ class MapToolsTest(unittest.TestCase):
                 page = context.new_page()
                 open_authed_page(context, page, self.base, 'map-probe')
                 page.wait_for_function("document.querySelector('#trip-map').dataset.map3d === '1'")
+                # 拖动/键盘挪起点都得先有起点：针只认 plan.here，没标过就是 hidden。
+                # 「我在…」的选项是 plan.pois 到了才填（trip.js:1682 fillHere），所以等选项在再选。
+                page.locator('#map-here-select option[value="place:图书馆"]').wait_for(state='attached')
+                page.select_option('#map-here-select', 'place:图书馆')
+                page.locator('.map-here-marker').wait_for(state='visible')
                 self.assertEqual(0, page.locator('.map-here-marker').evaluate('(m)=>m.getAnimations().length'))
+                # 选楼这一步本来就要存一次起点：拿它当基线，后面两条断言问的是
+                # 「取消的拖动 / 失败的键盘挪动有没有偷偷再存一次」，不是「有没有存过」。
+                saved = self.data / 'campus_here.json'
+                self.assertTrue(saved.exists(), '选完楼起点就该落盘')
+                baseline = saved.read_bytes()
                 marker = page.locator('.map-here-marker')
                 marker.dispatch_event('pointerdown', {"pointerId": 42, "button": 0, "clientX": 180, "clientY": 200})
                 marker.dispatch_event('pointermove', {"pointerId": 42, "clientX": 190, "clientY": 210})
                 marker.dispatch_event('pointercancel', {"pointerId": 42})
                 self.assertEqual(0, page.locator('.map-cursor-lens.is-visible').count())
-                self.assertFalse((self.data / 'campus_here.json').exists())
+                self.assertEqual(baseline, saved.read_bytes(), '取消的拖动不许写回起点')
                 page.route('**/api/agent/plan', lambda route: route.fulfill(status=503, content_type='application/json', body='{"ok":false,"error":"probe unavailable"}') if route.request.method == 'POST' else route.continue_())
                 marker.focus()
                 page.keyboard.press('ArrowRight')
                 page.wait_for_function("document.querySelector('#trip-order-note') && document.querySelector('#trip-order-note').textContent.includes('起点没挪过去')")
-                self.assertFalse((self.data / 'campus_here.json').exists())
+                self.assertEqual(baseline, saved.read_bytes(), '存失败时起点留在原地')
                 self.assertTrue(marker.is_visible())
                 context.close()
             finally:

@@ -367,6 +367,9 @@
     host.dataset.mapPlane = '3d';
     if (window.nhMap3d && window.nhMap3d.draw(host, plan)) {
       drawMeta(plan);
+      // 「我在…」的选项以前只由 2D/等距那两条路填（drawPlane / SVG 分支末尾），走 WebGL 这条
+      // 直接 return，下拉就永远是空的——手机默认 3D，等于标不了起点。填在这里，三条路都覆盖。
+      fillHere();
       // map3d 的画是丢进 rAF 的，camera 这一刻还没就位：等一帧再钉针，
       // 之后的转角/缩放由 boot 里挂的 onPaint 跟着挪。
       window.requestAnimationFrame(function () { positionHere(plan); });
