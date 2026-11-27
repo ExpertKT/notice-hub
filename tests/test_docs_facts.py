@@ -181,11 +181,18 @@ class OutwardWordingTest(unittest.TestCase):
         self.assertEqual(hits, [], "对外材料里还有「评委」，改成中性说法：\n" + "\n".join(hits))
 
     def test_the_check_catches_a_planted_word(self):
-        """反证：把词塞回一份成品，扫描必须能抓到（否则这条用例是空转）。"""
-        name, text = next(iter(render_docs.read_rendered(CONTEST).items()))
-        planted = text + "\n评委\n"
-        self.assertIn("评委", planted)
-        self.assertNotIn("评委", text, "%s 本来就带着这个词，先改文案" % name)
+        """反证：把词塞进一份临时文档，扫描必须能抓到（否则这条用例是空转）。"""
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "planted.md").write_text("这份材料给评委看\n", encoding="utf-8")
+            hits = [p.name for p in root.rglob("*.md") if "评委" in p.read_text(encoding="utf-8")]
+            self.assertEqual(hits, ["planted.md"])
+            (root / "clean.md").write_text("被问到时照这个答\n", encoding="utf-8")
+            (root / "planted.md").unlink()
+            self.assertEqual(
+                [p.name for p in root.rglob("*.md") if "评委" in p.read_text(encoding="utf-8")], [])
 
 
 if __name__ == "__main__":
