@@ -18,6 +18,7 @@ from noticehub.application.agent_plan import (
     routine_key,
     routines_payload,
     save_here,
+    save_plan_order,
     save_routines,
     today_plan,
 )
@@ -64,11 +65,15 @@ _SYSTEM = (
     "查已有待办时 calls 用空数组，在 say 里直接回答。"
     "用户说出一件要做的事、对不上已有标题时，必须 create，不要只说记下了。"
     "用户说「加一件常做的事」「记一件常做的事」「存成常做」「每天都做」「以后固定要…」时调用 routine（action=add，title 用用户原话，place 写楼名），不要用 create 冒充：常做事项不是待办，不进待办表，也不显示在列表里。"
-    "name 只能是 act、create、routine、remember、forget、rename、pin、urgent、reschedule、clear_finished、plan_route、poi_near、day_plan、here、set_place。"
+    "name 只能是 act、create、routine、remember、forget、rename、pin、urgent、reschedule、clear_finished、plan_route、poi_near、day_plan、here、set_place、merge_trips。"
     "用户说「记住…」「以后…」「我习惯…」「别忘了我…」时调用 remember（text 写他说的那句事实，kind 用 user）；这是他让我长期记住的事，不是待办，不要用 create。"
     "例句：「记住：周三下午三点组会」→ remember text=周三下午三点组会；「以后别在晚上给我排事」→ remember text=别在晚上给我排事。"
     "只要用户说了要我长期记住的事，这一轮必须至少调用一次 remember；不许只回一句「好的，请说具体事项」或「记住了」而不调工具——那样库里什么都不会有。"
     "用户说「忘掉…」「别记着…」「把那条记忆删了」时调用 forget：带 text 或 id；好几条都像就先把它们列出来问是哪一条，别猜着删。"
+    "别为记而记：只记跨会话还成立、以后真会用到的事——长期偏好、常去的楼、作息、固定的课和会、称呼关系、忌口这类。"
+    "一次性的安排、临时状态、今天的行程、刚建或刚改的待办都不要记：那些在待办表和行程里，记进记忆反而会跟它们打架。"
+    "记之前先看下面那份「已经记着的事」：已经有同义的一条就别再记，也别换个说法再存一遍；同一件事要补细节就整句重记，让旧那条被覆盖。"
+    "用户没让记、也看不出长期价值时不要调用 remember；一轮最多记一条，别把一句话拆成三条记。"
     "用户说自己在哪栋楼时（「我在图书馆」「现在在立德楼」）调用 here，place 写楼名；起点从此按这栋楼算，不用问第二遍。"
     "用户说某件事在哪栋楼时（「第 3 件在三食堂」「那个取快递的放菜鸟驿站」）调用 set_place，带 place（楼名）和 task_id 或 title；地点不进 summary，能不能排进行程靠的是 place。"
     "用户问路线、却没说自己在哪时，先问一句「你现在在哪栋楼」，别拿课表的地点当他在的地方。"
@@ -81,6 +86,7 @@ _SYSTEM = (
     "plan_route 用 points（楼名或 POI 编号数组），可选 start；未填 start 时固定首点起步，不返回起点。"
     "poi_near 用 place（楼名或 POI 编号）和 radius_m（非负米数），返回附近地点及已有未完待办。"
     "要加上附近第三件事时，可先 poi_near 找待办，再 plan_route 比较顺序。"
+    "用户说「把第一趟和第二趟并成一趟」「这两趟合成一趟」「别跑两趟」时调用 merge_trips，trips 写要并的趟号（1 起，数组，如 [1,2]），不写就是前两趟。并完再调一次 day_plan，只用新数回答；没调 merge_trips 就不许说「已合并」，那里是行程表本身，说了改就得真改。"
     f"plan_route 的距离按地图上能走的路算：走登记道路或绕开建筑、水面的可通行路径，只有接不上时才按直线估；poi_near 是直线半径；都是 {WALK_M_PER_MIN:g} 米/分钟，附近不代表不绕路，不保证营业、截止时间或可办理。"
     "工具失败时如实说明并让用户核对参数；这些工具不增改待办。"
     "create 必须带 summary，空 summary 是错误，不许发送；summary 和 deadline 一起给。deadline 用 YYYY-MM-DDTHH:MM；上午没有钟点用 09:00，下午用 15:00，晚上用 20:00，只说某天用 23:59；没有日期就不要填 deadline。"
@@ -108,7 +114,13 @@ _RETRY = (
     "请只回复 JSON。要新增就用 create，summary 必须写、不能为空，deadline 用 YYYY-MM-DDTHH:MM；缺字段就是错。"
     "上午没有钟点用 09:00，下午用 15:00，晚上用 20:00。不要拒绝，不要说记下了。"
 )
-_MISSED = ("只管群", "不在我的待办", "不在待办范围", "记下了", "记下来了", "已记下", "已记录", "帮你记")
+_MISSED = (
+    "只管群", "不在我的待办", "不在待办范围", "记下了", "记下来了", "已记下", "已记录", "帮你记",
+    # 行程口吻和记忆口吻一样，都是「声称改成了」：库里没动就必须顶掉（用户报过
+    # 「已把下午 5 点校园跑加进第一趟行程」，而那一轮一个字节都没写）。
+    # 用动词片段而不是整句：「已把 X 加进…」「把它排进第二趟」这些话壳子太多。
+    "加进", "排进", "排入", "并成一趟", "合并成一趟", "排好了", "行程已更新", "已经排好",
+)
 _PLAN = ("要去", "要见", "记得", "提醒我", "帮我记", "帮我加", "新建", "加一条", "记一下", "记上")
 # 句尾已经收过尾的字符；再接一句时不再补句号，否则就是「？。」。
 _TERMINATORS = "。！？!?…"
@@ -116,7 +128,7 @@ _TERMINATORS = "。！？!?…"
 # day_plan / plan_route / poi_near 是只读查询，它们算出来的答案就是答案，不许被一行 detail 顶掉。
 _WRITE_TOOLS = frozenset({
     "act", "create", "routine", "remember", "forget", "rename", "pin", "urgent", "reschedule",
-    "clear_finished", "set_place",
+    "clear_finished", "set_place", "merge_trips",
 })
 # 「记住这件事」的祈使词：模型没调 remember 时的兜底只用这几个词认，不做语义猜测。
 _REMEMBER_CUES = ("记住", "记一下", "记下来", "记着", "别忘记", "别忘了", "以后", "我习惯")
@@ -830,6 +842,54 @@ def _run_call(
                     result["place"], result["radius_m"], len(result["places"]), len(result["tasks"]),
                 )
             return {"ok": True, "changed": False, "detail": detail, "result": result}
+        if name == "merge_trips":
+            # 「把第一趟和第二趟并成一趟」以前没有对应工具，模型只能回一句「已合并」——
+            # 右边行程表一动不动（用户 11-24 报）。这里真去改手排的趟边界，再把新数读回来。
+            current = today_plan(store, settings)
+            groups = [
+                [str(stop.get("title") or "") for stop in (trip.get("stops") or [])]
+                for trip in (current.get("trips") or [])
+            ]
+            groups = [group for group in groups if group]
+            if len(groups) < 2:
+                return {"ok": False, "changed": False,
+                        "detail": "今天只有 %d 趟，没有两趟可并" % len(groups)}
+            raw = call.get("trips")
+            if raw is None:
+                picked = [1, 2]
+            elif isinstance(raw, (list, tuple)):
+                picked = []
+                for item in raw:
+                    try:
+                        picked.append(int(item))
+                    except (TypeError, ValueError):
+                        return {"ok": False, "changed": False, "detail": "trips 只能是趟号（从 1 数）"}
+            else:
+                return {"ok": False, "changed": False, "detail": "trips 要写成趟号数组，比如 [1,2]"}
+            picked = sorted({index for index in picked if 1 <= index <= len(groups)})
+            if len(picked) < 2:
+                # 趟号对不上就别猜着并：并错了用户还得自己拆回来。
+                return {"ok": False, "changed": False,
+                        "detail": "今天只有 %d 趟，你说的是 %s" % (len(groups), raw)}
+            merged = [title for index in picked for title in groups[index - 1]]
+            rest = [group for index, group in enumerate(groups, start=1) if index not in picked]
+            new_groups = [merged] + rest
+            save_plan_order(settings, {
+                "date": current.get("date") or "",
+                "order": [title for group in new_groups for title in group],
+                "groups": new_groups,
+            })
+            after = today_plan(store, settings)
+            counts = after["counts"]
+            return {
+                "ok": True,
+                "changed": True,
+                "detail": "把第%s趟并成一趟：现在 %s 趟、%s 站、%s 米" % (
+                    "、".join(str(index) for index in picked),
+                    counts["trips"], counts["stops"], counts["distance_m"],
+                ),
+                "result": after,
+            }
         if name == "remember":
             session["pending"] = ""
             text = " ".join(str(call.get("text") or "").strip().split())
@@ -972,6 +1032,14 @@ def _run_call(
                     "detail": "「%s」已经是常做事项了，不用再建一条待办" % summary,
                 }
             result = create_task(store, summary, _coerce_deadline(call.get("deadline")))
+            if result.get("duplicate"):
+                # 表里已经有同一句话：别再追加「已新建」，那会让用户看到两条一样的事。
+                return {
+                    "ok": True,
+                    "changed": False,
+                    "id": result.get("task_id"),
+                    "detail": result.get("note") or "这条已经在表里了",
+                }
             return {"ok": True, "changed": True, "id": result.get("task_id"), "detail": "已新建「%s」" % result.get("summary")}
         if name == "rename":
             summary = str(call.get("summary") or "")

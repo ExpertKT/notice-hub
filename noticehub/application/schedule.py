@@ -8,6 +8,12 @@ import logging
 from typing import Any, Callable
 
 import qq_digest
+from noticehub.application.task_verdict import (
+    MAX_DECISION_SECONDS,
+    SYNC_BUDGET_SECONDS,
+    apply_verdict,
+    decide_verdict,
+)
 from noticehub.domain.time import iso, parse_iso
 from noticehub.summarizer import (
     Digest,
@@ -146,11 +152,89 @@ def tick(now: dt.datetime | None = None, *, service: Any) -> list[Digest]:
     return produced
 
 
+def _verdict_outcome(
+    host: Any,
+    item: dict[str, Any],
+    *,
+    key: str,
+    kwargs: dict[str, Any],
+    budget: float,
+) -> dict[str, Any]:
+    """把一条通知交给裁决层。
+
+    裁决层自己绝不上抛（内部全降级成规则臂），这里再兜一层：真抛了就照旧建条——
+    宁可多一条待办，也不许一条通知因为裁决挂掉而丢失。
+    """
+    probe = {
+        "summary": str(kwargs.get("summary") or ""),
+        "deadline": str(kwargs.get("deadline") or ""),
+        "groups": list(kwargs.get("groups") or []),
+    }
+    try:
+        verdict = decide_verdict(
+            host.settings,
+            host.store,
+            probe,
+            model_budget=min(MAX_DECISION_SECONDS, float(budget)),
+        )
+        outcome = apply_verdict(host.store, verdict, task_key=key, upsert_kwargs=kwargs)
+        if str(outcome.get("action") or "new") == "new":
+            # new：裁决层不动库，照旧建条（原来那个 upsert 就是这条路径）。
+            created = host.store.upsert_task(**kwargs)
+            outcome["task_id"] = created or None
+            outcome["created"] = bool(created)
+        outcome["elapsed"] = float(verdict.get("elapsed") or 0.0)
+        outcome["action"] = str(verdict.get("action") or outcome.get("action") or "new")
+        outcome["reason"] = str(verdict.get("reason") or "")
+        outcome["gate"] = str(verdict.get("gate") or "")
+        _audit_verdict(host, outcome, key)
+        return outcome
+    except Exception:  # noqa: BLE001 - 裁决层故障不许丢通知
+        LOGGER.warning("待办裁决层异常，本条照旧建条", exc_info=True)
+        created = host.store.upsert_task(**kwargs)
+        return {
+            "action": "new",
+            "target": None,
+            "task_id": created,
+            "created": bool(created),
+            "elapsed": 0.0,
+            "reason": "verdict layer error",
+            "gate": "",
+        }
+
+
+def _audit_verdict(host: Any, outcome: dict[str, Any], key: str) -> None:
+    """一条裁决落一行 task_events（可查「当初为什么这么合」）。
+
+    审计写失败只能记日志：绝不能让它的异常落到上面那层 except，否则会再建一条待办。
+    """
+    task_id = outcome.get("task_id") or outcome.get("target")
+    if not task_id:
+        return
+    try:
+        host.store.add_task_event(
+            task_id,
+            "verdict",
+            {
+                "item_key": key,
+                "action": str(outcome.get("action") or ""),
+                "target_id": int(outcome.get("target") or 0),
+                "gate": str(outcome.get("gate") or ""),
+                "reason": str(outcome.get("reason") or ""),
+                "elapsed_ms": int(round(float(outcome.get("elapsed") or 0.0) * 1000)),
+            },
+        )
+    except Exception:  # noqa: BLE001 - 审计是旁证，不能影响建条
+        LOGGER.warning("裁决审计写入失败（不影响建条）", exc_info=True)
+
+
 def sync_tasks(host: Any, digest: Digest) -> list[dict[str, Any]]:
     """把摘要里的行动项写入待办库；提醒类不重复建任务。"""
     if digest.kind in {"morning", "evening"}:
         return []
     changed: list[dict[str, Any]] = []
+    # 裁决预算：一次 sync 总共这么多秒，逐条扣减；耗尽后剩下的条目走规则臂。
+    budget = SYNC_BUDGET_SECONDS
     for item in digest.items:
         # 先合并事件再判门槛：否则「没有 deadline 的纯信息」在 is_task_eligible 就被筛掉了。
         event_level = host._merge_extracted_event(item)
@@ -187,32 +271,40 @@ def sync_tasks(host: Any, digest: Digest) -> list[dict[str, Any]]:
             source = "file"
         elif "image" in event:
             source = "image"
-        task_id = host.store.upsert_task(
-            task_key=key,
-            summary=summary,
-            audience=str(item.get("audience") or ""),
-            condition=str(item.get("condition") or ""),
-            details=[str(value) for value in (item.get("details") or []) if str(value).strip()],
-            action=action,
-            category=category,
-            importance=int(item.get("importance") or 3),
-            deadline=iso(deadline) if isinstance(deadline, dt.datetime) else "",
-            groups=groups,
-            sender=str(message.sender or ""),
-            evidence=str(item.get("evidence") or "") or (original[:500] if summary != original else ""),
-            digest_id=int(digest.id or 0),
-            status=str(classification.get("status") or "open"),
-            confidence=min(
+        upsert_kwargs: dict[str, Any] = {
+            "task_key": key,
+            "summary": summary,
+            "audience": str(item.get("audience") or ""),
+            "condition": str(item.get("condition") or ""),
+            "details": [str(value) for value in (item.get("details") or []) if str(value).strip()],
+            "action": action,
+            "category": category,
+            "importance": int(item.get("importance") or 3),
+            "deadline": iso(deadline) if isinstance(deadline, dt.datetime) else "",
+            "groups": groups,
+            "sender": str(message.sender or ""),
+            "evidence": str(item.get("evidence") or "")
+            or (original[:500] if summary != original else ""),
+            "digest_id": int(digest.id or 0),
+            "status": str(classification.get("status") or "open"),
+            "confidence": min(
                 float(classification.get("confidence") or 0.0),
                 EVENT_CONFIDENCE_CAP.get(event_level, 1.0),
             ),
-            source=source,
-            classification_reason=str(classification.get("reason") or ""),
-        )
+            "source": source,
+            "classification_reason": str(classification.get("reason") or ""),
+        }
+        outcome = _verdict_outcome(host, item, key=key, kwargs=upsert_kwargs, budget=budget)
+        budget = max(0.0, budget - float(outcome.get("elapsed") or 0.0))
+        task_id = outcome.get("task_id")
         if task_id:
             item["task_id"] = task_id
             item["task_url"] = host._task_url(task_id)
             changed.append({"id": task_id, **classification})
+        elif outcome.get("action") == "dismiss":
+            host.logger.info(
+                "裁决：新通知取消了待办 #%s，本轮不再建条。", outcome.get("target")
+            )
     if changed:
         candidates = sum(1 for item in changed if item.get("status") == "candidate")
         host.logger.info(

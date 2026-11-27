@@ -71,7 +71,7 @@ class MapToolsTest(unittest.TestCase):
                         page.add_init_script("localStorage.setItem('nh_theme', '%s');localStorage.setItem('nh_map_mode','sketch');" % theme)
                         open_authed_page(context, page, self.base, "map-probe")
                         page.wait_for_function("document.querySelector('#trip-map').dataset.map3d === '1'")
-                        page.locator('.map-cursor-tool').wait_for(state="visible")
+                        page.locator('#map-here-select').wait_for(state="attached")
                         tag = "%d-%s" % (width, theme)
                         page.evaluate('document.fonts.ready')
                         collisions = page.evaluate("""() => {
@@ -106,11 +106,8 @@ class MapToolsTest(unittest.TestCase):
                         self.assertFalse(page.locator('#map-channels').is_visible())
                         page.locator('[data-map-view="3d"]').click()
                         page.wait_for_function("document.querySelector('#trip-map').dataset.map3d === '1'")
-                        page.locator('.map-cursor-tool').click()
-                        page.evaluate("() => {const a=document.querySelector('.map-here-marker').getAnimations()[0]; if(a){a.pause();a.currentTime=180;}}")
-                        self.shot(page, tag + '-flight')
-                        page.evaluate("document.querySelector('.map-here-marker').getAnimations().forEach(a=>a.finish())")
                         marker = page.locator('.map-here-marker')
+                        marker.wait_for(state='visible')
                         box = marker.bounding_box()
                         self.assertGreaterEqual(box['width'], 44)
                         self.assertGreaterEqual(box['height'], 44)
@@ -230,7 +227,12 @@ class MapToolsTest(unittest.TestCase):
                 legs += 1
         self.assertGreater(legs, 0, '演示数据至少得有一段路')
 
-    def test_cursor_tracks_map_coordinates_and_toggles(self):
+    def test_start_marker_tracks_map_coordinates(self):
+        """起点针跟着地图走：选中就亮，拖动改起点，缩放/平移后仍在同一处。
+
+        以前要先点侧栏那颗准星把游标「叫出来」针才出现，那颗按钮跟「我在…」重叠，
+        用户 11-24 报「功能重叠了」后删掉，改成只认 plan.here。
+        """
         with sync_playwright() as pw:
             browser = pw.chromium.launch(channel=os.environ.get("NH_BROWSER_CHANNEL", "msedge"), headless=True)
             try:
@@ -240,14 +242,11 @@ class MapToolsTest(unittest.TestCase):
                 open_authed_page(context, page, self.base, "map-probe")
                 page.wait_for_function("document.querySelector('#trip-map').dataset.map3d === '1'")
                 page.evaluate('document.fonts.ready')
-                cursor = page.locator('.map-cursor-tool')
-                self.assertEqual(0, page.locator('.map-here-marker:visible').count(), '空闲态不该挂着游标')
-                self.assertEqual('false', cursor.get_attribute('aria-pressed'))
-                cursor.click()
+                self.assertEqual(0, page.locator('.map-cursor-tool').count(), '起点只留一条路：别再有第二颗画准星的按钮')
+                # 选一栋楼当起点：选了针就得自己出现在图上，不用另外把它叫出来。
+                page.select_option('#map-here-select', 'place:图书馆')
                 marker = page.locator('.map-here-marker')
                 marker.wait_for(state='visible')
-                self.assertEqual('true', cursor.get_attribute('aria-pressed'))
-                page.evaluate("document.querySelector('.map-here-marker').getAnimations().forEach(a=>a.finish())")
                 # 看得见的只有一颗 14px 圆点；44px 是透明命中区
                 dot = page.locator('.map-here-marker .map-here-dot')
                 self.assertEqual(1, dot.locator('circle').count(), '点必须是圆，不能被画成方块')
@@ -292,11 +291,7 @@ class MapToolsTest(unittest.TestCase):
                 self.assertLessEqual(abs(back['x'] - home['x']), 2, back)
                 self.assertLessEqual(abs(back['y'] - home['y']), 2, back)
                 self.assert_on_map(page, here['x'], here['y'], '复位后')
-                cursor.click()
-                self.assertTrue(marker.evaluate("(m) => m.hidden"), '再点一次必须收起来')
-                self.assertEqual('false', cursor.get_attribute('aria-pressed'))
-                self.assertEqual('0', page.locator('.map-cursor-prompt').evaluate("el=>getComputedStyle(el).opacity"),
-                                 '收起游标后那句提示也该灭掉')
+                self.assertFalse(marker.evaluate("(m) => m.hidden"), '起点存过之后针就该一直亮着')
                 context.close()
             finally:
                 browser.close()
@@ -316,8 +311,7 @@ class MapToolsTest(unittest.TestCase):
                 self.assertNotEqual('1', page.locator('#trip-map').get_attribute('data-map3d'))
                 page.locator('[data-map-view="2d"]').click()
                 page.locator('[data-map-view="2d"]').press('Escape')
-                # 针只在「游标拿出来了」时存在：先点侧栏那枚按钮把它叫出来。
-                page.locator('.map-cursor-tool').click()
+                page.select_option('#map-here-select', 'place:图书馆')
                 marker = page.locator('.map-here-marker')
                 self.assertTrue(marker.is_visible())
                 box = marker.bounding_box()
@@ -420,7 +414,7 @@ class MapToolsTest(unittest.TestCase):
             finally:
                 browser.close()
 
-    def test_cursor_cancel_and_failed_save_leave_no_lens(self):
+    def test_drag_cancel_and_failed_save_leave_no_lens(self):
         with sync_playwright() as pw:
             browser = pw.chromium.launch(channel=os.environ.get('NH_BROWSER_CHANNEL', 'msedge'), headless=True)
             try:
@@ -428,7 +422,6 @@ class MapToolsTest(unittest.TestCase):
                 page = context.new_page()
                 open_authed_page(context, page, self.base, 'map-probe')
                 page.wait_for_function("document.querySelector('#trip-map').dataset.map3d === '1'")
-                page.locator('.map-cursor-tool').click()
                 self.assertEqual(0, page.locator('.map-here-marker').evaluate('(m)=>m.getAnimations().length'))
                 marker = page.locator('.map-here-marker')
                 marker.dispatch_event('pointerdown', {"pointerId": 42, "button": 0, "clientX": 180, "clientY": 200})

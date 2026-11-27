@@ -8,6 +8,7 @@ import secrets
 from typing import Any, Mapping, Sequence
 
 import qq_digest
+from noticehub import textnorm
 from noticehub.domain.time import iso, parse_iso
 from noticehub.infrastructure.clock import SystemClock
 from noticehub.store import effective_urgent
@@ -65,6 +66,23 @@ def set_task_place_hint(store: Any, task_id: str, pois: Any, place_hint: Any) ->
     return store.set_task_place_hint(parsed, stored)
 
 
+def _duplicate_of(store: Any, text: str, stamp: str) -> int:
+    """表里已有同一句话、同一个截止时间的未完成待办，就返回它的编号。
+
+    聊天里同一句话连说两遍（或按钮点两次）以前会建出两条一模一样的，模型还会
+    先说「已经在表里了」再补一句「已新建」，自相矛盾。截止时间不同的同名待办
+    是两件事（这周交一次、下周再交一次），不算重复。
+    """
+    wanted = textnorm.key(text)
+    for task in store.list_tasks(statuses=("open", "candidate"), limit=800):
+        if textnorm.key(task.get("summary")) != wanted:
+            continue
+        if str(task.get("deadline") or "") != stamp:
+            continue
+        return int(task.get("id") or 0)
+    return 0
+
+
 def create_task(store: Any, summary: Any, deadline: Any = "") -> dict[str, Any]:
     """手动新建待办。非法参数抛 ValueError，文案与现在的 400 一致。"""
     if not isinstance(summary, str):
@@ -82,6 +100,16 @@ def create_task(store: Any, summary: Any, deadline: Any = "") -> dict[str, Any]:
         if parsed is None:
             raise ValueError("截止时间格式不对，请重新选择")
         stamp = iso(parsed)
+    same = _duplicate_of(store, text, stamp)
+    if same:
+        return {
+            "ok": True,
+            "duplicate": True,
+            "task_id": same,
+            "summary": text,
+            "deadline": stamp,
+            "note": "「%s」已经在表里了（编号 %s），没再记一遍" % (text, same),
+        }
     task_id = store.upsert_task(
         task_key=f"manual:{secrets.token_hex(8)}",
         summary=text,
@@ -341,7 +369,22 @@ def overview(
         subline = "可以休息一下，新的通知会自动汇总"
     actionable = len(open_tasks) + len(candidates) + done_count
     progress = round(done_count * 100 / actionable) if actionable else 0
-    return {"headline": headline, "subline": subline, "progress": progress}
+    # 抬头并非只有一种说法：同一个模块点一下换成另一种口味（件数 / 最近一件事 / 今天几趟）。
+    # 三种都从这批数据里算，没有数据的口味不给——宁少一行也不编一句。
+    headlines = [headline]
+    upcoming = next((task for task in today if str(task.get("status") or "open") == "open"), None)
+    if upcoming is None:
+        upcoming = open_tasks[0] if open_tasks else None
+    if upcoming is not None:
+        title = str(upcoming.get("title") or "").strip()
+        place = str(upcoming.get("place") or "").strip()
+        if title:
+            headlines.append(("最近一件事：去「%s」%s" % (place, title)) if place else ("最近一件事：%s" % title))
+    if trips:
+        stops = sum(len(trip.get("stops") or []) for trip in trips)
+        headlines.append("今天 %d 趟 · %d 站" % (len(trips), stops))
+    headlines = [line for at, line in enumerate(headlines) if line and line not in headlines[:at]]
+    return {"headline": headline, "headlines": headlines, "subline": subline, "progress": progress}
 
 
 def task_stats(store: Any) -> dict[str, int]:

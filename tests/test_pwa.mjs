@@ -37,25 +37,16 @@ test('shell is network first; API, mutations and unknown assets never enter cach
   await assert.rejects(request('/js/map3d.js'), /offline/); // Never return HTML for missing JS.
 });
 
-test('install entry needs platform support; dismissed/installed prompts hide it; offline writes are blocked', async () => {
-  const events = {}, nodes = {};
-  for (const id of ['pwa-install', 'pwa-help', 'pwa-help-text']) nodes[id] = { hidden: true, addEventListener(name, fn) { this[name] = fn; }, showModal() { this.open = true; } };
+test('no in-page install entry; offline writes are still blocked', async () => {
   let networkCalls = 0;
-  const window = { isSecureContext: true, fetch: async () => { networkCalls++; return {}; }, matchMedia: () => ({ matches: false, addEventListener() {} }), addEventListener: (name, fn) => { events[name] = fn; } };
-  const context = { window, navigator: { userAgent: 'Chrome', platform: 'Linux', onLine: true }, document: { getElementById: id => nodes[id], body: { classList: { contains: () => false } } }, location: new URL('https://test.local/'), URL, Request, Blob };
+  const window = { isSecureContext: true, fetch: async () => { networkCalls++; return {}; }, matchMedia: () => ({ matches: false, addEventListener() {} }), addEventListener() {} };
+  const context = { window, navigator: { userAgent: 'Chrome', platform: 'Linux', onLine: true }, document: { getElementById: () => null, body: { classList: { contains: () => false } } }, location: new URL('https://test.local/'), URL, Request, Blob };
   vm.runInNewContext(source('js/pwa.js'), context);
-  assert.equal(nodes['pwa-install'].hidden, true);
-  let prompted = 0;
-  events.beforeinstallprompt({ preventDefault() {}, prompt: async () => { prompted++; }, userChoice: Promise.resolve({ outcome: 'dismissed' }) });
-  assert.equal(nodes['pwa-install'].hidden, false);
-  await nodes['pwa-install'].click();
-  assert.equal(prompted, 1);
-  assert.equal(nodes['pwa-install'].hidden, true);
+  // 「装到桌面」这枚按钮用户 11-23 让删了（页面里不再有 id=pwa-install / pwa-help）；
+  // 浏览器自己的安装入口还在，所以离线写拦截这条必须独立成立，不能跟着按钮一起消失。
   context.navigator.onLine = false;
   await assert.rejects(window.fetch('/api/tasks', { method: 'POST' }), /这次修改没有发送/);
   assert.equal(networkCalls, 0);
-  events.appinstalled();
-  assert.equal(nodes['pwa-install'].hidden, true);
 });
 
 test('last plan survives network failure; auth errors clear it; corrupt storage gives a useful empty state', async () => {
@@ -228,7 +219,8 @@ test('external abort remains cancelled rather than timed out', async () => {
   const context = { AbortController, token: '', friendlyError: value => value,
     window: { setTimeout: () => 1, clearTimeout() {} },
     fetch: (path, options) => new Promise((resolve, reject) => options.signal.addEventListener('abort', () => reject(new DOMException('aborted', 'AbortError')))) };
-  vm.runInNewContext(page.slice(page.indexOf('function api(path, options)'), page.indexOf('<!--AGENT_BRIEF_START-->', page.indexOf('function api(path, options)'))), context);
+  // 截到 `function api` 之后下一个锚点为止；原来那段边界是 <!--AGENT_BRIEF_START-->，11-23 删掉了，改认后面那个函数的注释。
+  vm.runInNewContext(page.slice(page.indexOf('function api(path, options)'), page.indexOf('// A2：外部拉群', page.indexOf('function api(path, options)'))), context);
   const controller = new AbortController();
   const request = context.api('/api/agent/chat', { timeoutMs: 300000, signal: controller.signal });
   controller.abort();
@@ -315,7 +307,7 @@ test('bundled manifest and page expose local icons and accessible installation h
   for (const size of ['192x192', '512x512']) assert(manifest.icons.some(icon => icon.sizes === size));
   const page = source('page.html');
   assert.match(page, /register\('\/js\/sw.js', \{scope: '\/'/);
-  assert.match(page, /id="pwa-install"[^>]+hidden/);
+  assert.doesNotMatch(page, /pwa-install|pwa-help|装到桌面/);
   assert.match(page, /safe-area-inset-top/);
 });
 

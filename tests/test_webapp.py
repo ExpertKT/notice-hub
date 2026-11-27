@@ -461,7 +461,7 @@ class PageStructureTest(unittest.TestCase):
         # 其余锚点只是空挂载位（settings.js 往里建面板），不需要标记。
         self.assertEqual(
             set(re.findall(r'data-setting-anchor="([a-z-]+)"\s+data-setting-static', PAGE_HTML)),
-            {'qq', 'groups', 'hosting-status', 'about', 'health'},
+            {'qq', 'groups', 'hosting-status', 'about', 'health', 'memory'},
             '静态设置卡片没标 data-setting-static，切两次设置页就会消失')
         # QQ 的群和微信 / 钉钉 / 学习通的群不是一回事，界面上必须写明是 QQ 订阅群。
         self.assertIn('<h2 id="groups-title">QQ 订阅群</h2>', PAGE_HTML)
@@ -638,7 +638,9 @@ class DashboardMotionTest(unittest.TestCase):
         # 纸感是平的：没有透视容器，也没有 Z 轴位移。深度令牌还留着（旧规则仍引用它们），
         # 但取值恒为 0——「三层景深」被一层安静的纸面取代，卡片边界靠线和底色分层。
         self.assertNotIn("perspective:", css)
-        self.assertNotIn("translateZ", css)
+        # 合成层可以用 translateZ(0)：毛玻璃浮层在滚动重绘里会被擦掉，页头那枚胶囊靠它单独成层
+        # （changelog「设置页竖导航偶发看不见」那条）。但纸面没有景深——非 0 的 Z 位移一律不许。
+        self.assertNotRegex(css, r"translateZ\((?!0\))")
         defaults = css.split("@media (prefers-reduced-motion:reduce)", 1)[0]
         depths = {name: int(value) for name, value in re.findall(r"--depth-([a-z-]+):\s*(\d+)px", defaults)}
         self.assertEqual(depths, {"mid": 0, "top": 0, "content": 0, "focus": 0})
@@ -1074,6 +1076,18 @@ class DashboardThemeTest(unittest.TestCase):
         self.assertIn(".theme-option.selected,", css)
         # 卡片用 auto-fit 自适应：窄屏自然收成一列，不用再补一条窄屏规则。
         self.assertIn(".theme-choice-list{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr))", css)
+
+    def test_proc_mode_radios_use_the_radio_card_not_the_switch_row(self) -> None:
+        """「对话过程」的两个单选曾借用开关行 .preference：那条规则给 input 加了 margin-left:auto，
+        点被推到一行中间，两行说明一长一短就对不齐，390px 下点干脆跑到标题上面去。单选走卡片样式。"""
+        self.assertIn('<fieldset class="theme-choice-list" id="pref-proc-mode">', PAGE_SOURCE)
+        self.assertNotIn('class="preference-list local-preferences" id="pref-proc-mode"', PAGE_SOURCE)
+        for value in ("simple", "full"):
+            self.assertIn(
+                '<input name="pref-proc-mode" type="radio" value="' + value + '">'
+                '<span class="theme-option-body"><strong>',
+                PAGE_SOURCE,
+            )
 
     def test_field_containers_are_block_level(self) -> None:
         """class="field" 之前在样式表里根本不存在，导致链接/输入框/按钮挤在一行互相压边。"""
@@ -1571,11 +1585,16 @@ class DashboardThemeTest(unittest.TestCase):
         paint = PAGE_SOURCE[PAGE_SOURCE.index("function procPaint(turn)"):PAGE_SOURCE.index("function procApply(")]
         self.assertIn("sum.setAttribute('aria-expanded', turn.procOpen ? 'true' : 'false');", paint,
                       "折叠态只能有一个答案：按钮的 aria-expanded 跟着 procOpen")
-        self.assertIn("parts.push('思考')", paint)
-        self.assertIn("parts.push('调用工具' + (calls > 1 ? ' ' + calls : ''))", paint,
-                      "收起时也要说清调了几次工具")
-        self.assertIn("parts.push('整理结果')", paint)
-        self.assertIn("parts.join(' · ')", paint, "收起时的那行字是「思考 · 调用工具 2」这种拼接")
+        self.assertIn("sum.textContent = '思考 ' + seconds + ' 秒' + (bad ? ' · 出错 ' + bad : '');", paint,
+                      "收口后这一行只说想了多久")
+        self.assertIn("Math.max(1, Math.round(((turn.settledAt || Date.now()) - started) / 1000))", paint,
+                      "秒数按真实耗时算，且不出现「思考 0 秒」")
+        self.assertIn("sum.textContent = '思考中' + (bad ? ' · 出错 ' + bad : '');", paint,
+                      "还在想就一个「思考中」，不堆状态词")
+        self.assertIn("if (li.dataset.state === 'error') bad += 1;", paint,
+                      "出错的条数要留在这一行上，那不是过程细节")
+        for gone in ("parts.push('思考')", "parts.push('调用工具'", "parts.push('整理结果')", "parts.join(' · ')"):
+            self.assertNotIn(gone, paint, "旧的三段式（思考 · 调用工具 2 · 整理结果）已经撤掉：%s" % gone)
         self.assertIn("sum.removeAttribute('data-streaming')", paint, "收口后不再闪点")
         apply_fn = PAGE_SOURCE[PAGE_SOURCE.index("function procApply("):PAGE_SOURCE.index("function procToggle(")]
         self.assertIn("node.classList.remove('agent-proc-hidden');", apply_fn, "展开要把折起的行放出来")
@@ -1631,10 +1650,17 @@ class DashboardThemeTest(unittest.TestCase):
                       "展开长详情在自身滚动，不能把输入栏挤走")
         self.assertIn(".agent-form{flex:none;", css, "输入栏不随长内容压缩")
         self.assertIn(".trip-strip-row{", css)
-        awake = css.split("main:has(#agent-dock[data-state=awake]) .trip-stage{", 1)[1].split("}", 1)[0]
-        self.assertIn("height:auto", awake, "抬头留在窄带上方，高度交给内容，不能再钉死成 104px")
-        self.assertIn("main:has(#agent-dock[data-state=awake]) .trip-map-wrap{height:104px}", css,
-                      "窄带高度由地图那条给，抬头不吃它的高度")
+        # 1099 以下不再为对话重塑高度：地图与行程保持待机时的样子，多出来的高度交给 main 滚
+        # （以前把行程压扁、地图收成 104 的窄带，两个状态下占比完全不同）。
+        awake = _css_media(css, "@media(max-width:1099px){")
+        self.assertIn("main:has(#agent-dock[data-state=awake]){overflow-y:auto;min-height:0}", awake,
+                      "对话醒着时由 main 接管滚动")
+        self.assertIn("main:has(#agent-dock[data-state=awake]) .task-board-block{display:none}", awake,
+                      "说话时收起待办列表，一屏只留行程条和对话")
+        self.assertNotIn("main:has(#agent-dock[data-state=awake]) .trip-map-wrap{height:104px}", css,
+                         "104 的窄带已经撤掉，地图不再给对话让位")
+        self.assertNotIn("main:has(#agent-dock[data-state=awake]) .trip-stage{display:block;flex:1 1 0%", css,
+                         "行程不再被压扁")
         self.assertIn("main:has(#agent-dock[data-state=awake]) .trip-side", css, "对话时行程卡整块收起")
         # 地图顶栏移除，标题与几趟元数据仍保留给无障碍和概览读取。
         self.assertIn(".trip-head{display:none}", css)
@@ -1685,8 +1711,9 @@ class DashboardThemeTest(unittest.TestCase):
             css, "位移与阴影同一条过渡，抬起来不能只有一半在动")
         # 抬层要生效的前提：卡片自己就是定位元素，否则 z-index 不参与层叠。
         self.assertIn(".task{\n  position:relative;", css)
-        reduce_block = css.split("@media (prefers-reduced-motion:reduce){", 1)[1].split("\n}", 1)[0]
-        self.assertIn(".task:hover,.task.is-focused,.task:focus-within{transform:none!important", reduce_block,
+        # 减少动态的规则可能分散在好几段 @media 里（页面为暗色页签另开过块），拼起来再断言。
+        reduces = _css_media(css, "(prefers-reduced-motion:reduce){")
+        self.assertIn(".task:hover,.task.is-focused,.task:focus-within{transform:none!important", reduces,
                       "减少动态偏好下不位移，只留描边和阴影")
         # .completing 的淡出上浮不能被 hover 规则顶回原位：两条规则都改 transform。
         self.assertIn(":not(.completing):hover", css)
@@ -1695,12 +1722,11 @@ class DashboardThemeTest(unittest.TestCase):
     def test_trip_side_column_keeps_one_readable_line_per_stop(self) -> None:
         """右侧「第几趟」那列只留一趟标签 + 地点名：小字全收进 title，字号不低于 12px。"""
         page = PAGE_DIR.joinpath("js", "trip.js").read_text(encoding="utf-8")
-        # 单站的 HTML 已经抽成 stopRow：一行一站，平铺时还要在站与站之间插连接线，
-        # rowsOf 只剩「把整趟的站连起来」这一句。所以这里要连 stopRow 一起看，
-        # 只盯 rowsOf 就看不到那行 title 了（它跟着 HTML 一起搬走了）。
-        rows = page.split("function stopRow(stop) {", 1)[1].split("function renderTrips", 1)[0]
-        self.assertIn("return (trip.stops || []).map(stopRow).join('');", rows,
-                      "整趟的站必须还从 stopRow 取，别另外再写一份行 HTML")
+        # 单站的 HTML 已经抽成 stopRow：一行一站，index/total 只用来算它在蛇形里的格子。
+        # 所以这里要连 stopRow 一起看，只看一行站怎么拼会漏掉那行 title（它跟着 HTML 一起搬走了）。
+        rows = page.split("function stopRow(stop, index, total) {", 1)[1].split("function renderTrips", 1)[0]
+        self.assertIn("stops.map(function (stop, si) { return stopRow(stop, si, stops.length); }).join('');",
+                      page, "整趟的站必须还从 stopRow 取，别另外再写一份行 HTML")
         self.assertNotIn('class="trip-time"', page, "时间不再单独占一列：11px 数字看不清，1280 下被裁成「08:」")
         self.assertNotIn('class="trip-card-meta"', page, "抬头那串「– 件 · 走路 N 分钟」不进栏")
         self.assertNotIn("<i>", rows, "「为什么排这一站」这类细注只进 title，不铺在栏里")
@@ -1710,7 +1736,7 @@ class DashboardThemeTest(unittest.TestCase):
         self.assertNotIn(".trip-time{", css)
         self.assertNotIn(".trip-card-meta{", css)
         self.assertIn(".trip-leg{", css, "一趟的「第 N 趟」要是药丸标（.trip-leg）")
-        self.assertIn(".trip-rows{", css, "各站横排靠 .trip-rows 的 flex 容器")
+        self.assertIn(".trip-rows{", css, "各站的蛇形排布靠 .trip-rows 这个网格容器")
         # 右侧这一列自己的规则不许再出现 9px；地图上的角标（.trip-map-*、.trip-legend、.trip-strip-*）
         # 是画布上的覆盖层，不在这条之内。
         # 比的是选择器本身，不能拿前缀凑：`.trip-leg` 是 `.trip-legend` 的前缀，
@@ -1724,23 +1750,87 @@ class DashboardThemeTest(unittest.TestCase):
     def test_trip_header_is_flat_pill_not_h3(self) -> None:
         """平铺趟次抬头：「第 N 趟」是药丸 span、副文案同一行，绝不能再退回 <h3>第N趟。"""
         page = PAGE_DIR.joinpath("js", "trip.js").read_text(encoding="utf-8")
-        block = page.split("function renderTrips(plan) {", 1)[1].split("function rowsOf", 1)[0]
+        block = page.split("function renderTrips(plan) {", 1)[1].split("\n  var SNAPSHOT", 1)[0]
         self.assertNotIn("<h3", block, "趟次抬头不许再用 <h3>（平铺后是一行药丸 + 副文案）")
         self.assertIn('class="trip-leg"', block, "缺「第 N 趟」药丸标")
         self.assertIn('class="trip-leg-meta"', block, "缺抬头同一行的副文案")
-        self.assertIn('class="trip-link"', block, "缺站与站之间的连接线")
+        self.assertNotIn('class="trip-link"', block,
+                         "连接线不再插一个空 span：它是 flex 子元素，换行时会被拉满整行，把下一站顶到最右边")
 
-    def test_narrow_trip_row_hides_connector_instead_of_dangling(self) -> None:
-        """窄屏三站排不进一行：换行处那段连接线会挂在行尾指着空白，窄屏干脆不画，
-        并且改成一站占满一行——挤三分之一宽会把站名截成「图文信息…」。不靠量布局（量完一藏布局又变会来回抖）。"""
+    def test_trip_stops_are_serpentine_cards_three_per_row(self) -> None:
+        """用户 11-24 定的一趟的呈现：每站一块卡片、一排三块，第二排从右往左接（1-2-3 / 6-5-4 / 7-8-9），
+        折返处两块之间竖一条线。以前各站是 flex 行里的裸文字、中间夹一段会给 flex-grow 拉满半行的连接线，
+        一行放不下时那截线占掉半行、把换行后的站顶到最右，整趟读成锯齿。"""
+        css = PAGE_SOURCE.split("<style", 1)[1].split("</style>", 1)[0]
+        self.assertNotIn(".trip-link{", css, "连接线不许再做成会伸长的 flex 子元素")
+        rows_rule = [line for line in css.splitlines() if line.startswith(".trip-rows{")]
+        self.assertTrue(rows_rule, "缺 .trip-rows 基础规则")
+        self.assertIn("display:grid", rows_rule[0], "各站按格子排才有一排三块：%s" % rows_rule[0])
+        self.assertIn("repeat(3,minmax(0,1fr))", rows_rule[0], "一排三块：%s" % rows_rule[0])
+        row_rule = [line for line in css.splitlines() if line.startswith(".trip-row{")]
+        self.assertTrue(row_rule, "缺 .trip-row 基础规则")
+        rule = row_rule[0]
+        self.assertIn("grid-row:var(--r,auto)", rule, "格子位置由 JS 写的 --r/--c 决定：%s" % rule)
+        self.assertIn("grid-column:var(--c,auto)", rule)
+        self.assertIn("position:relative", rule, "折返那条竖线要相对这一块定位")
+        self.assertIn("border:1px solid var(--line)", rule, "每一站要是一块卡片，不是裸文字")
+        self.assertNotIn("max-width:108px", rule, "站名 108px 上限会把「图文信息中心楼」砍成「图文信息…」")
+        self.assertIn(".trip-row.is-link::after{", css, "缺蛇形折返处那条竖线")
+        self.assertIn(".trip-row.is-hlink::after,.trip-row.is-hlink-rev::after{content:'';", css,
+                      "缺同一排相邻两块之间那道短横线")
+        self.assertIn(".trip-row.is-hlink::after{left:100%}", css)
+        self.assertIn(".trip-row.is-hlink-rev::after{right:100%}", css,
+                      "反向排（6-5-4）里的下一块在左边，线得挂在左边那一侧")
+        page = PAGE_DIR.joinpath("js", "trip.js").read_text(encoding="utf-8")
+        self.assertIn("function gridCell(index, total) {", page, "格子按位次算")
+        self.assertIn("var reversed = row % 2 === 0;", page)
+        self.assertIn("var col = reversed ? 3 - slot : slot + 1;", page,
+                      "双数排要从右往左数（6-5-4），按 4-5-6 数就断链了")
+        self.assertIn("else cls = reversed ? ' is-hlink-rev' : ' is-hlink';", page,
+                      "同一排里往下一块要接一条横线，方向按排的朝向定")
+        self.assertIn("if (slot === 2) cls = ' is-link';", page,
+                      "一排的最后一格才往下接竖线")
+        self.assertIn("if (index < total - 1) {", page, "最后一站后面不再接线")
+        # 四站以内另有形状（用户 11-24：1-2 / 4-3，2 与 3 之间那条竖线就是折返点）；
+        # 五站以上仍是三列蛇形，上面那些断言锁的就是那条老路。
+        self.assertIn("if (total <= 4) {", page, "四站以内要走两列 U 形")
+        self.assertIn("var spot = [[1, 1, ' is-hlink'], [1, 2, ' is-link'], [2, 2, ' is-hlink-rev']", page)
+        self.assertIn("cls: last ? '' : spot[2]", page, "最后一站自己不接出线")
+        self.assertIn(".trip-rows.is-duo{grid-template-columns:repeat(2,minmax(0,1fr))}", css)
+        narrow_duo = css.split("@media (max-width:520px){", 1)[1].split("\n}", 1)[0]
+        self.assertIn(".trip-rows.is-duo{grid-template-columns:minmax(0,1fr)}", narrow_duo,
+                      "is-duo 的选择器比 .trip-rows 长，窄屏不写这条就还是两列")
+
+    def test_trip_route_note_sits_at_the_card_bottom(self) -> None:
+        """「这一段没接上路网，按直线估的距离」说的是整趟怎么算的距离（用户 11-24：这一部分提示
+        移动至当趟的下沿），而且要点名是哪一段（用户 11-24：没接上路网的是哪一项没有明说）。
+        挂在某一站里时那块要铺满一整行，三块一排的节奏就断了。"""
+        page = PAGE_DIR.joinpath("js", "trip.js").read_text(encoding="utf-8")
+        block = page.split("function renderTrips(plan) {", 1)[1].split("\n  var SNAPSHOT", 1)[0]
+        self.assertIn(">' + rows + '</ul>' + note", block,
+                      "提示要拼在 .trip-rows 之后（卡片下沿），不在某一站里")
+        self.assertIn("var note = degradedNote(stops);", block, "整趟一句，不按站重复")
+        note_fn = page.split("function degradedNote(stops) {", 1)[1].split("function gridCell", 1)[0]
+        self.assertIn("if (!isDegraded(stop)) return;", note_fn)
+        self.assertIn("bad.push((stop.arrive ? stop.arrive + ' ' : '') + '到「' + esc(to) + '」');", note_fn,
+                      "提示要点名是哪一段，只报地点不够（同一趟里可能连着两站同楼）")
+        self.assertIn("bad.join('、') + tail +", note_fn, "多段一起列出来")
+        stop_block = page.split("function stopRow(", 1)[1].split("var REST_NOTES", 1)[0]
+        self.assertNotIn("trip-degraded", stop_block, "站里不许再有这句提示")
+
+    def test_narrow_trip_grid_collapses_to_one_column(self) -> None:
+        """窄屏一格只有 ~110px，站名会被截成「图文信息…」，蛇形也读不出来：收成一列、折返线取消。
+        位置只经 --r/--c 这两个自定义属性下发，grid-row 只在 CSS 里读——写成内联样式就盖不过媒体查询。"""
         css = PAGE_SOURCE.split("<style", 1)[1].split("</style>", 1)[0]
         narrow = css.split("@media (max-width:520px){", 1)[1].split("\n}", 1)[0]
-        self.assertIn(".trip-link{display:none}", narrow, "窄屏不许画站与站之间的连接线")
-        self.assertIn(".trip-rows{gap:4px 0;flex-direction:column}", narrow,
-                      "窄屏一站一行：竖排，三站各占一行")
-        self.assertIn(".trip-row{flex:0 0 auto;max-width:100%;width:100%;padding:3px 0}", narrow,
-                      "窄屏每站占满一行，不再收成三分之一宽把站名截掉")
+        self.assertIn(".trip-rows{grid-template-columns:minmax(0,1fr)", narrow, "窄屏一列")
+        self.assertIn(".trip-row{grid-row:auto;grid-column:auto}", narrow,
+                      "窄屏要把格子位置盖回 auto，否则内联的 --r/--c 还在生效布局就散了")
+        self.assertIn(".trip-row.is-hlink::after,.trip-row.is-hlink-rev::after{display:none}", narrow,
+                      "一列里上下相邻不用再画横线")
         page = PAGE_DIR.joinpath("js", "trip.js").read_text(encoding="utf-8")
+        self.assertIn('style="--r:', page, "格子位置要写成自定义属性，不能写内联 grid-row")
+        self.assertNotIn("grid-row:'", page, "内联 grid-row 会盖过窄屏那条媒体查询")
         self.assertNotIn("pruneLinks", page, "连接线该不该藏不许靠量布局定（量完一藏布局又变，会来回抖）")
 
     def test_unscheduled_blocks_use_human_dates_not_machine_reason(self) -> None:
@@ -1838,10 +1928,17 @@ class DashboardThemeTest(unittest.TestCase):
         self.assertIn("pick.id = 'map-here-select';", page)
         self.assertIn("'<option value=\"\">我在…</option>'", page)
         self.assertIn("body: JSON.stringify({ action: 'here', place: place }),", page)
-        # 新动线由侧边游标给操作提示，底部不再挂一整句未定位提示。
+        # 新动线由「我在…」这一个控件给操作提示，底部不再挂一整句未定位提示。
         self.assertNotIn("还没标你在哪：点「我在…」选一栋楼，路线按那儿算", page)
-        self.assertIn("移动游标以确定出发位置", page)
-        self.assertIn("cursor.addEventListener('click', function () { flyHere(cursor); });", page)
+        # 起点只有一条路：选楼。原先旁边那颗准星按钮（游标拿出来/收回去）和它重叠，
+        # 用户 11-24 报「功能重叠了」后删掉，针改成跟着 plan.here 常亮。
+        self.assertNotIn("map-cursor-tool", page)
+        self.assertNotIn("flyHere", page)
+        self.assertIn("return !!(plan && (hereDraft || plan.here) && !state.route && boxTallEnough());", page)
+        # 针只跟着 plan.here 走：没选过起点就不画，不许拿「现在看得见的那块」冒充我在这儿
+        # （那样针会停在图正中，用户以为自己站那儿）。
+        self.assertNotIn("plan.here || centerHere())", page,
+                         "针不许拿「现在看得见的那块」兜底：那样它会停在图正中冒充我在这儿")
         # 用户是在对话框里说话的，提示也得落在对话框里：起点按课表算的地方，人未必还在那儿。
         # 390 的输入框只有十几个字宽，提示语再长就被截成半句，只说要做的事。
         self.assertIn("chat.placeholder = plan.here ? chatHint : '先说你在哪栋楼';", page)
@@ -1953,16 +2050,39 @@ class DashboardThemeTest(unittest.TestCase):
 
     def test_boot_loads_tasks_through_the_quiet_retry(self) -> None:
         """首次打开走静默重试：页面可能来自 Service Worker 缓存，后端还在起。
-        一次取数失败就出红条，等于让用户替启动时序买单。
+        一次取数失败就出红条，等于让用户替启动时序买单；所以重试不设上限，
+        待办这块永远不报错（连不上由顶部 net-bar 那条说）。
         """
         self.assertNotIn("\nloadTasks();", PAGE_SOURCE, "启动不该直接调 loadTasks()")
         self.assertIn("\nprimeTasks();", PAGE_SOURCE)
         start = PAGE_SOURCE.index("function primeTasks(attempt)")
         end = PAGE_SOURCE.index("\nfunction ", start + 1)
         quiet = PAGE_SOURCE[start:end]
-        self.assertIn("tries >= 5", quiet, "重试要有上限，不能无限等")
-        self.assertIn("reportTaskLoadFailure(error)", quiet, "重试用完要报错，别吞掉失败")
+        self.assertNotIn("tries >=", quiet, "重试不该有上限：服务回来自己就接上")
         self.assertNotIn("showFeedback(", quiet, "重试期间不许弹提示")
+        self.assertIn("retryTasksLater();", quiet)
+        retry = PAGE_SOURCE.index("function retryTasksLater()")
+        self.assertIn("Math.min(400 * Math.pow(1.6, taskRetryTries), 5000)",
+                      PAGE_SOURCE[retry:PAGE_SOURCE.index("\nfunction ", retry + 1)])
+        # 用户 11-24：演示时后端重启露出「待办读取失败 / 加载失败」不能出现。
+        self.assertNotIn("reportTaskLoadFailure", PAGE_SOURCE)
+        self.assertNotIn("'待办读取失败：'", PAGE_SOURCE)
+        self.assertNotIn("headline.textContent = '加载失败'", PAGE_SOURCE)
+        self.assertNotIn("本机服务没有响应", PAGE_SOURCE)
+
+    def test_chat_split_shrinks_without_a_floor_then_collapses(self) -> None:
+        """把手往下收不设限，收到 CHAT_COLLAPSE_AT 以下就整块收起（用户 11-24）。
+        往上拉仍只到概览那条线；收起走 idleAgentDock，它自己带 FLIP 过渡。
+        """
+        self.assertIn("var CHAT_COLLAPSE_AT = 180;", PAGE_SOURCE)
+        body = _js_body(PAGE_SOURCE, "function initPaneSplits()")
+        self.assertIn("if (want <= CHAT_COLLAPSE_AT) {", body)
+        self.assertIn("idleAgentDock();", body, "收到极限要真的收起来，不能只是变矮")
+        self.assertIn("if (drag.collapsed) return;", body, "收起来之后别再用同一根手指改高度")
+        # 以前往下收被 aria-valuemin 卡住（默认高 −120），展开后就收不动了。
+        self.assertNotIn("Math.max(floor, drag.startH", body)
+        # 收起途中松手不许把「收起后的高度」存成下次展开的高度。
+        self.assertIn("if (drag && drag.collapsed) { readoutFor(chatEl, ''); return; }", body)
 
     def test_header_brand_mark_is_the_app_icon_not_a_letter(self) -> None:
         mark = re.search(r'<svg class="brand-mark".*?</svg>', PAGE_HTML, re.S)
@@ -2387,7 +2507,8 @@ class DashboardThemeTest(unittest.TestCase):
         narrow = "".join(narrow_parts)
         # 窄屏把浮岛改成底部标签栏（原型 760 段的做法）：贴底、去圆角、图标在文字上方。
         for needle, why in (
-            ("top:auto;bottom:0;left:0;right:0;transform:none;", "窄屏浮岛要贴到底部并取消居中位移"),
+            ("top:auto;bottom:0;left:0;right:0;transform:translateZ(0);",
+             "窄屏浮岛要贴到底部并取消居中位移（translateZ(0) 只为自成合成层，位移是 0）"),
             ("max-width:none;border-radius:0;border-left:0;border-right:0;border-bottom:0;", "底栏通宽、不要圆角与左右边"),
             (".island-sep{display:none}", "底栏里不画竖分隔线"),
             (".tabs{flex:1;justify-content:space-around;min-width:0}", "页签均分底栏宽度"),
@@ -2485,7 +2606,12 @@ class DashboardThemeTest(unittest.TestCase):
         for marker in ('id="subline"', 'id="progressLabel"', '<i id="progress">',
                        'role="progressbar"', '今日已完成'):
             self.assertNotIn(marker, overview)
-        self.assertIn("headline.textContent = data.headline || '今天没有安排'", PAGE_SOURCE)
+        self.assertIn("var lines = (data.headlines && data.headlines.length) ? data.headlines.slice() : [data.headline || '今天没有安排'];", PAGE_SOURCE,
+                      "抬头几种口味都由后端给，缺省仍是「今天没有安排」")
+        self.assertIn("window.__nhHeadlineAt = (window.__nhHeadlineAt || 0) % lines.length;", PAGE_SOURCE,
+                      "换过一次后重排数据不跳回第一种")
+        self.assertIn("if (!headline || !module || list.length < 2) return;", PAGE_SOURCE,
+                      "只有一种说法时点了也不动")
         self.assertNotIn("progressLabel.textContent = progress + '%'", PAGE_SOURCE)
         self.assertNotIn("progressEl.style.transform = 'scaleX(' + boundedProgress / 100 + ')'", PAGE_SOURCE)
         self.assertNotIn("subline.textContent = data.subline", PAGE_SOURCE)
@@ -2536,12 +2662,24 @@ class DashboardThemeTest(unittest.TestCase):
         # 日期分隔线是线不是进度条：8px 药丸撑满整行时会跟概览那条真进度条撞脸。
         self.assertIn(".timeline-seg{height:2px;margin-top:18px;border-radius:0;background:var(--teal)", PAGE_SOURCE)
         self.assertIn('data-state="idle"', PAGE_SOURCE)
-        self.assertIn("countNode.textContent = '待办 ' + shown + ' 件'", PAGE_SOURCE,
-                      "计数取真实待办列表；字与数字之间留空，窄屏 13px 挤在一起读成「待办5件」")
+        self.assertIn("countNode.textContent = '待办助手'", PAGE_SOURCE,
+                      "这一行是对话的抬头，不是再念一遍件数（用户要求「待办 x 件」改成「待办助手」）")
+        self.assertNotIn("countNode.textContent = '待办 ' + shown + ' 件'", PAGE_SOURCE)
         self.assertNotIn("count.textContent = '待办' + brief.count + '件'", PAGE_SOURCE)
         self.assertIn('id="agent-count"', PAGE_SOURCE)
         self.assertNotIn("agentLine('bot', '待办' + brief.count + '件')", PAGE_SOURCE)
         self.assertIn(".agent-dock[data-state=idle] .agent-count{position:static;width:100%;pointer-events:none}", PAGE_SOURCE)
+        # 抬头可以换口味：几种说法由后端给（headlines），页面只负责轮换与动画。
+        self.assertIn("window.__nhHeadlines = lines;", PAGE_SOURCE)
+        self.assertIn("function flipHeadline() {", PAGE_SOURCE)
+        self.assertIn("function initHeadlineSwap() {", PAGE_SOURCE)
+        self.assertIn("headline.dataset.swap = '1';", PAGE_SOURCE)
+        self.assertIn("#headline[data-swap]{opacity:0;transform:translateY(-3px)}", PAGE_SOURCE)
+        self.assertIn('aria-label="今日行程抬头，点一下换一种说法"', PAGE_SOURCE)
+        # 输入框的底色字样自动轮换：打字时不抢字，动效暂停时不换。
+        self.assertIn("var _nhAskHints = [", PAGE_SOURCE)
+        self.assertIn("function initAskHints() {", PAGE_SOURCE)
+        self.assertIn("if (document.activeElement === input || input.value) return;", PAGE_SOURCE)
         self.assertIn("#agent-send{height:40px;min-height:40px", PAGE_SOURCE,
                       "发送按钮与触控审计一致，保留至少40px高度")
         # 唤醒必须是纯状态切换：动画交给 animateAgentDock 的 FLIP，别在这儿补 setTimeout 或内联高度。
@@ -2564,6 +2702,19 @@ class DashboardThemeTest(unittest.TestCase):
         # 只是因为切片一直吞到 idleAgentDock 才碰巧成立，收紧切片后立刻暴露成假锁定。
         self.assertIn("dock.dataset.state = 'awake';", wake)
         self.assertIn("dock.dataset.state = 'idle';", _js_body(PAGE_SOURCE, "function idleAgentDock()"))
+        # 展开先演一遍启动画面那套动画（图形在开场遮罩摘掉之前抄一份），演完再把内容亮出来。
+        self.assertIn("playAgentWake();", wake)
+        self.assertIn("function playAgentWake() {", PAGE_SOURCE)
+        self.assertIn("var _nhMark = (function () {", PAGE_SOURCE)
+        # 两拍：first 把人话藏起来只留标记，second 让它们淡进来。标记要真的居中，
+        # 记录区演动画那会儿既不许贴底也不许被贴着底滚走（见 playAgentWake 里的 _holdUntil）。
+        self.assertIn('.agent-log[data-waking="1"] > *:not(.agent-wake){opacity:0;transform:translateY(4px);pointer-events:none;transition:none}', PAGE_SOURCE,
+                      "藏旧内容要断在当下：走 180ms 过渡会跟标记同框闪一下（用户 11-24）")
+        self.assertIn('.agent-log[data-waking="2"] > *:not(.agent-wake){animation:nh-wake-in .24s cubic-bezier(.16,1,.3,1) both}', PAGE_SOURCE)
+        self.assertIn("html[data-motion=paused] .agent-log[data-waking=\"1\"] > *:not(.agent-wake){opacity:1;transform:none}", PAGE_SOURCE)
+        # 没拖过就默认落到最大高（用户 11-24）；拖过的高度仍按上下限夹。
+        self.assertIn(": b.max;", PAGE_SOURCE)
+        self.assertNotIn(": b.def;", PAGE_SOURCE)
         self.assertIn("e.key === 'Escape'", PAGE_SOURCE)
         # 只有真的显示着的模态框才该拦 Esc：#onboarding 内层的 [aria-modal] 节点自身没有 hidden，
         # 父级 hidden 时 `:not([hidden])` 照样命中，对话面板就永远收不起来（旧守卫的坑）。
@@ -2575,6 +2726,41 @@ class DashboardThemeTest(unittest.TestCase):
         self.assertIn("if (task.overdue || key === todayKey) buckets.today.push(task);", PAGE_SOURCE)
         self.assertIn(".timeline-board{display:flex;gap:var(--space-1);overflow-x:auto;", PAGE_SOURCE)
         self.assertIn("scrollbar-width:none", PAGE_SOURCE)
+        # 记录区的滚动条自己画（用户 11-24）：原生条关掉，4px 细条压在右侧内边距里、不占文字宽度；
+        # 内容不溢出不出现，这条锁的就是那个判断，别退化成「永远挂一条」。
+        self.assertIn(".agent-log{opacity:1;transform:translateY(0);transition:opacity 180ms var(--ease-out),transform 180ms var(--ease-out);flex:1;min-height:0;overflow:auto;padding:var(--space-4) var(--space-5);display:flex;flex-direction:column;gap:var(--space-3);scroll-padding-bottom:var(--space-4);scrollbar-width:none}", PAGE_SOURCE)
+        self.assertIn(".agent-log-rail{position:absolute;right:7px;width:4px;border-radius:var(--r-full);background:var(--line-strong);opacity:0;pointer-events:none;", PAGE_SOURCE)
+        self.assertIn(".agent-log-rail.is-on{opacity:.55}", PAGE_SOURCE)
+        self.assertIn("if (full <= view + 2 || track < 24) {", PAGE_SOURCE)
+        self.assertIn("rail.classList.remove('is-on');", PAGE_SOURCE)
+        self.assertIn("rail.classList.add('is-on');", PAGE_SOURCE)
+        # 收起要真过渡（用户 11-24：它是瞬间复原的）。原来的 FLIP 只给 ::before 做 transform，
+        # 卡片本体换尺寸没有动画；现在按真实高度交给 Web Animations 演。
+        swap = _js_body(PAGE_SOURCE, "function animateAgentDock(")
+        self.assertIn("dock.animate([", swap)
+        self.assertIn("{height: before.height + 'px', overflow: 'hidden'},", swap)
+        self.assertIn("{height: after.height + 'px', overflow: 'hidden'}", swap)
+        self.assertIn("{duration: 240, easing: easing}", swap)
+        # 高度只由动画帧演：清内联 height 会让卡片回落到内容高，抬头/收起/把手被滚出屏幕（用户 11-24 报的那次）。
+        self.assertNotIn("dock.style.height", swap, "动画不许碰内联 height，那头是 applyChatSplit 定的尺寸")
+        self.assertIn("if (!dock.animate || motionIsPaused()) return;", swap)
+        self.assertNotIn("pseudoElement", swap, "FLIP 只动背景，不再用来演卡片收缩")
+        # md1（对话态顶行）与下面内容之间那条细线；idle 态顶行是「待办 N 件」，不画。
+        self.assertIn(".agent-dock[data-state=awake] .agent-topline{border-bottom:1px solid var(--line)", PAGE_SOURCE)
+        # 会话分段 + 「看更早的」：往上翻要把屏幕上那几行留在原地，别弹回最底下（用户 11-24）。
+        self.assertIn("var AGENT_SEGMENT = 12;", PAGE_SOURCE)
+        self.assertIn("function agentPaintSegment(pin) {", PAGE_SOURCE)
+        self.assertIn("agentPaintSegment(true);", PAGE_SOURCE, "初次还原要停在最新一句")
+        more = _js_body(PAGE_SOURCE, "function agentLoadMore()")
+        self.assertIn("var keep = log.scrollHeight - log.scrollTop;", more)
+        self.assertIn("log._holdUntil = Date.now() + 300;", more, "重画那一下的贴底会把人顶走")
+        self.assertIn("log.scrollTop = Math.max(0, log.scrollHeight - keep);", more)
+        self.assertNotIn("scrollTop = log.scrollHeight;", more, "翻页不许贴底")
+        # 设置里能看能删「它记住的事」：记什么由对话里决定，这儿只给看和删。
+        self.assertIn('id="rail-memory"', PAGE_SOURCE)
+        self.assertIn('data-goto="memory"', PAGE_SOURCE)
+        self.assertIn("function loadAgentMemory() {", PAGE_SOURCE)
+        self.assertIn("/api/agent/memory'", PAGE_SOURCE)
         self.assertIn(".timeline-board::-webkit-scrollbar{display:none", PAGE_SOURCE)
         self.assertIn("board.scrollLeft += delta", PAGE_SOURCE)
         self.assertIn(".timeline-lane{flex:0 0 auto;min-width:max-content;", PAGE_SOURCE)
@@ -2592,6 +2778,9 @@ class DashboardThemeTest(unittest.TestCase):
         self.assertNotIn("mark: '后'", PAGE_SOURCE)
         self.assertNotIn("el('summary', '', '待办详情')", PAGE_SOURCE)
         self.assertIn("el('button', 'btn plain sm detail-toggle', '详情')", PAGE_SOURCE)
+        # 详情面板本身已经是一次点击了，原文别再藏在第二层折叠后面（用户 11-24：点开详情应当直接展示原文）。
+        self.assertIn("    detail.open = true;\n", PAGE_SOURCE,
+                      "「查看完整原文」要默认摊开，点开详情就该看到原文")
         self.assertIn("acts.appendChild(pinButton);\n    acts.appendChild(detailButton);", PAGE_SOURCE)
         self.assertNotIn("applyAgentCount(pair[1])", PAGE_SOURCE)
         self.assertIn("node.style.opacity = String(1 - wakeEase(t))", PAGE_SOURCE)
@@ -2617,8 +2806,8 @@ class DashboardThemeTest(unittest.TestCase):
         self.assertIn("（没有模型，这句按本地规则办）", PAGE_SOURCE)
         self.assertIn("nh-agent-log", PAGE_SOURCE)
         self.assertIn("restoreAgentLog()", PAGE_SOURCE)
-        paint = PAGE_SOURCE.split("function paintAgentHistory", 1)[1].split("function restoreAgentLog", 1)[0]
-        self.assertNotIn("dataset.state = 'awake'", paint)
+        paint = PAGE_SOURCE.split("function agentPaintSegment(pin) {", 1)[1].split("function loadAgentMemory()", 1)[0]
+        self.assertNotIn("dataset.state = 'awake'", paint, "重画历史不许把对话框打开")
         self.assertIn("dock.dataset.state = 'idle'", PAGE_SOURCE)
         # 等的那几秒要说清它在干什么：先「思考中」，稍后转成「正在调用工具」。
         self.assertIn("label.textContent = '思考中';", PAGE_SOURCE)
@@ -2790,7 +2979,8 @@ class DashboardThemeTest(unittest.TestCase):
         lead = PAGE_HTML.split('id="ov-detail"', 1)[1].split("</div>", 1)[0]
         self.assertIn('class="eyebrow" id="overview-title"', lead,
                       "抬头在 #ov-detail 里就该直接可见")
-        self.assertIn('<h1 id="headline"></h1>', lead)
+        self.assertRegex(lead, r'<h1 id="headline"[^>]*></h1>',
+                         "抬头仍是 h1，属性（轮转用的 title/tabindex/role）不算换元素")
         # 抬头仍排在待办列表前面：先读今天怎么安排，再往下看排法。
         self.assertLess(PAGE_HTML.index('id="ov-detail"'), PAGE_HTML.index('id="timeline-board"'))
         self.assertNotIn('<i id="progress">', PAGE_HTML)
@@ -2825,8 +3015,9 @@ class DashboardThemeTest(unittest.TestCase):
         # 地图 42vh 封顶、趟列表自己滚：右栏高度就是左栏两行之和，列表照旧往下长会画到屏幕外。
         self.assertIn("main>.trip-stage>.trip-map-wrap{height:min(42vh,340px)", PAGE_SOURCE)
         # 有路线时把地图改成 360 只留给窄屏。宽屏点开对话不能把地图撑高。
-        route_map = PAGE_SOURCE.index("body.has-route main:has(#agent-dock[data-state=awake]) .trip-map-wrap{height:360px")
-        self.assertIn("max-width:1099px", PAGE_SOURCE[PAGE_SOURCE.rfind("@media", 0, route_map):route_map])
+        # 1099 以下不再把地图撑到 360：窄带那一套撤了，高度只由宽屏这条封顶。
+        self.assertNotIn("body.has-route main:has(#agent-dock[data-state=awake]) .trip-map-wrap{height:360px", PAGE_SOURCE,
+                         "窄屏 360 那条随窄带一起撤了")
         # 栏本身不再整体滚动：竖排 flex 里列表吃剩余高度自己滚，钉子（常做的事）排在滚动区外，
         # 永远贴着对话条那一条边。整栏滚的时候钉子会滚到半路，底下漏出半截被淡掉的字。
         self.assertIn("main>.trip-stage>.trip-side{flex:1 1 auto;display:flex;flex-direction:column;", PAGE_SOURCE)
@@ -2865,7 +3056,7 @@ class DashboardThemeTest(unittest.TestCase):
         # 板子自己滚，那条滚动条会吃掉 15px，卡片右沿比概览卡窄一截；收起来两块同宽。
         # 棋盘是 grid 第 2 行的唯一滚动容器：grid-area 钉在第 2 行 + overflow:auto 自己滚。
         # 吃满整行靠的是第 3 行待机时收缩成内容高（上面那条 grid-template-rows），不是 height:100%。
-        self.assertIn("main>.task-board-block{grid-area:2 / 1;margin:0;min-height:0;overflow:auto;scrollbar-width:none}", PAGE_SOURCE)
+        self.assertIn("main>.task-board-block{grid-area:2 / 1;margin:0;min-height:0;overflow:auto;scrollbar-width:none", PAGE_SOURCE)
         self.assertIn("main>.task-board-block::-webkit-scrollbar{display:none}", PAGE_SOURCE)
         # 对话区只占左栏底行，右沿跟待办摘要对齐，不横跨到地图底下。
         # 待机时收成 120px 贴住栏底，展开时高度跟内容走（align-self:end + height:100%），
@@ -11888,7 +12079,7 @@ async function scenarioRoutineChipDropReordersStops() {
     }
     return '';
   }
-  const parts = ['sameTripLine', 'rowGapSegment', 'chipPressKind', 'routineSlotAt',
+  const parts = ['sameTripLine', 'tripIsHorizontal', 'rowGapSegment', 'chipPressKind', 'routineSlotAt',
     'moveRoutineStop', 'appendRoutineStop'].map(function (name) {
     const src = sliceFn(page, name);
     if (!src) problems.push('trip.js 里找不到 ' + name);
@@ -12022,7 +12213,8 @@ async function scenarioRoutineChipDropSavesOrder() {
     }
     return '';
   }
-  const parts = ['pushPlanOrder', 'planTitles', 'dropRoutine', 'moveRoutineStop', 'appendRoutineStop'].map(function (name) {
+  const parts = ['pushPlanOrder', 'planTitles', 'dropRoutine', 'moveRoutineStop', 'appendRoutineStop',
+    'routineByTitle', 'addRoutineStop', 'skipStop'].map(function (name) {
     const src = sliceFn(page, name);
     if (!src) problems.push('trip.js 里找不到 ' + name);
     return src || '';
@@ -12033,7 +12225,8 @@ async function scenarioRoutineChipDropSavesOrder() {
   function build(apiImpl) {
     const body =
       "var PLAN = '/api/agent/plan';\n" +
-      "var state = {plan: {date: '2026-11-17', trips: [{stops: [{title: 'A'}, {title: 'B'}, {title: 'C'}]}]}};\n" +
+      "var state = {plan: {date: '2026-11-17', trips: [{stops: [{title: 'A'}, {title: 'B'}, {title: 'C'}]}]},\n" +
+      "  routines: [{title: 'D', place: '图书馆', minutes: 30}]};\n" +
       "var notes = [], calls = [], rendered = null;\n" +
       "function orderNote(text) { notes.push(text); }\n" +
       "function renderTrips() {}\n" +
@@ -12041,7 +12234,7 @@ async function scenarioRoutineChipDropSavesOrder() {
       "function render(plan) { rendered = plan; state.plan = plan; }\n" +
       "function api(url, opts) { calls.push({url: url, opts: opts}); return apiImpl(url, opts); }\n" +
       parts.join('\n') +
-      "\nreturn {drop: dropRoutine, state: function () { return state; }, notes: function () { return notes; }," +
+      "\nreturn {drop: dropRoutine, skip: skipStop, state: function () { return state; }, notes: function () { return notes; }," +
       " calls: function () { return calls; }, rendered: function () { return rendered; }};";
     return new Function('apiImpl', body)(apiImpl);
   }
@@ -12079,6 +12272,37 @@ async function scenarioRoutineChipDropSavesOrder() {
   if (same.calls().length !== 0) problems.push('明明没动，还是发了一次保存请求');
   // 没挪动同样不吭声：顺序没变，页面上什么都看不出，再挂一行字就是用户说的「蚊子提示」。
   if (same.notes().filter(function (t) { return t; }).length !== 0) problems.push('没挪动时弹了提示：' + JSON.stringify(same.notes()));
+
+  // 拖进来的那一站今天本来没排进行程（用户 11-24 报的就是这个）：先 POST action=add 带上地点与时长，
+  // 加进来之后才谈落位——旧的「先把这一站加进来再摆位置」提示不许再出现。
+  const withD = {date: '2026-11-17', trips: [{stops: [{title: 'A'}, {title: 'B'}, {title: 'C'}, {title: 'D'}]}]};
+  const added = build(function () { return Promise.resolve({ok: true, plan: withD}); });
+  await added.drop('D', {trip: 0, index: 0});
+  const addCalls = added.calls();
+  const addPayload = addCalls[0] ? JSON.parse(addCalls[0].opts.body || '{}') : {};
+  if (addPayload.action !== 'add') problems.push('把没排进行程的一站拖进来，请求里不是 action=add：' + JSON.stringify(addPayload));
+  if (addPayload.date !== '2026-11-17') problems.push('加站没带日期：' + JSON.stringify(addPayload.date));
+  if (addPayload.title !== 'D') problems.push('加站没带标题：' + JSON.stringify(addPayload.title));
+  if (addPayload.place !== '图书馆') problems.push('加站没把常做事项的地点带上：' + JSON.stringify(addPayload.place));
+  if (addPayload.minutes !== 30) problems.push('加站没把常做事项的时长带上：' + JSON.stringify(addPayload.minutes));
+  if (!addCalls[1] || JSON.parse(addCalls[1].opts.body || '{}').action !== 'order') {
+    problems.push('加进来之后没接着落位（没发 action=order）');
+  }
+  if (added.rendered() !== withD) problems.push('加站成功后没按服务端重排的 plan 重画');
+  if (added.notes().some(function (t) { return t.indexOf('先把这一站加进来') >= 0; })) {
+    problems.push('还在让用户自己先去加站：' + JSON.stringify(added.notes()));
+  }
+
+  // 站点右上角的 ×：记「今天不去这一站」，刷新也不许自己冒回来。
+  const noB = {date: '2026-11-17', trips: [{stops: [{title: 'A'}, {title: 'C'}]}]};
+  const skipped = build(function () { return Promise.resolve({ok: true, plan: noB}); });
+  await skipped.skip('B');
+  const skipCalls = skipped.calls();
+  const skipPayload = skipCalls[0] ? JSON.parse(skipCalls[0].opts.body || '{}') : {};
+  if (skipPayload.action !== 'skip') problems.push('点 × 的请求里不是 action=skip：' + JSON.stringify(skipPayload));
+  if (skipPayload.date !== '2026-11-17') problems.push('点 × 没带日期：' + JSON.stringify(skipPayload.date));
+  if (skipPayload.title !== 'B') problems.push('点 × 没带是哪一站：' + JSON.stringify(skipPayload.title));
+  if (skipped.rendered() !== noB) problems.push('点 × 之后没按服务端重排的 plan 重画');
   return {
     pass: problems.length === 0,
     detail: problems.join('; ') || '松手后 POST action=order（带当天日期与用户排的顺序），成功按服务端 plan 重画、失败保留页面顺序并明说没存上'

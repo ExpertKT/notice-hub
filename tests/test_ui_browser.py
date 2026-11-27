@@ -66,7 +66,7 @@ if REQUIRE_BROWSER and not HAVE_PLAYWRIGHT:  # pragma: no cover - 只在 CI 缺�
 
 TOKEN = "browser-test-token"
 
-# 过程区默认折起：回复里永远有一行摘要（`.agent-proc-sum`，带 思考 / 调用工具 N），
+# 过程区默认折起：回复里永远有一行摘要（`.agent-proc-sum`，写着「思考 N 秒」），
 # 逐行过程点一下才展开（用户 11-22 定的）。验「行本身」的用例要先把「展开」这个偏好
 # 种进 localStorage——它就是用户点开一次之后的持久状态（page.html 的 procMode() 读它），
 # 不是测试专用旁路；折叠交互本身由 test_agent_trace_summary_is_always_visible_and_rows_open_on_click 验。
@@ -658,12 +658,13 @@ class QrViewportBrowserTest(unittest.TestCase):
             finally:
                 browser.close()
 
-    def test_degraded_road_marks_only_that_stop(self) -> None:
-        """只有「画不准」的那一站才标「这一段没接上路网」，而且整张行程卡里恰好一次。
+    def test_degraded_road_marks_once_at_the_card_bottom(self) -> None:
+        """只有「画不准」的那一段才标「这一段没接上路网」，而且整张行程卡里恰好一次、落在卡片下沿。
 
         后端给每站 `road={path,degraded,reason}`：degraded=true（reason=straight，直线穿楼）
         才标；no_leg（起点没有来处）/missing_data（缺坐标）是「没有这一段」，标了等于诬告，
-        一律不标。锁两件事：①两站只有一站 degraded → 小标出现恰好 1 次、且落在那一站的行里；
+        一律不标。锁两件事：①两站只有一站 degraded → 小标出现恰好 1 次、在 .trip-rows 之后
+        （用户 11-24：这一部分提示移动至当趟的下沿），不在任何一站里面；
         ②reason=no_leg 那站 → 完全不标。
         """
         def plan_with(stops: list) -> dict:
@@ -707,18 +708,19 @@ class QrViewportBrowserTest(unittest.TestCase):
 
                     badges = page.locator("#trip-list .trip-degraded")
                     self.assertEqual(badges.count(), 1,
-                                     "只有 degraded 那一站标「没接上路网」，全卡恰好一次")
-                    # 标要落在 degraded 那一站（立言楼）所在的行，不能跑到 routed 那站。
-                    degraded_row = page.locator("#trip-list .trip-row",
-                                                has_text="立言楼").first
-                    self.assertEqual(degraded_row.locator(".trip-degraded").count(), 1,
-                                     "「直线示意」要落在立言楼那一行")
-                    routed_row = page.locator("#trip-list .trip-row",
-                                              has_text="立德楼").first
-                    self.assertEqual(routed_row.locator(".trip-degraded").count(), 0,
-                                     "routed 那站不该标")
+                                     "只有 degraded 那一段标「没接上路网」，全卡恰好一次")
+                    # 标落在当趟卡片的下沿：.trip-rows 之后、且不在任何一站里面。
+                    self.assertEqual(page.locator("#trip-list .trip-row .trip-degraded").count(), 0,
+                                     "提示不该再挂在某一站里")
+                    last_child_is_note = page.evaluate("""() => Array.from(
+                        document.querySelectorAll('#trip-list .trip-card')).map(card => {
+                            const kids = Array.from(card.children);
+                            return kids.length ? kids[kids.length - 1].className : '';
+                        })""")
+                    self.assertTrue(any("trip-degraded" in cls for cls in last_child_is_note),
+                                    "提示要是卡片下沿那一个：%s" % last_child_is_note)
                     # 解释就写在标里（可见），不靠 hover 的 title：评委截图上也得能读到。
-                    tip = degraded_row.locator(".trip-degraded").first.inner_text()
+                    tip = badges.first.inner_text()
                     self.assertIn("按直线估的距离", tip, "小标自己要说清「按直线估的」")
 
                     # 换成起点 no_leg 的桩：一个标都不能有。
@@ -940,9 +942,10 @@ class QrViewportBrowserTest(unittest.TestCase):
     def test_routine_chip_drag_line_draws_the_gap_and_escape_cancels(self) -> None:
         """落点线画在「这一站插进来会落的位置」上；拖到一半按 Esc 要整页复原。
 
-        这一趟的站是横着一排的（page.html:732 .trip-rows 是 display:flex;flex-wrap:wrap），
-        所以两站之间的缝是一条竖线。以前按纵向中线判落点：横排上每行的中线是同一个 y，
-        序号退化成永远第一行，线画在整排上方那条横线上——用户报的「横线位置不对」就是这里。
+        这一趟的站是两列排的（page.html:835 `.trip-rows` 是两列 grid，trip.js 给 ≤4 站挂 is-duo），
+        三站就折成两排：第一排两站之间的缝是一条竖线，第一排第二站与第二排那站之间是折返处的短竖线。
+        以前按纵向中线判落点：横排上每行的中线是同一个 y，序号退化成永远第一行，线画在整排上方
+        那条横线上——用户报的「横线位置不对」就是这里。
         """
         with sync_playwright() as playwright:
             browser = playwright.chromium.launch(channel=BROWSER_CHANNEL, headless=True)
@@ -973,8 +976,11 @@ class QrViewportBrowserTest(unittest.TestCase):
 
                     rows = trip_geom()["rows"]
                     self.assertEqual(3, len(rows), rows)
-                    # 前提：三站真横在一排。它们要是竖排的，这条用例验的就不是那件事了。
-                    self.assertLess(abs(rows[0]["y"] - rows[2]["y"]), 4, rows)
+                    # 前提：三站是两列排的——头两站同高，第三站折到第二排、贴在同列。
+                    # 它们要是竖成一列，这条用例验的就不是那件事了。
+                    self.assertLess(abs(rows[0]["y"] - rows[1]["y"]), 4, rows)
+                    self.assertGreater(rows[2]["y"], rows[1]["y"] + 8, rows)
+                    self.assertAlmostEqual(rows[1]["x"], rows[2]["x"], delta=3, msg=str(rows))
 
                     chip = page.locator('#trip-routine-chips .trip-chip',
                                         has_text="B").first.bounding_box()
@@ -985,29 +991,25 @@ class QrViewportBrowserTest(unittest.TestCase):
                     page.mouse.down()
                     page.mouse.move(start_x + 4, start_y + 4)
 
-                    # ① 指到第 1、2 站之间：线是竖的、跟这一排一样高，而且要画在
-                    # 「这一站插进来以后会落下的那道缝」上。位次是摘掉被拖的那一站（B）以后数的：
-                    # 剩下 A 与 C 相邻，缝就落在 B 自己这一格的中间（实测线心 989.59、未摘除的
-                    # A|B 缝 898.37，差的 91.2 正是半格；拿 A|B 缝去比等于拿两个布局互比）。
+                    # ① 指到第 1、2 站之间：位次是摘掉被拖那一站（B）之后数的，剩下 A 与 C
+                    # 分在两排，缝就是它们的折返处——一条竖着的小短线，压在两排之间、
+                    # 落在第二排那一列上。以前这里整趟被判成竖排，按 y 比出来的是
+                    # 「A 之后」（也就是 B 自己那一格），线画在 C 的列中间。
                     page.mouse.move((rows[0]["x"] + rows[0]["w"] + rows[1]["x"]) / 2,
                                     rows[1]["y"] + rows[1]["h"] / 2, steps=8)
                     geom = trip_geom()
                     rows, line = geom["rows"], geom["line"]
                     self.assertIsNotNone(line, "拖动时要有落点线")
-                    self.assertLess(line["w"], 5, "横排两站之间的缝是竖线，不是横线：%s" % line)
-                    self.assertGreater(line["h"], rows[1]["h"] - 4,
-                                       "竖线要跟这一排一样高：%s" % line)
-                    landing_x = (rows[0]["x"] + rows[0]["w"] + rows[2]["x"]) / 2
+                    self.assertLess(line["w"], 5, "折返处的缝是竖线，不是横线：%s" % line)
                     self.assertAlmostEqual(
-                        line["x"] + line["w"] / 2, landing_x, delta=2,
-                        msg="线要画在摘掉自己之后 A 与 C 之间那道缝上：%s vs %.1f"
-                            % (line, landing_x))
+                        line["x"] + line["w"] / 2, rows[2]["x"] + rows[2]["w"] / 2, delta=3,
+                        msg="折返处的线要落在第二排那一列上：%s vs %s" % (line, rows[2]))
                     self.assertGreaterEqual(
-                        line["x"], rows[1]["x"] - 2,
-                        "这道缝落在 B 自己那一格里（松手等于没动）：%s / %s" % (line, rows[1]))
+                        line["y"], rows[0]["y"] + rows[0]["h"] - 4,
+                        "线要压在第一排下沿之下：%s / %s" % (line, rows[0]))
                     self.assertLessEqual(
-                        line["x"] + line["w"], rows[1]["x"] + rows[1]["w"] + 2,
-                        "线不许越出 B 这一格：%s / %s" % (line, rows[1]))
+                        line["y"] + line["h"], rows[2]["y"] + 4,
+                        "线不能盖到第二排那站身上：%s / %s" % (line, rows[2]))
 
                     # ② Esc 放弃：线、纱、拖起来的胶囊全部收回去，一个顺序请求都不许发。
                     page.keyboard.press("Escape")
@@ -1109,10 +1111,15 @@ class QrViewportBrowserTest(unittest.TestCase):
                     geom = trip_geom()
                     rows = geom["rows"]
                     self.assertEqual(["A", "B", "C"], [r["stop"] for r in rows], rows)
-                    self.assertLess(abs(rows[0]["y"] - rows[2]["y"]), 4,
-                                    "前提：三站横在一排：%s" % rows)
+                    # 前提：两列排、三站折两排——头两站同高，第三站折到第二排同列。
+                    self.assertLess(abs(rows[0]["y"] - rows[1]["y"]), 4,
+                                    "前提：头两站同在一排：%s" % rows)
+                    self.assertGreater(rows[2]["y"], rows[1]["y"] + 8,
+                                       "前提：第三站折到第二排：%s" % rows)
+                    self.assertAlmostEqual(rows[1]["x"], rows[2]["x"], delta=3, msg=str(rows))
 
-                    # ① 把 B 拖到 C 的右半：线是 C 右边那条竖线，松手 B 落在 C 之后。
+                    # ① 把 B 拖到 C 上：摘掉 B 之后剩下 A 与 C 折返，C 是最后一位，
+                    # 「C 之后」那道缝就是 C 下沿——画一条横线压着它，松手 B 落在 C 之后。
                     press_chip("B")
                     page.mouse.move(rows[2]["x"] + rows[2]["w"] - 6,
                                     rows[2]["y"] + rows[2]["h"] / 2, steps=8)
@@ -1120,23 +1127,31 @@ class QrViewportBrowserTest(unittest.TestCase):
                     geom = trip_geom()
                     rows, line = geom["rows"], geom["line"]
                     self.assertIsNotNone(line, "拖到 C 上要有落点线")
+                    self.assertGreater(line["w"], 40,
+                                       "最后一位之后是横线，不是竖线：%s" % line)
                     self.assertAlmostEqual(
-                        line["x"] + line["w"] / 2, rows[2]["x"] + rows[2]["w"], delta=4,
-                        msg="线要画在 C 的右沿（真正会落下的位置）：%s vs %.1f"
-                            % (line, rows[2]["x"] + rows[2]["w"]))
+                        line["y"] + line["h"], rows[2]["y"] + rows[2]["h"], delta=4,
+                        msg="线要压在 C 的下沿（真正会落下的位置）：%s vs %s"
+                            % (line, rows[2]))
+                    self.assertGreaterEqual(
+                        line["x"], rows[2]["x"] - 4,
+                        "横线要落在 C 这一列里：%s / %s" % (line, rows[2]))
+                    self.assertLessEqual(
+                        line["x"] + line["w"], rows[2]["x"] + rows[2]["w"] + 4,
+                        "横线不许越出 C 那一列：%s / %s" % (line, rows[2]))
                     page.mouse.up()
                     self._wait_orders(page, orders, 1)
                     self.assertEqual(["A", "C", "B"], orders[-1].get("order"), orders)
                     self.assertEqual(["一楼", "三楼", "二楼"], self._routine_places(page))
 
-                    # ② 停在 B 自己原来那一格（A 与 C 之间）：算出的位次就是它现在的位置，
-                    # 线落在这一格的中间，松手什么都不动、也不该发顺序——画着一条线却悄悄挪一位
-                    # 才是真的「线不对」。
+                    # ② 指在 B 自己那一格上：算出的位次就是它现在的位置，松手什么都不动、
+                    # 也不该发顺序——画着一条线却悄悄挪一位才是真的「线不对」。
                     geom = trip_geom()
                     rows = geom["rows"]
+                    self.assertEqual(["A", "C", "B"], [r["stop"] for r in rows], rows)
                     press_chip("B")
-                    page.mouse.move((rows[0]["x"] + rows[0]["w"] + rows[2]["x"]) / 2,
-                                    rows[0]["y"] + rows[0]["h"] / 2, steps=8)
+                    page.mouse.move(rows[2]["x"] + rows[2]["w"] / 2,
+                                    rows[2]["y"] - 6, steps=8)
                     page.wait_for_timeout(60)
                     page.mouse.up()
                     page.wait_for_timeout(300)
@@ -5193,6 +5208,14 @@ class QrViewportBrowserTest(unittest.TestCase):
                             page.wait_for_function(
                                 "() => document.querySelectorAll('.agent-proc-sum').length === 6",
                                 timeout=15000)
+                            # 面板展开时会先演一遍开机动画（page.html playAgentWake，约 1.4 秒）：
+                            # 这段里记录区内容被定成透明且 pointer-events:none，收起前还会自己
+                            # 贴一次底。六轮桩回复跑得比动画快，量早了就是量在动画中途——
+                            # 摘要行会被那一下贴底顶走（实测 95px），行也不接受点击。
+                            page.wait_for_function(
+                                "() => { const log = document.getElementById('agent-log');"
+                                " return !!log && !log.dataset.waking; }", timeout=15000)
+                            page.wait_for_timeout(300)
                             before = page.evaluate(folded)
                             beforeGeom = page.evaluate(opened)
                             # 默认折起：六行摘要都在、都是折的，最后那一轮的行一行都不显示。
@@ -5555,14 +5578,19 @@ class QrViewportBrowserTest(unittest.TestCase):
                 try:
                     open_authed_page(context, page, self.base, TOKEN)
                     page.set_default_timeout(15000)
-                    # 图钉只属于「游标拿出来了」这个状态（trip.js markerVisible 要 cursorMode），
-                    # 先点侧栏那枚游标按钮——比演示视频里「把小针拖到博雅居」多一步拉出游标，
-                    # 但用户看到的仍是同一套动作。
-                    page.locator(".map-cursor-tool").click()
+                    # 图钉就是「我在哪」：选过起点就常亮（准星那颗按钮已按用户 11-24
+                    # 「功能重叠了」删掉），不用先把它叫出来。
                     page.wait_for_function(
                         "() => { const m = document.querySelector('.map-here-marker');"
                         " return m && !m.hidden && m.offsetHeight > 0; }",
                         timeout=20000)
+                    # 先等地图落到 3D 那一档。2D 草图先出、随后 3D 接手会换一次投影，
+                    # 针的屏幕位置跟着变（实测 translate x 207 → 157.7）；不等稳就量，
+                    # 「按右键后 x 变大」比的是两张不同投影的图。
+                    page.wait_for_function(
+                        "() => { const h = document.getElementById('trip-map');"
+                        " return !!h && h.dataset.map3d === '1'; }", timeout=20000)
+                    page.wait_for_timeout(400)
                     before = marker_state(page)
                     offset_before = marker_offset(page)
                     self.assertTrue(before["present"], "没有那枚「我在哪」的图钉")
@@ -5825,8 +5853,15 @@ class QrViewportBrowserTest(unittest.TestCase):
         文档一直写着「点别处回来还是那张图」，实际只有「收起」按钮和 Esc 两条路径
         （page.html 里 #agent-collapse 与 keydown Escape），点概览、点别处地图都还
         缩在 132 的扁带里，等于许诺了做不到的事。这条按数字锁住：点输入条抬头
-        （dock awake、wrap 让位）→ 点顶栏那个「群务台」标志 → dock 回 idle、wrap 回满高；
-        高度不到 200 时 trip.js:86 会把地图换成行程条，所以抬头后的下限按 200 卡。
+        → 点顶栏那个「群务台」标志 → dock 回 idle、wrap 回满高。
+
+        抬头那一段原来是「地图让位」：map wrap 压到 300，宽度不到 720 再压到 132。
+        page.html:955 那段注释把这条规则撤了（390 实测 388 → 300 会让地图和行程
+        在开合之间忽大忽小，改成对话只在下面长、多出的高度交给 main 滚）。所以这里
+        不再要求抬头后变矮，改成锁住撤掉让位之后真正要保的东西：地图仍是一张看得见的
+        图（wrap ≥ 200，低于 200 trip.js:86 会把它换成行程条），而抬头后输入框必须
+        落在视口里——撤让位之后它有 534px 掉到屏幕外（390×844 实测顶 1134，视口 844），
+        键盘一弹就盖在空处，看不见自己打给谁（page.html 的 revealAgentForm 修的就是这个）。
         """
         plan = {
             "origin": None,
@@ -5847,9 +5882,14 @@ class QrViewportBrowserTest(unittest.TestCase):
         measure = """() => {
             const dock = document.getElementById('agent-dock');
             const wrap = document.querySelector('.trip-map-wrap');
+            const input = document.getElementById('agent-input');
+            const box = input ? input.getBoundingClientRect() : null;
             return {
                 state: dock ? (dock.dataset.state || '') : 'no-dock',
                 wrapH: wrap ? Math.round(wrap.getBoundingClientRect().height) : -1,
+                inputTop: box ? Math.round(box.top) : -1,
+                inputBottom: box ? Math.round(box.bottom) : -1,
+                vh: window.innerHeight,
             };
         }"""
         with sync_playwright() as playwright:
@@ -5876,19 +5916,24 @@ class QrViewportBrowserTest(unittest.TestCase):
                     page.wait_for_function(
                         "() => (document.getElementById('agent-dock') || {}).dataset"
                         " && document.getElementById('agent-dock').dataset.state === 'awake'")
-                    # 让位那条是 260ms 的过渡，等它落定再量；不等就量到中间帧。
-                    # 参数变了：cc382c4 之后 ≤1099 抬头是 300（待机 46vh，390×844 实测 388），
-                    # 不再是 132 那条扁带——对话时地图还得是一张看得见的图。
+                    # 生长动画 240ms + 落定后那次「把输入框拉回视口」，等它走完再量。
                     page.wait_for_function(
-                        "() => { const w = document.querySelector('.trip-map-wrap');"
-                        " return !!w && w.getBoundingClientRect().height <= 320; }",
+                        "() => { const b = document.getElementById('agent-input');"
+                        " if (!b) return false; const r = b.getBoundingClientRect();"
+                        " return r.bottom <= window.innerHeight && r.top >= 0; }",
                         timeout=5000)
+                    page.wait_for_timeout(300)
                     awake = self._eval_alive(page, measure)
-                    self.assertLess(awake["wrapH"], idle["wrapH"],
-                                    "抬头后地图没让位：%s → %s" % (idle, awake))
                     self.assertGreaterEqual(
                         awake["wrapH"], 200,
                         "抬头后地图被压到 200 以下，trip.js 会把它换成行程条：%s" % awake)
+                    self.assertGreaterEqual(
+                        awake["inputTop"], 0,
+                        "抬头后输入框跑到视口上边之外：%s" % awake)
+                    self.assertLessEqual(
+                        awake["inputBottom"], awake["vh"],
+                        "抬头后输入框掉到视口下面（%d > %d），键盘一弹就盖在空处：%s"
+                        % (awake["inputBottom"], awake["vh"], awake))
 
                     # 点顶栏左上角那个「群务台」标志。抬头时概览（#overview 就是 .summary）
                     # 已经被藏掉了，量不到也点不到；顶栏那条一直在，是真实用户会去点的地方。
@@ -6255,8 +6300,9 @@ class QrViewportBrowserTest(unittest.TestCase):
         """回复里永远有一行过程摘要，逐行过程点一下才展开（用户 11-22 定的）。
 
         这一版卖点就是看得见它怎么想、调了什么，但默认不摊开：每轮回复里都有一行
-        `.agent-proc-sum`（写着 思考 / 调用工具 N），行本身折在下面，点它才展开。
-        这条锁三件事——摘要一定可见且说得出做了什么、折叠时行确实不显示（不是只有
+        `.agent-proc-sum`（写着「思考 N 秒」，用户 11-24 把三合一摘要收成这一行），
+        行本身折在下面，点它才展开。
+        这条锁三件事——摘要一定可见且说得出想了多久、折叠时行确实不显示（不是只有
         class 变了）、点开之后行原样露出来（标签还是 读/想/调）。
         """
         probe = """() => {
@@ -6305,14 +6351,16 @@ class QrViewportBrowserTest(unittest.TestCase):
                                 "changed": False, "session_id": "s-proc", "trace": []})
                             page.wait_for_function(
                                 "() => { const s = document.querySelector('.agent-proc-sum');"
-                                " return !!s && s.textContent.indexOf('整理结果') >= 0; }", timeout=15000)
+                                " return !!s && /思考\\s*\\d+\\s*秒/.test(s.textContent); }",
+                                timeout=15000)
                             collapsed = page.evaluate(probe)
                             self.assertFalse(collapsed["head"], "那行标题已经去掉：%s" % collapsed)
                             self.assertFalse(collapsed["hidden"], collapsed)
-                            # 摘要一定在、一定看得见、一定说得出这一轮做了什么。
+                            # 摘要一定在、一定看得见、一定说得出这一轮想了多久。
                             self.assertTrue(collapsed["sumVisible"], collapsed)
-                            self.assertIn("思考", collapsed["sum"], collapsed)
-                            self.assertIn("调用工具", collapsed["sum"], collapsed)
+                            self.assertRegex(
+                                collapsed["sum"], r"思考\s*\d+\s*秒",
+                                "摘要行没写出想了多久：%s" % (collapsed,))
                             # 手机档摘要是一个够点的手指靶（44px），桌面是紧凑一行，两者都必须在。
                             if width <= 760:
                                 self.assertGreaterEqual(collapsed["sumSize"]["h"], 44, collapsed)
@@ -7279,20 +7327,23 @@ class QrViewportBrowserTest(unittest.TestCase):
         for raw in ("set_place", "plan_route", "poi_near", "points", "radius_m"):
             self.assertNotIn(raw, text)
 
-    def test_voice_hold_does_not_wake_the_dock_and_only_a_transcript_sends(self) -> None:
-        """按住说话：待机态按住不许把 dock 顶开，只有真拿到转写才发送。
+    def test_voice_tap_stops_on_second_click_and_hold_still_works(self) -> None:
+        """语音输入两条路：鼠标点一下开始、再点一下结束；手机按住说话、松手发送。
 
-        `#agent-voice` 以前是 `click` 里先 `wakeAgentDock()` 再 `rec.start()`：一按麦克风
-        待机输入条就被顶开，而且按住期间没法上滑取消。这里用桩 `SpeechRecognition`
-        锁四条失败路径（缺一条这条交互就回到「点一下就弹对话框」）：
-        ① 按住期间 `#agent-dock` 仍是 idle，全屏遮罩在；
-        ② 桩不吐结果就松手：不发送、不展开，遮罩收起；
-        ③ 桩吐结果：先把 dock 置 awake，再出一条文本等于转写的气泡（顺序反了就是先弹空框）；
-        ④ 按住上滑 60px 再松手：abort 被调用，一条都不发。
-        ⑤ 反向锁：遮罩盖住页签是为了挡住「按住时随手一点跳走」，不是把页签永久埋掉——
-        按住期间页签中心的命中点必须是遮罩（页签本身仍在、仍有尺寸），松开后同一坐标
-        必须重新落在页签上、且真点得动（`aria-selected` 翻到设置页）。遮罩要是抬上去
-        忘了收，这条就红，而不是等人肉发现「设置点不开了」。
+        `#agent-voice` 以前只有「按住」这一条：鼠标按下抬起是同一瞬间，于是点一下就
+        自动停止转写（用户 11-24 报「点击录音键后自动停止」）。这里用桩
+        `SpeechRecognition` 锁住现在的契约，缺一条就退回「点一下就停」：
+        ① 鼠标点一下：`rec.start` 一次、dock 仍 idle、全屏遮罩在；
+        ② 抬起（mouse.up）不许结束录音——这正是旧 bug 的地方；
+        ③ 再点一下：`rec.stop` 一次，遮罩留着显示「正在转写」，等 onend 才发；
+        ④ 转写到达并 onend：先 awake，再出一条文本等于转写的气泡；
+        ⑤ 空转写：一个字都没有就不许发，遮罩收起、dock 不展开；
+        ⑥ 触控按住（pointerType=touch）：按下开始、抬起 stop，是手机那条路；
+        ⑦ 触控上滑 60px 再松手：abort 被调用，一条都不发；
+        ⑧ Escape 取消正在录的这一条；
+        ⑨ 反向锁：遮罩盖住页签是为了挡住「录音时随手一点跳走」，不是把页签永久埋掉——
+        录音期间页签中心的命中点必须是遮罩（页签本身仍在、仍有尺寸），结束后同一坐标
+        必须重新落在页签上、且真点得动（`aria-selected` 翻到设置页）。
         """
         stub = """
             (() => {
@@ -7311,9 +7362,15 @@ class QrViewportBrowserTest(unittest.TestCase):
         state = """() => {
             const dock = document.getElementById('agent-dock');
             const scrim = document.querySelector('.voice-scrim');
+            const voice = document.getElementById('agent-voice');
+            const status = scrim ? scrim.querySelector('.voice-status') : null;
             return {
               state: dock ? dock.getAttribute('data-state') : null,
               scrimOn: !!(scrim && !scrim.hidden && Number(getComputedStyle(scrim).opacity) > 0.5),
+              status: status ? status.textContent : '',
+              // 录音中 = 页面自己挂在按钮上的状态（page.html 语音开/关各写一次）。
+              // 老 bug「点一下就停」在这里会立刻变回 false，所以它认得出录音有没有真的在跑。
+              recording: !!(voice && voice.dataset.listening === 'true'),
               bubbles: Array.from(document.querySelectorAll('#agent-log .agent-line-user'))
                           .map(n => n.textContent),
               stub: window.__voiceStub
@@ -7362,76 +7419,46 @@ class QrViewportBrowserTest(unittest.TestCase):
                                     "待机时页签中心就点不到页签了（还没按住）：%s" % idleHit)
                     self.assertTrue(idleHit["tabVisible"], "页签在待机时不可见：%s" % idleHit)
 
-                    # ① 待机态按住
+                    # ① 鼠标点一下：开始，但不展开 dock
                     page.mouse.move(spot["x"], spot["y"])
                     page.mouse.down()
                     page.wait_for_timeout(250)
-                    held = page.evaluate(state)
-                    self.assertEqual(held["state"], "idle",
-                                     "按住麦克风时 dock 被展开了：%s" % held)
-                    self.assertTrue(held["scrimOn"], "按住麦克风时没有全屏遮罩：%s" % held)
-                    self.assertEqual(held["stub"]["start"], 1, "rec.start 没被调一次：%s" % held)
-                    # ⑤ 按住期间：页签被遮罩挡着（不是被藏起来——它仍在、仍有尺寸）
+                    tapped = page.evaluate(state)
+                    self.assertEqual(tapped["state"], "idle",
+                                     "点麦克风时 dock 被展开了：%s" % tapped)
+                    self.assertTrue(tapped["scrimOn"], "点麦克风时没有全屏遮罩：%s" % tapped)
+                    self.assertEqual(tapped["stub"]["start"], 1, "rec.start 没被调一次：%s" % tapped)
+                    # ⑨ 录音期间：页签被遮罩挡着（不是被藏起来——它仍在、仍有尺寸）
                     heldHit = page.evaluate(hit)
                     self.assertFalse(heldHit["onTab"],
-                                     "按住说话时页签中心还是命中的页签，遮罩没挡住：%s" % heldHit)
+                                     "录音时页签中心还是命中的页签，遮罩没挡住：%s" % heldHit)
                     self.assertTrue(heldHit["inScrim"],
-                                    "按住时挡在页签上的是别的东西，不是语音遮罩：%s" % heldHit)
+                                    "录音时挡在页签上的是别的东西，不是语音遮罩：%s" % heldHit)
                     self.assertGreater(heldHit["tabW"], 0, "页签被动没了尺寸：%s" % heldHit)
                     self.assertGreater(heldHit["tabH"], 0, "页签被动没了尺寸：%s" % heldHit)
                     self.assertTrue(heldHit["tabVisible"],
                                     "遮罩把页签整个藏起来了（该盖不该藏）：%s" % heldHit)
 
-                    # ② 不吐结果就松手
+                    # ② 抬起不许收工：旧 bug 就是在这儿停的
                     page.mouse.up()
-                    page.evaluate("() => window.__rec.onend && window.__rec.onend({})")
-                    page.wait_for_timeout(1200)
-                    silent = page.evaluate(state)
-                    self.assertEqual(silent["bubbles"], [],
-                                     "没拿到转写却发了一条：%s" % silent)
-                    self.assertEqual(silent["state"], "idle",
-                                     "没听清就把 dock 顶开了：%s" % silent)
-                    self.assertFalse(silent["scrimOn"], "没听清之后遮罩没收：%s" % silent)
-                    # ⑤ 松开之后：同一坐标重新命中页签
-                    afterHit = page.evaluate(hit)
-                    self.assertTrue(afterHit["onTab"],
-                                    "松开之后页签中心仍被遮罩挡着（设置再也点不开）：%s" % afterHit)
-
-                    # ② 之二 吐回来一个空转写：识别结果来了但一个字都没有，
-                    # 这条路径跟「压根没有 onresult」不是一回事（那条只走到 onend）。
-                    # 空串一样不许发出去，也不许把 dock 顶开。
-                    sp = page.evaluate(centre)
-                    page.mouse.move(sp["x"], sp["y"])
-                    page.mouse.down()
                     page.wait_for_timeout(200)
-                    page.mouse.up()
-                    page.wait_for_timeout(100)
-                    page.evaluate(
-                        """() => { const r = window.__rec;
-                             r.onresult && r.onresult({results: [[{transcript: '', confidence: 0}]]});
-                             r.onend && r.onend({}); }"""
-                    )
-                    page.wait_for_timeout(1200)
-                    blank = page.evaluate(state)
-                    self.assertEqual(blank["bubbles"], [],
-                                     "空转写也发了一条消息：%s" % blank)
-                    self.assertEqual(blank["state"], "idle",
-                                     "空转写把 dock 顶开了：%s" % blank)
-                    self.assertFalse(blank["scrimOn"],
-                                     "空转写之后遮罩没收：%s" % blank)
-                    page.wait_for_timeout(300)
-                    blankHit = page.evaluate(hit)
-                    self.assertTrue(blankHit["onTab"],
-                                    "空转写之后页签被遮罩挡着：%s" % blankHit)
+                    released = page.evaluate(state)
+                    self.assertEqual(released["stub"]["stop"], 0,
+                                     "鼠标一抬起就停了录音（点一下就自动停止）：%s" % released)
+                    self.assertTrue(released["scrimOn"], "抬起之后遮罩没了：%s" % released)
+                    self.assertTrue(released["recording"], "抬起之后不再录音了：%s" % released)
 
-                    # ③ 吐结果：先 awake 再出气泡
-                    page.evaluate("() => { document.getElementById('agent-log').innerHTML = ''; }")
-                    spot = page.evaluate(centre)
-                    page.mouse.move(spot["x"], spot["y"])
+                    # ③ 再点一下：才真停
                     page.mouse.down()
-                    page.wait_for_timeout(200)
                     page.mouse.up()
-                    page.wait_for_timeout(100)
+                    page.wait_for_timeout(200)
+                    stopped = page.evaluate(state)
+                    self.assertEqual(stopped["stub"]["stop"], 1,
+                                     "第二次点击没有 rec.stop：%s" % stopped)
+                    self.assertTrue(stopped["scrimOn"], "停完遮罩立刻没了（看不到正在转写）：%s" % stopped)
+                    self.assertIn("正在转写", stopped["status"], "停完没提示正在转写：%s" % stopped)
+
+                    # ④ 转写到达 + onend：先 awake 再出气泡
                     said = "明天下午三点去图文信息楼取快递"
                     page.evaluate(
                         """(text) => { const r = window.__rec;
@@ -7446,19 +7473,98 @@ class QrViewportBrowserTest(unittest.TestCase):
                     self.assertEqual(done["bubbles"], [said],
                                      "气泡文本不等于转写：%s" % done)
 
-                    # ④ 上滑取消
+                    # ⑤ 空转写：点开、点停、识别器吐空串，一条都不发
+                    page.evaluate("() => { document.getElementById('agent-log').innerHTML = ''; }")
                     spot = page.evaluate(centre)
                     page.mouse.move(spot["x"], spot["y"])
                     page.mouse.down()
-                    page.wait_for_timeout(150)
-                    page.mouse.move(spot["x"], spot["y"] - 90, steps=6)
                     page.mouse.up()
+                    page.wait_for_timeout(150)
+                    page.mouse.down()
+                    page.mouse.up()
+                    page.wait_for_timeout(150)
+                    page.evaluate(
+                        """() => { const r = window.__rec;
+                             r.onresult && r.onresult({results: [[{transcript: '', confidence: 0}]]});
+                             r.onend && r.onend({}); }"""
+                    )
+                    page.wait_for_timeout(1200)
+                    blank = page.evaluate(state)
+                    self.assertEqual(blank["bubbles"], [],
+                                     "空转写也发了一条消息：%s" % blank)
+                    self.assertFalse(blank["scrimOn"],
+                                     "空转写之后遮罩没收：%s" % blank)
+                    self.assertFalse(blank["recording"], "空转写之后还在录音：%s" % blank)
+                    page.wait_for_timeout(300)
+                    blankHit = page.evaluate(hit)
+                    self.assertTrue(blankHit["onTab"],
+                                    "空转写之后页签被遮罩挡着：%s" % blankHit)
+
+                    # ⑥ 触控按住：按下开始、抬起 stop（手机那条路）
+                    page.evaluate("() => { document.getElementById('agent-log').innerHTML = ''; }")
+                    page.evaluate(
+                        """(sel) => { document.getElementById('agent-voice').dispatchEvent(
+                             new PointerEvent('pointerdown',
+                               {pointerType: 'touch', pointerId: 7, clientY: 400,
+                                bubbles: true, cancelable: true})); }""", "")
+                    page.wait_for_timeout(200)
+                    touchHeld = page.evaluate(state)
+                    self.assertTrue(touchHeld["scrimOn"], "触控按住没有遮罩：%s" % touchHeld)
+                    page.evaluate(
+                        """() => { document.getElementById('agent-voice').dispatchEvent(
+                             new PointerEvent('pointerup',
+                               {pointerType: 'touch', pointerId: 7, clientY: 400,
+                                bubbles: true, cancelable: true})); }""")
+                    page.wait_for_timeout(200)
+                    touchUp = page.evaluate(state)
+                    self.assertGreaterEqual(touchUp["stub"]["stop"], 1,
+                                            "触控抬起没有 stop 录音：%s" % touchUp)
+                    touchSaid = "把取快递挪到明天"
+                    page.evaluate(
+                        """(text) => { const r = window.__rec;
+                             r.onresult && r.onresult({results: [[{transcript: text, confidence: .9}]]});
+                             r.onend && r.onend({}); }""",
+                        touchSaid,
+                    )
+                    page.wait_for_timeout(600)
+                    touchDone = page.evaluate(state)
+                    self.assertEqual(touchDone["bubbles"], [touchSaid],
+                                     "按住说话拿到的转写没发出去：%s" % touchDone)
+
+                    # ⑦ 触控上滑取消：按住 → 上滑 60px → 松手，一条都不发
+                    page.evaluate("() => { document.getElementById('agent-log').innerHTML = ''; }")
+                    page.evaluate(
+                        """() => { const b = document.getElementById('agent-voice');
+                             b.dispatchEvent(new PointerEvent('pointerdown',
+                               {pointerType: 'touch', pointerId: 8, clientY: 400,
+                                bubbles: true, cancelable: true}));
+                             b.dispatchEvent(new PointerEvent('pointermove',
+                               {pointerType: 'touch', pointerId: 8, clientY: 300,
+                                bubbles: true, cancelable: true}));
+                             b.dispatchEvent(new PointerEvent('pointerup',
+                               {pointerType: 'touch', pointerId: 8, clientY: 300,
+                                bubbles: true, cancelable: true})); }""")
                     page.wait_for_timeout(400)
                     cancelled = page.evaluate(state)
-                    self.assertEqual(cancelled["bubbles"], [said],
-                                     "上滑取消之后又发了一条：%s" % cancelled)
+                    self.assertEqual(cancelled["bubbles"], [],
+                                     "上滑取消之后发了消息：%s" % cancelled)
                     self.assertGreaterEqual(cancelled["stub"]["abort"], 1,
                                             "上滑取消没有 abort 录音：%s" % cancelled)
+
+                    # ⑧ Escape 取消正在录的这一条
+                    page.evaluate(
+                        """() => { document.getElementById('agent-voice').dispatchEvent(
+                             new PointerEvent('pointerdown',
+                               {pointerType: 'touch', pointerId: 9, clientY: 400,
+                                bubbles: true, cancelable: true})); }""")
+                    page.wait_for_timeout(150)
+                    before_esc = page.evaluate(state)["stub"]["abort"]
+                    page.keyboard.press("Escape")
+                    page.wait_for_timeout(400)
+                    escaped = page.evaluate(state)
+                    self.assertGreater(escaped["stub"]["abort"], before_esc,
+                                       "Escape 没取消录音：%s" % escaped)
+                    self.assertFalse(escaped["scrimOn"], "Escape 之后遮罩没收：%s" % escaped)
 
                     # ⑤ 收尾：这一路按过、滑过、收过之后，页签必须还能真的点开——
                     # 命中了但点不动（被别的浮层吃掉事件）等于同一个 bug 换了个样子。
@@ -7481,16 +7587,19 @@ class QrViewportBrowserTest(unittest.TestCase):
     def test_first_open_hides_the_red_bar_while_tasks_still_fail(self) -> None:
         """打开就爆红：页面可能来自 Service Worker 缓存，后端口还没起来。
         前几次取待办失败要静默重试，界面不许出红条、标题不许变成「加载失败」；
-        重试用完还是不通，才允许报错——失败要被说出来，不能被吞掉。
+        一直不通也不许在待办上报错（用户 11-24：演示时后端重启露出这句不能出现），
+        说明连不上的活儿归顶部那条 net-bar。
         """
         probe = """() => {
             const bar = document.getElementById('action-feedback');
             const head = document.getElementById('headline');
+            const net = document.getElementById('net-bar');
             return {
                 hidden: !!bar.hidden,
                 state: bar.dataset.state || null,
                 message: (document.getElementById('feedback-message').textContent || '').trim(),
                 headline: head ? head.textContent.trim() : '',
+                net: net ? !net.hidden : false,
             };
         }"""
 
@@ -7522,18 +7631,32 @@ class QrViewportBrowserTest(unittest.TestCase):
                 finally:
                     safe_close(context)
 
-                # 情形二：一直失败。重试用完必须报错，且报的是真原因。
+                # 情形二：一直失败。待办这块照样一声不响地重试，红条与「加载失败」都不许出现，
+                # 只在顶部那条 net-bar 上说清「连不上、当前只读」。
                 context = browser.new_context(viewport={"width": 1440, "height": 900})
                 page = context.new_page()
                 broken = {"calls": 0, "aborted": 0}
                 try:
                     page.route("**/api/tasks**", failing_route(broken, 999))
                     open_authed_page(context, page, self.base, TOKEN)
-                    page.wait_for_selector("#action-feedback:not([hidden])", timeout=20000)
-                    loud = page.evaluate(probe)
-                    self.assertEqual(loud["state"], "error", loud)
-                    self.assertIn("待办读取失败", loud["message"])
-                    self.assertGreaterEqual(broken["calls"], 6, "重试次数有上限，兜底提示只用一次")
+                    page.wait_for_selector("#net-bar:not([hidden])", timeout=20000)
+                    page.wait_for_timeout(5000)
+                    quiet = page.evaluate(probe)
+                    self.assertTrue(quiet["hidden"], quiet)
+                    self.assertNotIn("待办读取失败", quiet["message"])
+                    self.assertNotEqual(quiet["headline"], "加载失败", quiet)
+                    # 不许「试几次就放弃」：不数固定次数——退避是 400ms 起、×1.6 放大到 5s，
+                    # 数固定次数等于把「net-bar 几秒才出现」这个与产品无关的时序写进断言
+                    # （实测 6 秒窗口里正好落在 5 次，红过）。改成看它还会不会再试两次：
+                    # 最长间隔 5s，15 秒内两次都等不到才是真的停了。
+                    target = broken["calls"] + 2
+                    deadline = time.time() + 15
+                    while broken["calls"] < target and time.time() < deadline:
+                        page.wait_for_timeout(200)
+                    self.assertGreaterEqual(
+                        broken["calls"], target,
+                        "静默重试要接着来，不能试几次就放弃：%s" % broken)
+                    self.assertTrue(quiet["net"], "连不上要说在 net-bar 上，不许彻底沉默")
                 finally:
                     safe_close(context)
             finally:

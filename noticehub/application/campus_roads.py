@@ -1066,8 +1066,15 @@ def road_leg(
         path = road_line([a, b], detail=detail)
     except (KeyError, IndexError, TypeError, ValueError, OverflowError):
         return {"path": None, "degraded": True, "reason": "missing_data"}
-    straight = len(path) <= 2 and _straight_crosses_obstacle(a, b)
-    result = {"path": path, "degraded": straight, "reason": "straight" if straight else "routed"}
+    # 同一栋楼里连着两件事：这一段长度是 0，不该拿它去判「穿不穿楼」——采样点落在这栋楼
+    # 自己身上，必然判成穿楼，界面就会给同一地点的两站挂一句「没接上路网」，纯属诬告
+    # （用户 11-24 现场：图书馆 还书 → 图书馆 补看《概率论》，18:00 与 18:10 两段都被标了）。
+    span = math.hypot(b[0] - a[0], b[1] - a[1])
+    if span < 1.0:
+        result = {"path": path, "degraded": False, "reason": "same_place"}
+    else:
+        straight = len(path) <= 2 and _straight_crosses_obstacle(a, b)
+        result = {"path": path, "degraded": straight, "reason": "straight" if straight else "routed"}
     if detail:
         # 「这条路是哪来的」由画线的那个函数给：graph 是登记道路，grid 是避让障碍走出来的格子路。
         result["mode"] = str(detail[0].get("mode") or "")

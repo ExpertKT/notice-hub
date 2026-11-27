@@ -20,8 +20,13 @@ from noticehub.application.campus_roads import _polyline_length, road_leg
 WALK_M_PER_MIN = 70.0      # 含进楼、找教室、等电梯，比纯步行速度略保守
 DWELL_MIN = 10             # 每件事在楼里停留的默认分钟数
 DAY_START = "08:00"
-DAY_END = "19:00"
+# 一天排到几点：19:00 太早——下课之后才是学生真能出门的那一段，晚饭后的取快递、
+# 还书、跑步全被砍掉，排出来只剩一趟（用户 11-24：这数据不仿真）。
+DAY_END = "21:30"
 MIN_WINDOW_MIN = 25        # 短于这个数的空隙不值得专门跑一趟
+# 用户自己拖进行程的那一站不受 DAY_END 约束：他既然亲手排了，就把这一趟走到这里为止，
+# 不把别的站挤出去，也不单独另起一趟（那看起来像「我拖进来的一下跑到第二趟去了」）。
+FORCED_DAY_END = "23:30"
 
 # 「没说地点」那一栏的口径：超过这个天数的旧通知不再堆进来，
 # 上限之外的不悄悄丢掉，而是标 truncated 让界面自己说「还有 N 件」。
@@ -344,6 +349,16 @@ def _group_with_manual(
     return [buckets[index] for index in sorted(buckets)] + _group_by_zone(rest)
 
 
+def _deadline_first(
+    stops: list[dict[str, Any]], origin: dict[str, Any] | None, day: dt.date
+) -> list[dict[str, Any]]:
+    """今天有截止时间的那几件先走（早的先走），其余的照最近邻接在后面。"""
+    must = [stop for stop in stops if stop.get("deadline") and stop["deadline"].date() == day]
+    rest = [stop for stop in stops if stop not in must]
+    must.sort(key=lambda stop: stop["deadline"])
+    return must + _order_stops(rest, must[-1]["place"] if must else origin)
+
+
 def _build_trip(
     stops: list[dict[str, Any]],
     *,
@@ -354,8 +369,11 @@ def _build_trip(
     speed: float,
     order: Sequence[str] = (),
 ) -> tuple[dict[str, Any], list[dict[str, Any]], list[str]]:
-    """排一趟。装不下的部分单独返回，不悄悄丢掉。"""
+    """排一趟：时间顺序定了就排进去，塞不下的兜底始终是空的。"""
     ordered = _apply_manual_order(stops, origin, order)
+    # 写着今天几点前办完的，先走。用户手排过的顺序不碰：那是他自己定的。
+    if not order:
+        ordered = _deadline_first(ordered, origin, day)
     cursor_place = origin
     # 起点单独记下来：cursor_place 往下会被改成最后一站，回头就不知道这趟从哪出发了。
     from_place = origin
@@ -364,7 +382,6 @@ def _build_trip(
     placed: list[dict[str, Any]] = []
     overflow: list[dict[str, Any]] = []
     warnings: list[str] = []
-    limit = limit_minutes
     # 同一对楼只量一次：走的距离和画给地图的折线出自同一个结果，不会两个数打架。
     legs: dict[tuple[str, str], tuple[float, dict[str, Any] | None]] = {}
     can_route = len(ordered) <= MAX_ROUTED_STOPS
@@ -388,9 +405,12 @@ def _build_trip(
         deadline_minutes = None
         if stop["deadline"] and stop["deadline"].date() == day:
             deadline_minutes = stop["deadline"].hour * 60 + stop["deadline"].minute
-        if leave > limit or (deadline_minutes is not None and leave > deadline_minutes):
-            overflow.append(stop)
-            continue
+        # 每站停多久都是假定的，拿假定的时长反推「今天办不完」会直接吞掉用户的事
+        # （11-24 用户报的就是「改了时间，还书直接没了」）。所以截止时间只用来提醒，
+        # 出门时段也不再封顶：时间顺序对了就排进去，晚了就把几点到讲清楚。
+        if deadline_minutes is not None and arrives_minutes > deadline_minutes:
+            warnings.append("「%s」要求 %s 前办完，这一趟最快 %s 才到" % (
+                stop["title"], _minutes_clock(deadline_minutes), _minutes_clock(arrives_minutes)))
         placed.append(
             {
                 "kind": stop.get("kind", "task"),
@@ -425,6 +445,20 @@ def _build_trip(
         "last_place": cursor_place,
     }
     return trip, overflow, warnings
+
+
+def _dedupe_titles(stops: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """按标题去重，留第一条。标题是行程里唯一能对上人的东西（待办和常做事项都没有同一个 id）。"""
+    seen: set[str] = set()
+    kept: list[dict[str, Any]] = []
+    for stop in stops:
+        title = str(stop.get("title") or "").strip()
+        if title and title in seen:
+            continue
+        if title:
+            seen.add(title)
+        kept.append(stop)
+    return kept
 
 
 def _major_zone(placed: list[dict[str, Any]]) -> str:
@@ -463,6 +497,8 @@ def plan_day(
     pois: list[dict[str, Any]],
     lessons: Sequence[dict[str, Any]] = (),
     routines: Sequence[dict[str, Any]] = (),
+    extra: Sequence[dict[str, Any]] = (),
+    skip: Sequence[str] = (),
     order: Sequence[str] = (),
     groups: Sequence[Sequence[str]] = (),
     here: dict[str, Any] | None = None,
@@ -489,6 +525,33 @@ def plan_day(
         tasks, pois, now, today
     )
 
+    # 用户自己拖进行程的那几站：必须出现在行程里。已经在候选里的（常做事项、待办）
+    # 只记个名字，别排成两站；都不在才补一条候选。
+    forced: set[str] = set()
+    scheduled_titles = {str(stop.get("title") or "").strip() for stop in usable}
+    for item in extra:
+        title = " ".join(str(item.get("title") or "").split()) or "顺路办"
+        place = match_place(str(item.get("place") or ""), pois) or match_place(title, pois)
+        if place is None:
+            continue
+        forced.add(title)
+        if title in scheduled_titles:
+            continue
+        scheduled_titles.add(title)
+        usable.append(
+            {
+                "task_id": None,
+                "title": title,
+                "room": "",
+                "place": place,
+                "deadline": None,
+                "deadline_text": "",
+                "overdue": False,
+                "kind": "routine",
+                "minutes": int(item.get("minutes") or DWELL_MIN),
+            }
+        )
+
     for item in routines:
         place = match_place(str(item.get("place") or ""), pois)
         if place is None:
@@ -506,6 +569,15 @@ def plan_day(
                 "minutes": int(item.get("minutes") or DWELL_MIN),
             }
         )
+
+    # 用户说过「这一站今天不用去」：从候选里拿掉，别让它又从待办或常做事项里冒回来。
+    if skip:
+        dropped = {str(name).strip() for name in skip if str(name).strip()}
+        usable = [stop for stop in usable if str(stop.get("title") or "").strip() not in dropped]
+
+    # 同一件事只排一站：待办、常做事项、手加的那条常常撞同一个标题
+    # （「第一餐厅 吃饭」既是常做事项又被拖进来一次，排出来就是两趟一样的）。
+    usable = _dedupe_titles(usable)
 
     grouped = _group_with_manual(usable, groups)
     trips: list[dict[str, Any]] = []
@@ -528,6 +600,12 @@ def plan_day(
     for group in grouped:
         while seg_index < len(segments):
             limit = _clock_minutes(segments[seg_index]["end"])
+            # 用户今天亲手拖过东西，就不再按 19:00 收工：拖进来的那一趟排到 23:30，
+            # 排在它后面的几趟也得有地方站。以前只放宽被拖的那一趟，后面的整组被
+            # 19:00 这条线判成「今天没排进」，用户看到的就是「我拖进来一件，
+            # 之前的行程就没了」（11-24 报的）。
+            if forced:
+                limit = max(limit, _clock_minutes(FORCED_DAY_END))
             trip, spill, notes = _build_trip(
                 group,
                 origin=cursor_place,
@@ -548,7 +626,7 @@ def plan_day(
                             "task_id": stop.get("task_id"),
                             "title": stop["title"],
                             "place": stop["place"]["name"],
-                            "reason": "这一趟塞不下，建议明天上午或提前出发",
+                            "reason": stop.get("overflow_reason") or "这一趟塞不下，建议明天上午或提前出发",
                         }
                     )
                 break
@@ -565,9 +643,37 @@ def plan_day(
                         "task_id": stop.get("task_id"),
                         "title": stop["title"],
                         "place": stop["place"]["name"],
-                        "reason": reason,
+                        "reason": stop.get("overflow_reason") or reason,
                     }
                 )
+
+    # 用户自己拖进来的那一站，塞不进当天的空档也得出现：单独排一趟，并说清它排到了几点。
+    # 不这么做的话，拖一下只换来一句「今天没排进行程」，等于把用户的操作用通知退回去。
+    if forced and overflow:
+        slots = {str(stop.get("title") or "").strip(): stop for stop in usable}
+        for entry in list(overflow):
+            title = str(entry.get("title") or "").strip()
+            stop = slots.get(title)
+            if title not in forced or stop is None:
+                continue
+            trip, _spill, _notes = _build_trip(
+                [stop],
+                origin=cursor_place,
+                start_minutes=cursor,
+                limit_minutes=_clock_minutes(FORCED_DAY_END),
+                day=today,
+                speed=speed,
+            )
+            if not trip.get("ok"):
+                continue
+            trip.pop("last_place", None)
+            trips.append(trip)
+            cursor_place = stop["place"]
+            cursor = _clock_minutes(trip["end_at"]) + 5
+            overflow.remove(entry)
+            warnings.append(
+                "「%s」是你拖进来的，排在 %s，比今天剩下的空档晚了一点" % (title, trip["start_at"])
+            )
 
     checks = _checks(today_lessons, origin, windows, here, start=day_start)
     return {

@@ -28,7 +28,7 @@ from noticehub.application.campus import (
     load_schedule,
     match_place,
 )
-from noticehub.application.trips import DAY_START, plan_day
+from noticehub.application.trips import DAY_START, DWELL_MIN, plan_day
 from noticehub.timeutil import now_local
 
 PLAN_PATH = "/api/agent/plan"
@@ -42,6 +42,9 @@ TRIPS_FILE = "campus_plan_trips.json"
 # 「我现在在哪」：标了就按这儿算起点的路线。只存一份，隔天自动作废——
 # 昨天的位置留在今天会把人指到错的方向。
 HERE_FILE = "campus_here.json"
+# 手改的行程：拖进来的一站（add）和说过「今天不用去」的一站（skip）。
+# 行程要能随时增删、改完立刻生效（用户 11-24），所以这两笔都按天存，重排时一起读。
+ADJUST_FILE = "campus_plan_adjust.json"
 # 手排顺序是一次性的：攒着只会越读越乱，留两周足够回头看一眼。
 ORDER_KEEP_DAYS = 14
 
@@ -156,11 +159,13 @@ def today_plan(
         )
     order: list[str] = []
     groups: list[list[str]] = []
+    adjust: dict[str, list[Any]] = {"add": [], "skip": []}
     order_warning = ""
     here: dict[str, Any] | None = None
     try:
         order = load_plan_order(data_dir, now.date())
         groups = load_plan_groups(data_dir, now.date())
+        adjust = load_plan_adjust(data_dir, now.date())
         here = load_here(data_dir, now.date(), fallback=None if same_day else real_today)
     except ValueError as error:
         order_warning = str(error)
@@ -170,6 +175,8 @@ def today_plan(
         pois=pois,
         lessons=lessons,
         routines=routines,
+        extra=adjust["add"],
+        skip=adjust["skip"],
         order=order,
         groups=groups,
         # 存的是 id，排程要坐标：从地点表里取回完整那条；自由位置不在表里，
@@ -188,6 +195,13 @@ def today_plan(
             "，今天按远近排" if same_day else "，%s 按远近排" % now.date().isoformat()
         ))
     plan["lesson_count"] = len(lessons)
+    # 今天有哪几节课也一起给：用户问「下午 5 点去跑个步」，模型得能说「那会儿你在上实验课
+    # （16:00-17:40）」，而不是含糊地来一句「时间冲突」。
+    plan["lessons"] = [
+        {"name": item.get("name"), "start": item.get("start"), "end": item.get("end"), "place": item.get("place")}
+        for item in lessons
+        if str(item.get("weekday") or "") == str(now.isoweekday())
+    ]
     if duplicate_routines:
         plan["warnings"].append("跳过 %d 条重复的常做事项" % duplicate_routines)
     plan["poi_count"] = len(pois)
@@ -662,6 +676,114 @@ def load_plan_groups(data_dir: str | Path, day: dt.date) -> list[list[str]]:
 
 def _here_path(data_dir: Path) -> Path:
     return data_dir / HERE_FILE
+
+
+def _adjust_path(data_dir: Path) -> Path:
+    return data_dir / ADJUST_FILE
+
+
+def _read_adjust(data_dir: Path) -> dict[str, dict[str, list[Any]]]:
+    """整本手改账。文件不在就是空的；读坏了要说清楚，不能当成「用户没改过」。"""
+    path = _adjust_path(data_dir)
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {}
+    except ValueError:
+        raise ValueError("手改行程的文件坏了，先修好 %s" % path)
+    except OSError as error:
+        raise ValueError("读不到手改行程的文件：%s" % error)
+    if not isinstance(raw, dict):
+        raise ValueError("手改行程的文件坏了，先修好 %s" % path)
+    book: dict[str, dict[str, list[Any]]] = {}
+    for day, value in raw.items():
+        if not isinstance(value, dict):
+            raise ValueError("手改行程的文件坏了，先修好 %s" % path)
+        adds: list[dict[str, Any]] = []
+        for item in value.get("add") or []:
+            if not isinstance(item, dict):
+                continue
+            title = " ".join(str(item.get("title") or "").split())
+            if not title:
+                continue
+            adds.append(
+                {
+                    "title": title,
+                    "place": " ".join(str(item.get("place") or "").split()),
+                    "minutes": _minutes_value(item.get("minutes")),
+                }
+            )
+        skips = [
+            " ".join(" ".join(name.split()).split())
+            for name in (value.get("skip") or [])
+            if isinstance(name, str) and name.strip()
+        ]
+        if adds or skips:
+            book[str(day)] = {"add": adds, "skip": skips}
+    return book
+
+
+def load_plan_adjust(data_dir: str | Path, day: dt.date) -> dict[str, list[Any]]:
+    """某一天手加的站、手去掉的站。都没改过就是两个空表。"""
+    entry = _read_adjust(Path(data_dir)).get(day.isoformat()) or {}
+    return {"add": list(entry.get("add") or []), "skip": list(entry.get("skip") or [])}
+
+
+def _minutes_value(value: Any) -> int:
+    """一站待几分钟：没给就按默认停留，给了就夹在 5–240 之间。"""
+    try:
+        minutes = int(value)
+    except (TypeError, ValueError):
+        return DWELL_MIN
+    return max(5, min(240, minutes))
+
+
+def save_plan_adjust(settings: Any, payload: dict[str, Any]) -> dict[str, Any]:
+    """把一站拖进行程（action=add）或从今天的行程里去掉（action=skip）。
+
+    只记「这一天」这一站该不该去：待办和常做事项本身不动，明天照旧按远近排。
+    同一个标题再 add 一次就是把它从 skip 里撤回来，反之亦然——一次只留一个结论。
+    """
+    data_dir = _data_dir(settings)
+    action = str(payload.get("action") or "")
+    if action not in ("add", "skip"):
+        raise ValueError("action 只能是 add、skip")
+    # 不带日期就是今天：页面上拖一下就是「今天这一站」，没道理还要人先报日子。
+    day = (
+        _parse_order_day(payload.get("date"))
+        if str(payload.get("date") or "").strip()
+        else now_local().date()
+    )
+    title = " ".join(str(payload.get("title") or "").split())
+    if not title:
+        raise ValueError("要说是哪一站（title）")
+    book = _read_adjust(data_dir)
+    entry = book.get(day.isoformat()) or {"add": [], "skip": []}
+    adds = [item for item in entry.get("add") or [] if item.get("title") != title]
+    skips = [name for name in entry.get("skip") or [] if name != title]
+    if action == "add":
+        adds.append(
+            {
+                "title": title,
+                "place": " ".join(str(payload.get("place") or "").split()),
+                "minutes": _minutes_value(payload.get("minutes")),
+            }
+        )
+    else:
+        skips.append(title)
+    if adds or skips:
+        book[day.isoformat()] = {"add": adds, "skip": skips}
+    else:
+        book.pop(day.isoformat(), None)
+    _write_book(
+        data_dir,
+        _adjust_path(data_dir),
+        book,
+        day,
+        label="手改行程",
+        error_text="手改的行程没存上",
+    )
+    return {"ok": True, "date": day.isoformat(), "add": adds, "skip": skips}
 
 
 def load_here(

@@ -1461,7 +1461,12 @@ def _refine_via_http(
     backoff: float,
     backend: str,
 ) -> list[dict[str, Any]]:
-    from noticehub.retry import LLMError, LLMRequestError, call_with_retries  # 延迟导入避免环
+    from noticehub.retry import (  # 延迟导入避免环
+        LLMRequestError,
+        LLMResponseError,
+        call_with_retries,
+        llm_should_retry,
+    )
 
     target = endpoint or (_OLLAMA_ENDPOINT if backend == "ollama" else _DEFAULT_ENDPOINT)
     payload: dict[str, Any] = {
@@ -1474,23 +1479,25 @@ def _refine_via_http(
         payload["think"] = False
         payload["reasoning_effort"] = "none"
 
-    def once() -> str:
+    def once() -> dict[str, Any]:
+        """取正文**并解析**：解析失败也要在重试范围里（以前 parse 在重试之外，坏 JSON 一次不重试）。"""
         try:
-            return _post_chat(target, payload, api_key, timeout)
+            content = _post_chat(target, payload, api_key, timeout)
         except urllib.error.HTTPError as error:
             raise LLMRequestError(f"LLM 请求失败: HTTP {error.code}", status=error.code) from error
         except urllib.error.URLError as error:
             raise LLMRequestError(f"LLM 请求失败: {error}") from error
         except (TimeoutError, OSError) as error:
             raise LLMRequestError(f"LLM 请求失败: {error}") from error
+        try:
+            return extract_json_object(content)
+        except RuntimeError as error:  # 空输出/没有 JSON/JSON 坏了：换成可重试类型
+            raise LLMResponseError(str(error)) from error
 
-    def judge(error: BaseException) -> bool:
-        if isinstance(error, LLMError):
-            return True
-        return isinstance(error, (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError))
-
-    content = call_with_retries(once, retries=retries, backoff=backoff, should_retry=judge, label="文本模型精炼")
-    return _merge_refined(items, extract_json_object(content))
+    refined = call_with_retries(
+        once, retries=retries, backoff=backoff, should_retry=llm_should_retry, label="文本模型精炼"
+    )
+    return _merge_refined(items, refined)
 
 
 def refine_with_dashscope(

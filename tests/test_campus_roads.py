@@ -188,6 +188,16 @@ class RoadLegTest(unittest.TestCase):
         self.assertEqual(leg["reason"], "straight")
         self.assertLessEqual(len(leg["path"]), 2)
 
+    def test_two_stops_in_the_same_building_are_not_a_straight_line(self):
+        """同一栋楼里连着两件事：这一段长度是 0，界面不许标「没接上路网」。
+
+        用户 11-24 现场：图书馆 还书 18:00、图书馆 补看《概率论》18:10，两段都被标了
+        「没接上路网，按直线估的距离」——采样点落在这栋楼自己身上，必然判成穿楼。
+        """
+        leg = roads.road_leg(LI_GONG, LI_GONG)
+        self.assertFalse(leg["degraded"])
+        self.assertEqual(leg["reason"], "same_place")
+
     def test_no_origin_leg_is_not_degraded(self):
         leg = roads.road_leg(None, LI_DE)
         self.assertIsNone(leg["path"])

@@ -123,6 +123,8 @@ html[data-theme=dark]{
   --map-green:#3A4A2E;--map-water:#263A47;--map-track:#63452F;
   --map-path:#474432;--map-edge:rgba(237,230,210,.40);
   --map-road-fill:#6F6A56;--map-road-line:#1C1C14;
+  /* 光照强度（see js/map3d.js）：深色这档维持原样，天光 1.15、太阳 1.5。 */
+  --map-sky:1.15;--map-sun:1.5;
 }
 /* 版心左右留白：按窗口宽度上台阶，每一档都落在 4px 网格上（原型用 clamp(16px,3.2vw,56px)）。 */
 @media(min-width:760px){:root{--gutter:var(--space-6)}}
@@ -144,6 +146,20 @@ html[data-font-scale=large],html[data-font-scale=xlarge]{--fs-1:max(12px,calc(9p
 
 /* ── 2. 基础 ─────────────────────────────────────────────────────── */
 *{box-sizing:border-box}
+/* 滚动条统一成细线浮层：系统默认那条又粗又占地方，跟这套纸感界面对不上（用户 11-24 报，
+   桌面和手机都要）。只换呈现，滚轮、触控和键盘滚动一律不动；个别容器下面的
+   scrollbar-width:none 仍按自己的规则把条彻底藏掉。 */
+*{scrollbar-width:thin;scrollbar-color:var(--line-strong) transparent}
+*::-webkit-scrollbar{width:10px;height:10px}
+*::-webkit-scrollbar-track{background:transparent}
+*::-webkit-scrollbar-thumb{background:var(--line-strong);border:3px solid transparent;border-radius:var(--r-full);background-clip:content-box}
+*::-webkit-scrollbar-thumb:hover{background:var(--muted);border:3px solid transparent;background-clip:content-box}
+/* 手机上连这条细线也不要：手指本来就在划屏，10px 的条只是白占宽度（用户 11-24 报）。
+   这条压在基础规则后面，桌面那档仍是细线。 */
+@media(max-width:760px){
+  *{scrollbar-width:none}
+  *::-webkit-scrollbar{width:0;height:0}
+}
 html{background:var(--page);-webkit-text-size-adjust:100%;scroll-behavior:smooth;scrollbar-gutter:stable}
 body{
   margin:0;padding:var(--island-pad) 0 var(--space-12);
@@ -185,7 +201,12 @@ summary::-webkit-details-marker{display:none}
 .top-shell{display:contents}
 @media(min-width:761px){
   body{padding-top:var(--space-4)}
-  .top-shell .masthead-row{position:sticky;top:var(--sticky-top);left:auto;transform:none;width:max-content;margin-inline:auto}
+  /* translateZ(0) 不是装饰：这条是 backdrop-filter 层，底下 #stage>main 自己滚
+     （设置页那条最长的滚动轴），Chromium 会在滚动重绘时把渐层丢掉，看起来像页头
+     偶发不见了。强制它自成一个合成层，重绘就不再把这层擦掉。 */
+  .top-shell .masthead-row{position:sticky;top:var(--sticky-top);left:auto;transform:translateZ(0);width:max-content;margin-inline:auto}
+  /* translateZ(0) 只为自成合成层（毛玻璃浮层在滚动重绘里会被擦掉，见 changelog「设置页竖导航」那条），
+     位移恒为 0——纸面设计里没有 Z 轴景深，用例也只放行 translateZ(0) 这一种写法。 */
   /* 宽屏这条吸顶是普通流里的元素，原来直接贴着下面的概览卡（实测底边 66 = 概览顶边 66）。
      下沿间距与页内主分隔同一档（--space-6 = 24）：一排导航挤在概览卡上不叫紧凑，叫没留空。
      曾经写的是 --space-5（20），跟注释里的 24 差一档，看着就是「贴上去了」。
@@ -286,21 +307,6 @@ html[data-theme=dark] .tabs button:hover{background:var(--paper-sink);color:var(
    .summary 不在这里——它自己就是卡片，吃 gutter 会把卡框顶到屏幕边缘。 */
 .top-banner-row,.workspace,.bento{width:100%;max-width:var(--measure);margin-inline:auto;padding-inline:var(--gutter)}
 .top-banner-row{margin:0 auto var(--space-5);display:flex;flex-direction:column;gap:var(--space-5)}
-.agent-brief{
-  /* 跟下面那张月历卡对齐：以前是 fit-content，卡片缩到 231px 贴在左上角，跟整栏内容错开。 */
-  width:calc(100% - 2 * var(--gutter));max-width:calc(var(--measure) - 2 * var(--gutter));
-  margin:0 auto var(--space-4);
-  padding:var(--space-2) var(--space-3);
-  background:var(--paper);color:var(--ink);border:1px solid var(--line);border-radius:var(--r-3);
-}
-.agent-brief-row{display:flex;align-items:center;gap:var(--space-3)}
-.agent-brief-sentence{
-  flex:1;min-width:0;min-height:44px;padding:var(--space-2) 0;text-align:left;
-  font-size:var(--fs-4);line-height:1.45;color:var(--ink);
-}
-.agent-brief-action{flex:none;min-height:44px;padding:0 var(--space-4)}
-.agent-brief-items{margin:var(--space-2) 0 0;padding:0;list-style:none}
-.agent-brief-items li{padding:var(--space-2) 0;border-top:1px solid var(--line);font-size:var(--fs-4);line-height:1.45}
 .top-banner-row:not(:has(> :not([hidden]))){display:none}
 main{width:100%;margin:0;padding:0}
 /* 画布壳是透明的一层：它必须在所有宽度下都只是一根竖着的 flex 柱，
@@ -349,7 +355,6 @@ body:not([data-tab]) .summary,body[data-tab=tasks] .summary{flex:none;min-width:
    浏览器的滚动锚定会替我们调 scrollTop，跟我们自己的「展开挪进视野、收起放回原位」打架，
    结果收起后列表整体上移 20px。这里关掉锚定，滚动位置只听我们的。 */
 body[data-tab=tasks] .summary{overflow-anchor:none}
-body[data-tab=tasks] #agent-brief,body:not([data-tab]) #agent-brief{display:none}
 body[data-tab]:not([data-tab=tasks]) #agent-dock{display:none}
 body[data-tab=tasks] .bento,body:not([data-tab]) .bento{display:none}
 body:not([data-tab]) .workspace,body[data-tab=tasks] .workspace{display:none}
@@ -401,12 +406,18 @@ body:not([data-tab]) .workspace,body[data-tab=tasks] .workspace{display:none}
 /* 对话态顶上一行只放「待办 N 件」和右边那颗「收起」（用户 11-22：不要单独的「对话」抬头，
    收起挪到计数同一排）。没有收起就只能刷新页面才回得去地图。 */
 .agent-topline{flex:none;display:flex;align-items:center;justify-content:space-between;gap:var(--space-1);padding-right:var(--space-1)}
+/* 对话态顶上这一行要跟下面的记录区分开：加一条下沿细线（用户 11-24，「md1 和下面没区分」）。
+   只在对话态给，收起成一条时不画线。 */
+.agent-dock[data-state=awake] .agent-topline{border-bottom:1px solid var(--line);padding-bottom:var(--space-1);margin-bottom:var(--space-2)}
 .agent-collapse{display:grid;place-items:center;min-height:44px;min-width:44px;padding:0;border:0;border-radius:var(--r-full);background:transparent;color:var(--ink);cursor:pointer;transition:transform 120ms var(--ease-out),background 120ms var(--ease-out)}
 .agent-collapse svg{width:20px;height:20px;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
 .agent-collapse:hover{background:var(--paper-sink)}
 .agent-collapse:active{transform:scale(.97)}
 .agent-dock[data-state=idle] .agent-collapse{display:none}
-.agent-count{flex:1 1 auto;min-width:0;margin:0;padding:var(--space-4) 0 0 calc(var(--space-5) + var(--space-3));border-left:2px solid transparent;color:var(--text);font-size:var(--fs-3);line-height:1.55}
+/* 「待办 N 件」不再挂那道 2px 竖线：竖线从盒子顶开始画，配上 16px 顶内边距，
+   文字被压在线的下半截，看起来就是「歪出去一截」。现在只当一行说明文字，
+   上下内边距对称，字自己落在正中间。 */
+.agent-count{flex:1 1 auto;min-width:0;margin:0;padding:var(--space-3) 0 var(--space-3) calc(var(--space-5) + var(--space-3));border-left:2px solid transparent;color:var(--text);font-size:var(--fs-3);line-height:1.55}
 .agent-count:empty{display:none}
 .agent-count:not(:empty){border-left-color:var(--teal)}
 /* 这行「待办 N 件」在待机态是横跨整栏的绝对定位说明文字，盒子会盖住右边居中的输入框，
@@ -415,7 +426,15 @@ body:not([data-tab]) .workspace,body[data-tab=tasks] .workspace{display:none}
 .agent-dock[data-state=idle] .agent-log{position:absolute;inset:0;opacity:0;transform:translateY(8px);visibility:hidden;pointer-events:none}
 /* 只过渡 opacity/transform：visibility 是离散属性，放进过渡里会让「待机→对话」那 180 毫秒内
    记录区一直不可见也不可点，圆点探针与快速点击都会落空。 */
-.agent-log{opacity:1;transform:translateY(0);transition:opacity 180ms var(--ease-out),transform 180ms var(--ease-out);flex:1;min-height:0;overflow:auto;padding:var(--space-4) var(--space-5);display:flex;flex-direction:column;gap:var(--space-3);scroll-padding-bottom:var(--space-4)}
+/* 记录区要能滚，也要看得出能滚（用户 11-24）：原生条要么占宽度、要么只在滚的时候闪一下，
+   所以这里把原生条关掉，自己画一条 4px 的细条压在内边距上——看得见、不参与排版。 */
+.agent-log{opacity:1;transform:translateY(0);transition:opacity 180ms var(--ease-out),transform 180ms var(--ease-out);flex:1;min-height:0;overflow:auto;padding:var(--space-4) var(--space-5);display:flex;flex-direction:column;gap:var(--space-3);scroll-padding-bottom:var(--space-4);scrollbar-width:none}
+.agent-log::-webkit-scrollbar{width:0;height:0}
+.agent-log-rail{position:absolute;right:7px;width:4px;border-radius:var(--r-full);background:var(--line-strong);opacity:0;pointer-events:none;transition:opacity 160ms var(--ease-out)}
+.agent-log-rail.is-on{opacity:.55}
+/* 「看更早的 N 条」：贴在记录区顶端，只有没画完的老对话时才出现。 */
+.agent-more{display:block;width:100%;margin:0 0 var(--space-3);padding:var(--space-2);border:1px dashed var(--line-strong);border-radius:var(--r-2);background:transparent;color:var(--muted);font:inherit;font-size:var(--fs-1);cursor:pointer}
+.agent-more:hover{color:var(--text);border-color:var(--accent)}
 .agent-log>*{flex-shrink:0}
 /* 待机↔对话的收起/展开：只动 transform+opacity，不碰 height/flex（避免布局抖动）。
    过渡时长按「目标态」取：收成待机（→idle）用 140ms，展成对话（→awake）用 220ms。
@@ -424,7 +443,12 @@ body:not([data-tab]) .workspace,body[data-tab=tasks] .workspace{display:none}
 .agent-dock[data-state=awake] .agent-log{transition:opacity 220ms var(--ease-out),transform 220ms var(--ease-out)}
 .agent-dock[data-state=idle] .agent-collapse,.agent-dock[data-state=idle] #agent-send{transition:opacity 140ms var(--ease-out),transform 140ms var(--ease-out)}
 .agent-dock[data-state=awake] .agent-collapse,.agent-dock[data-state=awake] #agent-send{transition:opacity 220ms var(--ease-out),transform 220ms var(--ease-out)}
-.agent-empty{margin:auto 0;align-self:center;max-width:34ch;text-align:center;color:var(--ink-2);font-size:var(--fs-2);line-height:var(--lh-2)}
+/* 空对话：一句问话，不加边框、不加竖线、不描边说「这里是空态」。
+   拿掉左边那道 2px 竖线，字也就不用为它让出内边距；问句放大到 20px，例子留小字，
+   看起来像智能体在开口，而不是一块填好的占位控件。 */
+.agent-empty{margin:auto 0;align-self:center;max-width:46ch;padding:0;border:0;display:flex;flex-direction:column;gap:var(--space-1);text-align:center}
+.agent-empty-q{font-size:var(--fs-6);line-height:1.35;letter-spacing:-.01em;color:var(--ink)}
+.agent-empty-eg{font-size:var(--fs-3);line-height:1.5;color:var(--dim)}
 .agent-log:has(.agent-line) .agent-empty{display:none}
 .agent-line{position:relative;margin:0;min-width:0;max-width:min(68ch,calc(100% - var(--space-8)));font-size:var(--fs-4);line-height:1.65;overflow-wrap:anywhere}
 .agent-subject{margin:0;font-size:var(--fs-2);color:var(--dim);overflow-wrap:anywhere}
@@ -446,9 +470,10 @@ body:not([data-tab]) .workspace,body[data-tab=tasks] .workspace{display:none}
 #agent-send{height:40px;min-height:40px;padding:0 var(--space-4);max-width:120px;overflow:hidden;transition:opacity 180ms var(--ease-out),transform 240ms var(--ease-drawer)}
 .agent-voice{flex:none;display:grid;place-items:center;width:44px;height:44px;min-width:44px;min-height:44px;padding:0;border:1px solid var(--line-strong);border-radius:var(--r-full);background:transparent;color:var(--ink)}
 .agent-routines{flex:none;padding:0 var(--space-4);max-height:none;overflow:visible}
-#agent-dock .trip-routine-chips{flex-wrap:nowrap;overflow-x:auto;overflow-y:hidden;margin:0;max-width:100%;padding:var(--space-1) 0;scrollbar-width:none}
-#agent-dock .trip-routine-chips::-webkit-scrollbar{display:none}
-/* 常做事项在 dock 里比行程栏里小一号：一行横排、横向滚，宽度跟着输入框，不撑破卡片。
+/* 换行而不是横滚：横滚条被 scrollbar-width:none 藏起来了，第 5 条起就看不见也点不到
+   （1280 宽下实测被行程行压住；1440 下第 4 条被切一半）。 */
+#agent-dock .trip-routine-chips{flex-wrap:wrap;overflow:visible;margin:0;max-width:100%;padding:var(--space-1) 0}
+/* 常做事项在 dock 里比行程栏里小一号：一行能排几条排几条，宽度跟着输入框，不撑破卡片。
    行程栏里那颗 40px 的按钮是为拖拽留的手掌，dock 里只用来点，32 够点。 */
 #agent-dock .trip-chip{flex:none;font-size:var(--fs-2);padding:0 2px 0 var(--space-2)}
 #agent-dock .trip-chip button{min-width:32px;min-height:32px;font-size:var(--fs-2)}
@@ -581,10 +606,8 @@ main:has(#agent-dock[data-state=awake]) .pane-split-map:hover::before{height:1px
 /* 一点余量都没有时（1280 上左栏被今日概览占满，对话区上下限相等）就别画把手：
    一根拉不动的把手比没有更糟。JS 在 applyChatSplit 里按实测区间决定 hidden。 */
 .pane-split[hidden]{display:none}
-/* 对话区往上拉时只让示例句（那几句「试试这样说」）收起来：它是引导语，拉过一次的人不需要。
-   常做事项那条不再跟着消失（用户 16:23：「展开状态 dock 的上拉会导致这一部分突然消失」，
-   他选中的就是 trip-chip 那行）——拉高省下的空间由记录区吃掉，不让常做事项让位。 */
-#agent-dock.is-chat-tall #agent-samples{display:none}
+/* 对话区往上拉时示例句不再收起（用户 11-23：「这个在拉长聊天框的时候会消失」）。
+   拉高省下的空间由记录区吃掉，引导行留在原位。 */
 @media (max-width:760px){.pane-split{height:26px}}
 /* 对话这条把手是「dock / 上面那块（待办板或行程）」的分界，不是记录区内部的伸缩条：
    往上拖 dock 自己长高、上面那块同量让出（用户 16:04：「这个是用来调整 dock 和 board 的占比的」）。
@@ -594,44 +617,28 @@ main:has(#agent-dock[data-state=awake]) .pane-split-map:hover::before{height:1px
 /* 拖过之后 dock 的高度是显式像素：让记录区吃掉这段增量，不然多出来的空白会堆在输入栏下面。
    自然高度那条（min(240px,30dvh) / min(240px,40dvh)）仍然管「没拖过」的默认值。 */
 main:has(#agent-dock[data-state=awake]) #agent-dock.is-chat-sized .agent-log{flex:1 1 auto;height:auto;min-height:0}
-/* 手机待机：输入条是 fixed（z-index 6），把手留在文档流里就被压在它下面——对把手中心做
-   elementFromPoint 命中的是 agent-input，用户 11-23 报「地图把手没了」。
-   待机时把手改成和输入条同一套 fixed：left/width 照抄（100vw，连 scrollbar 槽一起盖），
-   bottom 用输入条自己那条算式再加上它的实测高度，于是把手底边正好压在输入条上沿。
-   不选 sticky：它的 insets 是对滚动容器的底边算的，390 实测比视口底边高 68.5px，落点差一截。
-   手机上这一栏滚到底也只有一百来像素，固定住的把手不会飘到和内容无关的地方。
-   awake 与桌面一概不碰——那时把手本来就在输入条之上。 */
-@media (max-width:760px){
-  /* 整条规则挂在 --nh-dock-h 上：JS 没量到（脚本报错、dock 还没渲染）就整条失效，把手退回
-     文档流、照旧被输入条压住——宁可看不见，也不能让它浮在输入条上把发送键挡掉。 */
-  html[style*="--nh-dock-h"] main:has(#agent-dock[data-state=idle]) .pane-split-map{
-    position:fixed;
-    left:0;right:auto;width:100vw;
-    bottom:calc(var(--nh-botbar-h, 72px) + env(safe-area-inset-bottom,0px) + var(--nh-dock-h, 0px));
-    z-index:7;
-    margin:0;
-    background:var(--paper);
-  }
-  /* 贴边后这条 1px 线正好压在输入条上沿；--line 在纸色上只有 1.1:1，看不清，这里用墨色调出来
-     （实测 ≥3:1），仍是同一条线，只是能看见。 */
-  html[style*="--nh-dock-h"] main:has(#agent-dock[data-state=idle]) .pane-split-map::before{
-    top:auto;bottom:0;transform:none;
-    background:color-mix(in srgb, var(--ink) 62%, var(--paper));
-  }
-}
+/* 手机待机时把手曾经改成 fixed 贴在输入条上沿，那是因为它被 fixed 输入条压住、elementFromPoint
+   命中的是 agent-input（11-23 报「地图把手没了」）。可 fixed 之后它跟地图脱钩：一只挂在视口底部，
+   页面滚到哪都在那儿，用户 11-24 报「位置异常，不在地图模块的下沿」。现在主区能整页滚
+   （main 自己 overflow-y:auto），把手留在文档流里就是地图下沿那条线，被输入条压住的位置也
+   滚得出来，所以 fixed 那套连同为它量的 --nh-dock-h 一起删掉。 */
 /* ── 今天几趟：校园地图 + 行程 ──────────────────────────────────────
    常态并排；唤醒对话后行程让位，地图收成一条窄带（见 main:has 那几条）。
    颜色走 --map-*，SVG 是 JS 画的，取色从 CSS 变量读，明暗两套都跟着变。 */
 :root{
-  --map-ground:#F3ECDC;--map-campus:#DFD8B9;--map-top:#F6EDD6;--map-a:#D6C7A4;--map-b:#9C8A6C;
-  --map-top-live:#E7E3CE;--map-a-live:#CBD3B4;--map-b-live:#B7C29C;
-  --map-stroke:rgba(58,58,40,.20);--map-label:var(--ink);--map-label-dim:rgba(58,58,40,.55);
+  /* 浅色这套是「纸面上压一层淡彩」：楼侧面（--map-b）别压太深，压深了整个地图看着发暗，
+     跟奶油色纸面对不上（用户 11-24：「浅色模式下地图暗暗的，整个地图界面」）。 */
+  --map-ground:#F5EFE1;--map-campus:#E8E2C7;--map-top:#FAF3E1;--map-a:#E2D6B9;--map-b:#C2B08D;
+  --map-top-live:#EDE9D6;--map-a-live:#D6DDC0;--map-b-live:#C6CFAC;
+  --map-stroke:rgba(58,58,40,.18);--map-label:var(--ink);--map-label-dim:rgba(58,58,40,.55);
   --map-road1:#5C6B44;--map-road2:#9A7B2E;
   /* 底图：草地、湖面、塑胶跑道、校区边界、走道。都是纸面上压了一层淡彩的调子。 */
-  --map-green:#C6D49E;--map-water:#C3D6D9;--map-track:#C4916A;
-  --map-path:#E2D8C0;--map-edge:rgba(58,58,40,.50);
+  --map-green:#D3DFAE;--map-water:#D3E2E4;--map-track:#D2A985;
+  --map-path:#EBE3CE;--map-edge:rgba(58,58,40,.32);
   /* 主干道按地图的习惯画：亮色路面压一道深色边线，远看是两股线。 */
-  --map-road-fill:#EDE3CB;--map-road-line:#9E8A64;
+  --map-road-fill:#F0E7D1;--map-road-line:#B3A180;
+  /* 光照强度：浅色纸面上天光给足（1.95）、太阳让一档（1.15），侧墙不再是一片灰。 */
+  --map-sky:1.95;--map-sun:1.15;
 }
 /* 行程区吃掉 main 剩下的高度；聊天条只占自己那一条，点开时才长大。 */
 .trip-stage{display:grid;grid-template-columns:minmax(0,1fr) 336px;grid-template-rows:auto minmax(0,1fr);gap:var(--space-2) var(--space-4);flex:1;min-height:220px;margin-bottom:var(--space-3);width:calc(100% - 2 * var(--gutter));max-width:calc(var(--measure) - 2 * var(--gutter));margin-inline:auto}
@@ -755,7 +762,7 @@ body[data-tab]:not([data-tab=tasks]) .trip-stage{display:none}
 .map-line-tools button[aria-pressed=true]{background:color-mix(in srgb,var(--accent) 16%,transparent);color:var(--ink)}
 .map-plane-zoom{display:flex;flex-direction:column}.map-plane-zoom[hidden]{display:none}
 .map-plane-zoom button{width:44px;height:44px;padding:0;border:0;border-radius:var(--r-2);background:transparent;color:var(--ink);font-size:16px;cursor:pointer}
-.map-cursor-tool svg,.map-line-tools svg{display:block;margin:auto;width:24px;height:24px;fill:none;stroke:currentColor;stroke-width:1.5}
+.map-line-tools svg{display:block;margin:auto;width:24px;height:24px;fill:none;stroke:currentColor;stroke-width:1.5}
 .map-tools .map-here-select{width:44px;max-width:44px;min-height:44px;font-size:12px;padding:0;border:0;background:transparent;color:var(--ink)}
 .map-tools .map3d-zoom{position:static;display:flex;flex-direction:column;gap:0;margin:0}
 .map-tools .map3d-zoom[hidden]{display:none}
@@ -768,7 +775,6 @@ body[data-tab]:not([data-tab=tasks]) .trip-stage{display:none}
 .map-here-marker .map-here-dot::after{content:'';position:absolute;left:6px;right:6px;top:21px;border-top:1px solid currentColor}
 .map-here-marker .map-here-tip{position:absolute;top:6px;bottom:6px;left:21px;width:0;height:auto;margin:0;border:0;border-left:1px solid currentColor}
 .map-here-marker .map-here-hint{display:none}
-.map-cursor-prompt{position:absolute;z-index:7;left:64px;right:64px;top:8px;margin:0;padding:6px 8px;border:1px solid var(--line);border-radius:var(--r-2);pointer-events:none;text-align:center;font-size:12px;line-height:1.5;background:var(--paper-raise);color:var(--ink);opacity:0}
 .map-cursor-lens{position:absolute;z-index:7;top:52px;left:62px;width:144px;height:144px;overflow:hidden;border-radius:var(--r-circle);pointer-events:none;opacity:0;transform:scale(.94);transition:opacity 180ms ease,transform 180ms cubic-bezier(.23,1,.32,1);background:var(--map-ground);mask-image:radial-gradient(circle closest-side,#000 85%,transparent 100%)}
 .map-cursor-lens::after{content:'';position:absolute;inset:10px;border:1px solid var(--ink);border-radius:var(--r-circle);box-shadow:inset 0 0 0 1px var(--paper);pointer-events:none}
 .map-cursor-lens.is-visible{opacity:1;transform:scale(1)}
@@ -785,7 +791,7 @@ body[data-tab]:not([data-tab=tasks]) .trip-stage{display:none}
 @media(prefers-reduced-motion:reduce){.map-cursor-lens{transition:none}}
 .trip-routine-chips [data-routine-select]{min-height:44px;padding:0 6px;color:inherit;font:inherit;background:transparent;border:0;cursor:grab;touch-action:none}
 @media(max-width:1099px){
-  body main:has(#agent-dock[data-state=awake]) .trip-map-wrap{height:300px;min-height:300px}
+  /* 地图高度跟着待机态走，唤醒对话不再改成 300/104/132：一改就是「展开合上占比变了」那个 bug。 */
   body main:has(#agent-dock[data-state=awake]) .trip-stage.is-routine-drag .trip-side{display:block;position:fixed;top:80px;left:12px;right:12px;bottom:auto;max-height:38vh;overflow:auto;z-index:45;padding:12px;border:1px solid var(--line);border-radius:var(--r-3);background:var(--paper-raise);box-shadow:0 8px 32px #0002}
 }
 /* 在线底图那一层盖在 3D 画布上；我们的点线画在它上面的 canvas 里，不吃鼠标事件。 */
@@ -828,31 +834,61 @@ body[data-tab]:not([data-tab=tasks]) .trip-stage{display:none}
 .trip-leg{flex:none;font-size:var(--fs-2);font-weight:600;color:var(--accent-strong);background:var(--accent-wash);
   border-radius:var(--r-full,999px);padding:1px var(--space-2);white-space:nowrap}
 .trip-leg-meta{min-width:0;font-size:var(--fs-3);color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-/* 各站横着一排：时间在上、地点在下，站与站之间用连接线续上；超过一屏换行时连接线接着连。 */
-.trip-rows{list-style:none;margin:var(--space-1) 0 0;padding:0;display:flex;flex-wrap:wrap;align-items:flex-start;gap:0}
-.trip-row{display:flex;flex-direction:column;gap:1px;min-width:0;flex:0 0 auto;max-width:108px;padding:0}
+/* 各站是一块卡片，一排三块；第二排从右往左接（6-5-4），第三排再从左往右（7-8-9），
+   一路蛇形。行/列位置由 trip.js 写成 --r / --c 两个自定义属性，这里只负责读：
+   窄屏把它们盖回 auto（一列），所以别在 JS 里直接写 grid-row。
+   以前各站是 flex 行里的裸文字、中间夹一段会伸长的连接线，一行放不下时那段线占掉半行、
+   把换行后的站顶到最右（用户 11-24 报的「排布异常」）。 */
+.trip-rows{list-style:none;margin:var(--space-2) 0 0;padding:0;display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:var(--space-3) var(--space-2)}
+/* 四站以内改两列：上面 1-2、下面 4-3，2 和 3 之间那条竖线是折返点（用户 11-24 指定）。
+   五站以上仍走三列蛇形——格子多，两列会排成一长条。 */
+.trip-rows.is-duo{grid-template-columns:repeat(2,minmax(0,1fr))}
+.trip-row{grid-row:var(--r,auto);grid-column:var(--c,auto);display:flex;flex-direction:column;gap:2px;min-width:0;position:relative;padding:var(--space-2);border:1px solid var(--line);border-radius:var(--r-2);background:var(--paper-raise)}
+/* 每站右上角的 ×：今天这一站不去了。24×24 是 AA 的触控下限；鼠标设备上悬停或聚焦才露，
+   免得一整排卡片上挂满叉号。绝对定位，不进 grid，连线那几段 ::after 的几何不受影响。 */
+.trip-row-x{position:absolute;top:4px;right:4px;width:24px;height:24px;min-height:0;padding:0;display:grid;place-items:center;
+  border:1px solid var(--line-strong);border-radius:var(--r-full);background:var(--paper);color:var(--dim);
+  font-size:14px;line-height:1;cursor:pointer;opacity:.55}
+/* 让出右上角那块地方：× 是压在内容上的，不给正文留白会跟站名撞在一起。 */
+.trip-rows .trip-what{padding-right:22px}
+.trip-row-x:hover,.trip-row-x:focus-visible{color:var(--ink);border-color:var(--ink-2);opacity:1;transition:opacity 120ms var(--ease-out)}
+@media (prefers-reduced-motion:reduce){.trip-row-x{transition:none}}
+/* 窄屏那条全局按钮规则（:root button，min-height:44）把圆点拉成 24×44 的椭圆：
+   触屏上改成 32×32，圆还是圆，点按区也够。 */
+@media (max-width:600px){:root .trip-row .trip-row-x{width:32px;height:32px;min-height:32px;font-size:16px}
+  .trip-rows .trip-what{padding-right:30px}}
+/* 同一排里相邻两块之间的短横线：挂在左边那块凑近缝的一侧，正好横穿那道缝。
+   反向排（6-5-4）是往左接的，线就得挂在块的左边，不然它甩到容器外头去。 */
+.trip-row.is-hlink::after,.trip-row.is-hlink-rev::after{content:'';position:absolute;top:50%;margin-top:-1px;
+  width:var(--space-2);height:2px;background:var(--accent);opacity:.45}
+.trip-row.is-hlink::after{left:100%}
+.trip-row.is-hlink-rev::after{right:100%}
+/* 蛇形折返点那条竖线：挂在上一排最后一块的下沿正中，长度正好是一档行距，
+   正好落到下一排第一块的上沿——两块的列位置相同，所以线是直的。 */
+.trip-row.is-link::after{content:'';position:absolute;left:50%;top:100%;margin-left:-1px;
+  width:2px;height:var(--space-3);background:var(--accent);opacity:.35}
 .trip-what{min-width:0;display:flex;flex-direction:column;gap:1px}
 .trip-line{display:flex;align-items:baseline;gap:var(--space-1);min-width:0}
 .trip-when{flex:none;font-size:var(--fs-2);color:var(--muted);font-variant-numeric:tabular-nums;line-height:1.3}
-.trip-what b{font-size:var(--fs-3);font-weight:600;line-height:1.45;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:108px}
-/* 站与站之间的连接线：细一条、两端留边距，跟在两站之间。 */
-.trip-link{flex:1 1 12px;height:2px;background:var(--accent);opacity:.35;min-width:10px;margin:18px var(--space-1) 0;border-radius:var(--r-full)}
+.trip-what b{font-size:var(--fs-3);font-weight:600;line-height:1.45;min-width:0;white-space:normal;overflow-wrap:anywhere;max-width:100%}
 .trip-sub{display:block;min-width:0;overflow:hidden;white-space:nowrap;text-overflow:ellipsis;font-size:var(--fs-2);line-height:1.35;color:var(--muted)}
 /* 「直线示意」小标：这段路网走不通、只能连直线穿楼时才出现（degraded=true）。
-   平铺后各站是一排，标跟着这一站铺满整行、解释落到地点名下面一行；
-   还按原来「nowrap 挤在同一行」的话，这一排会被那句长中文撑出栏外（1280 与 390 都量到截断）。 */
-.trip-row.is-degraded{flex:1 1 100%;max-width:100%}
-.trip-degraded{align-self:flex-start;white-space:normal;font-size:var(--fs-2);line-height:1.35;color:var(--amber);
+   它说的是这一整趟怎么算的距离，所以不挂在某一站里，而是落在当趟卡片的下沿，
+   一句、整趟只出一次——以前挂在站里时那一站得铺满一整行，把三块一排的节奏打断。 */
+.trip-degraded{display:inline-block;margin:var(--space-2) 0 0;white-space:normal;
+  font-size:var(--fs-2);line-height:1.35;color:var(--amber);
   border:1px solid var(--amber);border-radius:var(--r-1);padding:0 var(--space-1)}
 .trip-route-degraded{color:var(--red)}
-/* 窄屏三站排不进一行：既然要换行，那段「上一站 → 下一站」的横线就会挂在行尾、指着空白
-   （390 实测立德楼后面那截）。窄屏直接不画线，并把每站收成三分之一宽，三站挤回同一行。 */
+/* 窄屏一格只有 ~110px，站名会被截成「图文信息…」，蛇形也读不出来：
+   收成一列，卡片依次往下排，折返线随之取消（直列里上下相邻不需要再画）。 */
 @media (max-width:520px){
-  .trip-link{display:none}
-  /* 窄屏一站一行：三站挤一行的排法会把站名截成「图文信息…」，还让第二行只剩两格、
-     参差成台阶。改成一站占满一行，时间在前、站名完整、地点说明下一行。 */
-  .trip-rows{gap:4px 0;flex-direction:column}
-  .trip-row{flex:0 0 auto;max-width:100%;width:100%;padding:3px 0}
+  .trip-rows{grid-template-columns:minmax(0,1fr);gap:var(--space-2)}
+  /* 四站那条两列是宽屏才好看：手机上两列会挤成一副窄条，仍旧一列排下来。 */
+  .trip-rows.is-duo{grid-template-columns:minmax(0,1fr)}
+  .trip-row{grid-row:auto;grid-column:auto}
+  .trip-row.is-link::after{display:none}
+  /* 一列里上下相邻的块之间不画线：两块的边框已经挨着，再塞一道短横线像是断开的。 */
+  .trip-row.is-hlink::after,.trip-row.is-hlink-rev::after{display:none}
   .trip-what b{max-width:100%}
   .trip-sub{max-width:100%}
 }
@@ -923,25 +959,17 @@ body.is-chip-drag :is(header.top-shell,#overview,.task-spotlight,.task-board-blo
    宽屏不收起待办和地图：底下五分之二固定是对话区，点输入框只在这一块里展开记录。
    这里只管 1099 以下，省得两套规则打架。 */
 @media(max-width:1099px){
-/* 唤醒对话（窄屏）：行程让位，地图收成一条窄带，对话占住剩下的高度。
-   行程那块要能被 dock 抢高度 —— 原来写 flex:none，它咬住内容高度不放，dock 再长也顶不上去；
-   改成 flex:1 1 0% 加 overflow:hidden，鼠标往上拉时由它让、由 dock 吃。 */
-main:has(#agent-dock[data-state=awake]) .trip-stage{display:block;flex:1 1 0%;height:auto;min-height:0;overflow:hidden;margin-bottom:0}
+/* 唤醒对话（窄屏）：以前这里把行程压扁、地图收成 104 的窄带、行程侧栏整块 display:none，
+   于是「合上/展开」两个状态里地图和行程的占比完全不同（390 实测地图 388 → 300，行程区 785 → 160）。
+   现在对话只在下面长出来，地图与行程保持待机时的高度和内容，多出来的高度交给 main 滚。 */
+main:has(#agent-dock[data-state=awake]){overflow-y:auto;min-height:0}
 /* dock 醒着的时候别 flex:1：flex-basis 0% 会盖掉 setChatDockHeight() 写进去的像素高度，
    把手拖到哪儿都停不住（1046×1135 实测拉了 240 像素、dock 高一点没变）。
    margin-top:auto 让它在没占满时贴着 main 底边：不然行程被收起后 dock 会浮在 main 顶上半年空着，
    底边不在视口底，把手能拉的上限也跟着少一截（390 实测顶到 24，要求 16）。 */
 main:has(#agent-dock[data-state=awake]) .agent-dock{flex:none;margin-top:auto}
-main:has(#agent-dock[data-state=awake]) .trip-side,
-main:has(#agent-dock[data-state=awake]) #trip-map-meta,
-main:has(#agent-dock[data-state=awake]) #trip-legend,
-main:has(#agent-dock[data-state=awake]) .trip-map-note{display:none}
 main:has(#agent-dock[data-state=awake]) .trip-head{margin-bottom:var(--space-1)}
-main:has(#agent-dock[data-state=awake]) .trip-map-wrap{height:104px}
-/* 窄带里模式栏改成占一行、落在行程条下方（不再 position:absolute 压在「第1趟」整行上）；
-   104~280px 上 +/−/⟲ 按不了，留着只是噪音，收起。 */
-body:not(.has-route) main:has(#agent-dock[data-state=awake]) .map-modes{position:absolute;margin:0}
-body:not(.has-route) main:has(#agent-dock[data-state=awake]) .map3d-zoom{display:none}
+/* 地图不再收成窄带，这两条只为那条 104px 窄带写的窄化就不需要了。 */
 /* 说话的时候把待办列表收起：一屏只留行程条和对话。
    概览（.summary，今日行程那张卡）不再跟着收——它一收，chatCeiling() 的基准就掉到 8，
    把手拖到顶也停在那儿（1046×1135 实测 dock 顶 446 vs 概览底 225+12）。 */
@@ -963,9 +991,7 @@ body:not(.has-route) .trip-stage:has(#trip-list .trip-empty){display:none}
 }
 /* 窄屏：地图在上、行程在下，整页滚。 */
 @media(max-width:720px){
-  /* 手机上唤醒时概览照旧收起：一屏就那么高，对话要能拉到顶（顶到 16），
-     留着「今日行程」卡只会把上限抬到卡片底下。平板（721–1099）相反，留着它当上限基准。 */
-  main:has(#agent-dock[data-state=awake]) .summary{display:none}
+  /* 概览卡不再跟着对话收起：它在地图上面，一收整页内容往上跳，看着像地图和行程变了位置。 */
   /* 窄屏：地图固定一块高度，行程整段排在下面，整页跟着手滑滚，不再切内部滚动条。 */
   body:not([data-tab]) main,body[data-tab=tasks] main{overflow-y:auto}
   /* 底部安全区：main 是整页滚动容器，底 padding 只有 24px，而底部 tab 栏固定占 72px。
@@ -1000,7 +1026,7 @@ body:not(.has-route) .trip-stage:has(#trip-list .trip-empty){display:none}
   .trip-list,.trip-rest{overflow:visible}
   .trip-tools{position:static;background:transparent}
   .trip-side{display:flex;flex-direction:column}
-  main:has(#agent-dock[data-state=awake]) .trip-map-wrap{height:132px}
+  /* 唤醒对话不再把地图压到 132：保持在 clamp 那一档，不然一展开一合上地图忽大忽小。 */
   /* The whole dock follows its contents; only the message history scrolls inside it. */
   main:has(#agent-dock[data-state=awake]) .agent-dock{flex:none}
   main:has(#agent-dock[data-state=awake]) .agent-log{flex:none;height:min(240px,40dvh);min-height:0}
@@ -1022,11 +1048,9 @@ body:not(.has-route) .trip-stage:has(#trip-list .trip-empty){display:none}
      不然透明底让行程卡看起来被一刀切断（390#2）。 */
   .agent-dock[data-state=idle]{position:sticky;bottom:0;z-index:5;flex:none;flex-direction:column;justify-content:center;align-items:stretch;margin-top:auto;padding:var(--space-2) 0;background:var(--paper);border:0;border-top:1px solid var(--line);border-radius:0}
   .agent-dock[data-state=idle] .agent-count{position:static;padding:0 var(--space-4)}
-  /* 展开态「待办 N 件」跟输入框对齐到同一条竖线：基础规则带 32px 左内边距 + 2px 左边线，
-     手机上实测文字在 51，输入框在 17.5，差 33.5px —— 就是用户看到的「歪出去一截」。
-     文字直接贴到那道人没事就不画的竖线上：左内边距清零，线留 2px，margin 把线拉出盒子外
-     2px 抵掉它自己占的宽度，于是文字落在 17（展开态目标值，跟输入框 17.5 差 0.5）。 */
-  .agent-dock[data-state=awake] .agent-count{padding-left:0;margin-left:-2px}
+  /* 展开态「待办 N 件」：左边线保留（2px 青），文字离线条留一小段，别贴着线。
+     上下的 padding 对称，字就正落在这一行（也就是那道线）的水平中线上。 */
+  .agent-dock[data-state=awake] .agent-count{padding-left:var(--space-3);margin-left:0}
   .agent-dock[data-state=idle] .agent-form{width:100%;padding:0 var(--space-4) var(--space-1)}
 }
 .trip-route{display:flex;flex-wrap:wrap;align-items:center;gap:var(--space-1) var(--space-3);padding:var(--space-2) 0;font-size:max(12px,var(--fs-2))}
@@ -1034,10 +1058,8 @@ body:not(.has-route) .trip-stage:has(#trip-list .trip-empty){display:none}
 /* 窄屏有路线时地图要让位给对话，但别把画布压成一条：280 的框在 390 上扣掉两行工具栏、
    图例和说明只剩 138（1280 上 183），路线画出来就是一根扁线。360 起：390 上画布 219、
    1280 上 263，都在 trip.js 那条「不满 200 就退成行程条」的门槛之上。
-   宽屏地图高度不跟对话变，这条只留在 1099 以下。 */
-@media(max-width:1099px){
-body.has-route main:has(#agent-dock[data-state=awake]) .trip-map-wrap{height:360px;margin-bottom:0}
-}
+   宽屏地图高度不跟对话变。原来下面还留着一档「有路线且唤醒 → 360」，
+   390 上待机是 clamp(360,46vh,400)=388，唤醒变 360，展开合上就抖这 28px，一并删掉。 */
 .agent-trace-bad b{color:var(--red)}
 .ov-top{display:flex;align-items:flex-start;justify-content:space-between;gap:var(--space-6)}
 .ov-lead{min-width:0}
@@ -1139,6 +1161,13 @@ body[data-tab]:not([data-tab=tasks]) .bento{display:none}
 .health-value{margin-left:auto;color:var(--dim);font-size:var(--fs-3);text-align:right}
 .health-hint{display:none}
 .health-row .btn-small{flex:none;margin:0 0 0 var(--space-1);color:var(--teal)}
+/* 「它记住的事」：一条一行，右边一颗删。行距跟自检那张卡同一档，看着像同一个界面。 */
+.memory-list{margin:0;padding:0;list-style:none}
+.memory-list li{display:flex;align-items:flex-start;gap:var(--space-2);padding:var(--space-2) 0;border-bottom:1px dashed var(--line);font-size:var(--fs-3);color:var(--text);line-height:1.5}
+.memory-list li span{flex:1 1 auto;min-width:0;overflow-wrap:anywhere}
+.memory-list .memory-del{flex:none;min-width:44px;min-height:32px;padding:0 var(--space-2);border:1px solid var(--line);border-radius:var(--r-2);background:transparent;color:var(--dim);font:inherit;font-size:var(--fs-1);cursor:pointer}
+.memory-list .memory-del:hover{color:var(--text);border-color:var(--accent)}
+.memory-list .memory-del:disabled{opacity:.5;cursor:default}
 
 /* ── 7. 分组与待办卡 ─────────────────────────────────────────────── */
 /* 分组头：衬线 20px 标题 + 衬线件数 + 一条拉到右边的细线（原型 .group-head 的 h2/n/hr）。 */
@@ -1731,6 +1760,7 @@ html[data-theme=dark] .settings-subnav button:hover{background:var(--paper-sink)
 #tab-settings [data-setting-anchor="runtime"]{order:130}
 #tab-settings [data-setting-anchor="insights"]{order:135}
 #tab-settings [data-setting-anchor="campusmap"]{order:140}
+#tab-settings [data-setting-anchor="memory"]{order:97}
 #tab-settings [data-setting-anchor="health"]{order:150}
 #tab-settings [data-setting-anchor="about"]{order:160}
 #tab-settings [data-setting-anchor="support"]{order:170}
@@ -2402,7 +2432,7 @@ html[data-theme=dark][style*="--teal"] .map-tools>button[aria-pressed=true]{
   :root{--island-pad:var(--space-6)}
   body{padding-bottom:calc(var(--nh-botbar-h, 72px) + env(safe-area-inset-bottom))}
   .masthead-row{
-    top:auto;bottom:0;left:0;right:0;transform:none;
+    top:auto;bottom:0;left:0;right:0;transform:translateZ(0);
     /* 桌面浏览器缩到 390 时右侧还有一条 15px 滚动条槽，left/right:0 只铺到滚动条左边、
        看起来比屏幕窄一截（用户 11-23 报「没有完全吸附靠紧」）。100vw 连槽一起盖住。 */
     width:100vw;
@@ -2448,8 +2478,6 @@ html[data-theme=dark][style*="--teal"] .map-tools>button[aria-pressed=true]{
   .announce-panel{left:auto;width:auto;max-height:72vh}
   /* 窄屏面板大致贴着底栏之上整块铺开，通知在面板里滚动，不再单独贴底悬浮。 */
   .announce-panel-main{padding:var(--space-2) var(--space-3)}
-  .agent-brief-row{align-items:stretch}
-  .agent-brief-action{min-height:48px}
   /* 窄屏 + 放大档：长按钮（公网入口、放行脚本）硬撑一行会顶出屏幕，折行比横滑好看。 */
   .btn{white-space:normal}
   /* 课表框底下这三个按钮是手机上主要动线（选图 / 保存 / 关掉），28px 高手指点不准。 */
@@ -2553,12 +2581,18 @@ html[data-theme=dark][style*="--teal"] .map-tools>button[aria-pressed=true]{
     /* 最下面一行占整页高度的五分之二。左边是对话区，右边交给地图那一栏。 */
     position:relative;
   }
-  main>#agent-brief{grid-column:1 / -1}
   main>#overview{grid-area:1 / 1;width:100%;max-width:none;margin:0}
   /* 板子自己滚的时候，那条竖滚动条会占掉 15px，卡片右沿就比上面的概览卡窄一截
      （实测概览 647、卡片 638）。滚动条收起来，两块用同一个宽度，底边那只渐隐就是「下面还有」。 */
-  main>.task-board-block{grid-area:2 / 1;margin:0;min-height:0;overflow:auto;scrollbar-width:none}
+  main>.task-board-block{grid-area:2 / 1;margin:0;min-height:0;overflow:auto;scrollbar-width:none;position:relative}
   main>.task-board-block::-webkit-scrollbar{display:none}
+  /* 板子会滚，但原生那条条一占就是 15px，卡片右沿立刻比概览卡窄一截；把它藏掉以后
+     又没有「下面还有」的可拖提示。改成自己画一条 4px 的浮层指示条：压在最右沿上、
+     只跟着滚动走，不占任何布局宽度（用户 11-24：需要滚动条，且不占地方）。 */
+  .board-scrollhint{position:absolute;right:3px;width:4px;top:0;height:0;z-index:2;
+    border-radius:var(--r-full);background:var(--line-strong);opacity:0;pointer-events:none;
+    transition:opacity .18s ease}
+  .board-scrollhint[data-on="1"]{opacity:.8}
   /* 三列等宽、每列的卡片竖排：以前车道按内容抢宽度（实测 369.5 / 115.8 / 272.7），
      同一排里卡片也就 115.8 和 85.6 两种宽，标题折成五六行。现在一列一个宽度，
      列内卡片照列宽铺满，纵列之间 16、卡片之间 12，一套等距。 */
@@ -2781,9 +2815,6 @@ body.net-down .agent-dock{padding-bottom:calc(100px + env(safe-area-inset-bottom
    这里按同形状 + net-down 写成 (1,4,1)，干净盖过它，不用 !important。 */
 body.net-down:has(#agent-dock[data-state=idle]) .agent-dock[data-state=idle]{padding-bottom:calc(100px + env(safe-area-inset-bottom,0px))}
 @media(max-width:600px){body.net-down:has(#agent-dock[data-state=idle]) .agent-dock[data-state=idle]{padding-bottom:calc(120px + env(safe-area-inset-bottom,0px))}}
-#pwa-install[hidden]{display:none}
-#pwa-install{min-height:44px;white-space:nowrap;font-size:var(--fs-2)}
-#pwa-help .btn{min-height:44px}
 #trip-snapshot{margin:0 0 var(--space-2);padding:var(--space-2);border-left:2px solid var(--amber);color:var(--ink);font-size:var(--fs-2)}
 @media(display-mode:standalone){body{padding-top:env(safe-area-inset-top,0px);padding-left:env(safe-area-inset-left,0px);padding-right:env(safe-area-inset-right,0px)}}
 @media(display-mode:standalone) and (min-width:601px){.masthead-row{top:calc(12px + env(safe-area-inset-top,0px))}}
@@ -2882,11 +2913,41 @@ html[data-motion=paused] .nh-intro-dot{animation:none!important;opacity:1;transf
 @keyframes nh-loading-sweep{from{background-position:100% 0}to{background-position:-100% 0}}
 html[data-motion=paused] #headline:empty::after{animation:none!important}
 @media (prefers-reduced-motion:reduce){#headline:empty::after{animation:none!important}}
+/* 抬头可以换口味：点「今日行程」这一块，件数 / 最近一件事 / 今天几趟轮着说。
+   换的时候文字先淡出再淡入，模块轻轻按一下——这就是切换的反馈。 */
+#headline{transition:opacity .14s ease,transform .14s ease}
+#headline[data-swap]{opacity:0;transform:translateY(-3px)}
+.ov-lead{transition:transform .12s ease;transform-origin:left center;cursor:pointer}
+#overview[data-pressed] .ov-lead{transform:scale(.985)}
+html[data-motion=paused] #headline,html[data-motion=paused] .ov-lead{transition:none!important}
+/* 展开对话的那一下：先演启动画面同一套动画（图形在 JS 里抄的，类名就是 nh-intro-*），
+   演的那几百毫秒里旧内容先淡下去，别和动画挤在一起；演完内容再淡进来（waking="2"）。
+   标记铺在记录区那块上（绝对定位，不是流里的一块）：记录区还留着「说一句话…」那行占位，
+   它只是淡到 0、高度还在，按流排版会把标记顶到偏下，看着就是没居中（用户 11-24）。 */
+.agent-log{position:relative}
+.agent-log > *{transition:opacity .18s ease,transform .18s ease}
+/* 藏起来这一下不许走过渡：.agent-log>* 上有 180ms 的 opacity 过渡，留着它旧内容会一边淡出一边
+   跟标记同框，看着就是「先闪一下内容再进动画」（用户 11-24）。要快就断在当下。 */
+.agent-log[data-waking="1"] > *:not(.agent-wake){opacity:0;transform:translateY(4px);pointer-events:none;transition:none}
+.agent-log[data-waking="2"] > *:not(.agent-wake){animation:nh-wake-in .24s cubic-bezier(.16,1,.3,1) both}
+/* 右边就是原生条的位置，标记按不垫宽度来摆，落在卡片正中。 */
+.agent-wake{position:absolute;left:var(--space-5);right:var(--space-5);top:var(--space-4);bottom:var(--space-4);
+  display:grid;place-items:center;pointer-events:none;
+  animation:nh-wake-out .2s ease 900ms both}
+.agent-wake .nh-intro-logo{width:72px;height:72px}
+@keyframes nh-wake-in{from{opacity:0;transform:translateY(6px)}to{opacity:1;transform:none}}
+@keyframes nh-wake-out{to{opacity:0}}
+html[data-motion=paused] .agent-log[data-waking="1"] > *:not(.agent-wake){opacity:1;transform:none}
+html[data-motion=paused] .agent-wake{animation:none!important}
+@media (prefers-reduced-motion:reduce){
+  #headline,.ov-lead{transition:none!important}
+  #headline[data-swap]{transform:none}
+  #overview[data-pressed] .ov-lead{transform:none}
+}
 </style>
 </head>
 <body>
 <div class="nh-intro" id="nh-intro" aria-hidden="true"><svg class="nh-intro-logo" viewBox="0 0 512 512"><circle cx="230.4" cy="281.6" r="204.8" fill="var(--brand-ink,#3A3A28)"/><circle cx="399.36" cy="107.52" r="107.52" fill="var(--brand-cut,#F4EFE3)"/><circle class="nh-intro-dot" cx="399.36" cy="107.52" r="76.8" fill="var(--brand-accent,#7B8B5E)"/><path class="nh-intro-tick" d="M112.64 307.2 L184.32 378.88 L276.48 235.52" pathLength="300" fill="none" stroke="var(--brand-cut,#F4EFE3)" stroke-width="66.56" stroke-linecap="round" stroke-linejoin="round"/></svg></div>
-<dialog id="pwa-help" class="trip-dialog" aria-labelledby="pwa-help-title"><h2 id="pwa-help-title">装到桌面</h2><p id="pwa-help-text">在 Safari 底部点「分享」，再选「添加到主屏幕」。以后点桌面上的「群务台」就能打开。</p><p>断网时只能看上次保存的排法；保存课表、改待办和对话要等服务连上。</p><form method="dialog"><button class="btn" type="submit">知道了</button></form></dialog>
 <div id="token-hint" class="token-hint" role="alert" hidden></div>
 <div id="net-bar" role="status" hidden><span id="net-bar-text"></span><button id="net-bar-retry" type="button">重试</button></div>
 <section id="platform-setup-wizard" class="platform-setup-wizard" role="dialog" aria-modal="true" aria-labelledby="platform-setup-title" hidden>
@@ -3006,22 +3067,13 @@ html[data-motion=paused] #headline:empty::after{animation:none!important}
 </div>
   <div id="action-feedback" class="action-feedback" data-state="success" hidden><span id="feedback-message" role="status" aria-live="polite" aria-atomic="true"></span><div class="feedback-actions"><button id="feedback-retry" type="button" hidden>重试</button><button id="feedback-close" type="button" aria-label="关闭操作反馈">×</button></div></div>
 <main>
-  <!--AGENT_BRIEF_START-->
-  <section id="agent-brief" class="agent-brief" hidden>
-    <div class="agent-brief-row">
-      <button id="agent-brief-sentence" class="agent-brief-sentence" type="button" aria-expanded="false" aria-controls="agent-brief-items"></button>
-      <button id="agent-brief-action" class="btn primary agent-brief-action" type="button"></button>
-    </div>
-    <ul id="agent-brief-items" class="agent-brief-items" hidden></ul>
-  </section>
-  <!--AGENT_BRIEF_END-->
   <!-- 待办概览：只在「待办」页签出现。时间轴三段，下面是对话。 -->
   <section id="overview" class="summary" aria-labelledby="overview-title">
     <div id="ov-detail" class="ov-detail">
       <div class="ov-top">
       <div class="ov-lead">
         <span class="eyebrow" id="overview-title">今日行程</span>
-        <h1 id="headline"></h1>
+        <h1 id="headline" title="点一下换一种说法" tabindex="0" role="button" aria-label="今日行程抬头，点一下换一种说法"></h1>
       </div>
     </div>
     </div>
@@ -3058,7 +3110,7 @@ html[data-motion=paused] #headline:empty::after{animation:none!important}
       <p id="agent-count" class="agent-count"></p>
       <button id="agent-collapse" class="agent-collapse" type="button" aria-label="收起对话，回到地图" title="收起对话"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg></button>
     </div>
-    <div id="agent-log" class="agent-log" role="log" aria-live="polite"><p class="agent-empty">今天还有什么事？或者：把取快递改到明天</p></div>
+    <div id="agent-log" class="agent-log" role="log" aria-live="polite"><p class="agent-empty"><span class="agent-empty-q">今天还有什么事？</span><span class="agent-empty-eg">譬如：把取快递改到明天</span></p></div>
     <button id="chat-split" class="pane-split pane-split-chat" type="button" role="separator" aria-orientation="horizontal" aria-label="拖动调整对话区和上面待办的高度，双击还原" aria-valuemin="120" aria-valuenow="240" aria-valuemax="480" title="拖动调整对话区和上面待办的高度，双击还原"><span class="pane-split-bar" aria-hidden="true"></span><span class="pane-split-read" aria-hidden="true"></span></button>
     <section id="agent-routines" class="agent-routines" aria-label="常做的事" hidden><div id="agent-routines-slot"><div id="trip-routine-chips" class="trip-routine-chips"></div></div></section>
     <div id="agent-samples" class="agent-samples" aria-label="试试这样说">
@@ -3143,7 +3195,7 @@ html[data-motion=paused] #headline:empty::after{animation:none!important}
       </section>
       <section id="tab-settings" class="view-screen" role="tabpanel" aria-label="服务设置" aria-labelledby="tab-settings-button" hidden>
         <span id="channel-badge-slot" hidden><!--CHANNEL_BADGE--></span>
-        <header class="masthead"><h1>按三处归置</h1><button id="pwa-install" class="btn" type="button" aria-haspopup="dialog" aria-controls="pwa-help" hidden>装到桌面</button></header>
+        <header class="masthead"><h1>按三处归置</h1></header>
         <section id="quick-settings" class="quick-settings" aria-label="常用设置">
           <h2 class="section-title">常用设置</h2>
           <div class="quick-settings-grid">
@@ -3176,6 +3228,7 @@ html[data-motion=paused] #headline:empty::after{animation:none!important}
             <button type="button" data-goto="mobile">手机 App</button>
             <button type="button" data-goto="hosting">托管设置</button>
             <button type="button" data-goto="rules">自动整理规则</button>
+            <button type="button" data-goto="memory">它记住的事</button>
             <button type="button" data-goto="appearance">外观</button>
           </nav></div>
           <div><div class="grp">系统与更新</div><nav>
@@ -3235,6 +3288,13 @@ html[data-motion=paused] #headline:empty::after{animation:none!important}
             <div class="rail-actions">
               <button id="rail-recheck" class="btn" type="button">重新检测</button>
             </div>
+          </section>
+          <section id="rail-memory" class="rail-panel" data-setting-anchor="memory" data-setting-static="1" aria-labelledby="rail-memory-title">
+            <div class="panel-heading"><h2 id="rail-memory-title">它记住的事</h2></div>
+            <p class="connect-hint">对话里说过的长期偏好、常去的楼会记在这儿；一次性的安排不记。删掉之后它就不再提。</p>
+            <p id="rail-memory-message" class="connect-hint" role="status" aria-live="polite">正在读取…</p>
+            <ul id="rail-memory-list" class="memory-list"></ul>
+            <div class="rail-actions"><button id="rail-memory-refresh" class="btn" type="button">刷新</button></div>
           </section>
       </section>
     </div>
@@ -3354,7 +3414,7 @@ function reanchorAfterSettle(target, opts, headerBottom) {
     {key: 'access', title: '接入与通道', open: true,
      anchors: ['setup', 'qq', 'groups', 'dingtalk', 'wechat', 'chaoxing', 'push']},
     {key: 'notify', title: '提醒与订阅',
-     anchors: ['calendar', 'mobile', 'hosting', 'rules', 'appearance']},
+     anchors: ['calendar', 'mobile', 'hosting', 'rules', 'memory', 'appearance']},
     {key: 'system', title: '系统与维护',
      anchors: ['update', 'backup', 'runtime', 'insights', 'campusmap', 'health']},
     {key: 'about', title: '关于', anchors: ['about', 'support']}
@@ -3581,6 +3641,7 @@ function reanchorAfterSettle(target, opts, headerBottom) {
     if (!event.target.closest('#tab-settings-button')) return;
     collectPanels();
     sync();
+    loadAgentMemory();
   });
 
   // ---- 设置项搜索 ----
@@ -3966,7 +4027,11 @@ function friendlyError(raw) {
   if (/10060|timed out|超时/i.test(text)) return '连接超时：QQ 或 NapCat 没有响应，请稍后重试。';
   if (/Chaoxing login session is invalid or expired/i.test(text)) return '学习通登录状态无效或已过期：优先在浏览器重新登录并自动读取；失败时用托盘「读取学习通登录凭证」；仍失败可展开设置里的「高级：手动粘贴登录凭证」（可能缺少 HttpOnly 项）。';
   if (/^HTTP \d+$/.test(text)) return '请求失败（' + text.slice(5) + '），请重试。';
-  if (/Failed to fetch|NetworkError|Load failed|不能连接到远程服务器/i.test(text)) return '本机服务没有响应，先看看群务台是不是还在运行。';
+  // 没装/没开 NapCat 不是故障，是还没接入：只说下一步点哪儿，别把端口号甩到脸上。
+  if (/连不上 OneBot 接口|NapCat 没在运行/.test(text)) return 'QQ 还没连上，先在「设置 → 接入与通道」把 QQ 连上再读一次。';
+  // 连不上本机服务多半是它在重启（桌面快捷方式打开时后端还在起），说清「再试一次」就够，
+  // 不喊「是不是还在运行」——那是把运维的疑问丢给用户。
+  if (/Failed to fetch|NetworkError|Load failed|不能连接到远程服务器/i.test(text)) return '这次没连上本机服务（可能正在重启），稍后再试一次。';
   return text || '未知错误';
 }
 // 红队 S1：URL 里的令牌先换一次 HttpOnly 会话 Cookie，换成功就把 token 从地址栏抹掉并重载，
@@ -4296,64 +4361,6 @@ function api(path, options) {
   });
 }
 
-<!--AGENT_BRIEF_START-->
-function loadAgentBrief() {
-  var root = document.getElementById('agent-brief');
-  if (!root || root.getAttribute('data-ready') === '1') return;
-  root.setAttribute('data-ready', '1');
-  var sentenceBtn = document.getElementById('agent-brief-sentence');
-  var actionBtn = document.getElementById('agent-brief-action');
-  var list = document.getElementById('agent-brief-items');
-  var current = null;
-  function paint(data) {
-    current = data;
-    sentenceBtn.textContent = data.sentence || '';
-    root.hidden = false;
-    if (data.action === 'confirm') { actionBtn.hidden = false; actionBtn.textContent = '去确认'; }
-    else if (data.action === 'open') { actionBtn.hidden = false; actionBtn.textContent = '去待办'; }
-    else actionBtn.hidden = true;
-    list.hidden = true;
-    list.replaceChildren();
-    sentenceBtn.setAttribute('aria-expanded', 'false');
-    (data.items || []).forEach(function (item) {
-      var li = document.createElement('li');
-      li.textContent = item.summary || '';
-      list.appendChild(li);
-    });
-  }
-  function fail(message) {
-    current = null;
-    sentenceBtn.textContent = message;
-    actionBtn.hidden = false;
-    actionBtn.textContent = '重试';
-    actionBtn.disabled = false;
-    root.hidden = false;
-  }
-  function load() {
-    actionBtn.disabled = true;
-    api('/api/agent/brief').then(function (data) {
-      actionBtn.disabled = false;
-      paint(data);
-    }).catch(function (error) {
-      fail((error && error.message) || '今况没有读到');
-    });
-  }
-  sentenceBtn.addEventListener('click', function () {
-    if (!current || !(current.items || []).length) return;
-    var open = list.hidden;
-    list.hidden = !open;
-    sentenceBtn.setAttribute('aria-expanded', open ? 'true' : 'false');
-  });
-  actionBtn.addEventListener('click', function () {
-    if (!current) { load(); return; }
-    var target = current.action === 'confirm' ? 'tab-inbox-button' : 'tab-tasks-button';
-    var button = document.getElementById(target);
-    if (button) button.click();
-  });
-  load();
-}
-loadAgentBrief();
-<!--AGENT_BRIEF_END-->
 
 // A2：外部拉群（微信/钉钉，首次可达数分钟）统一走这里：可取消、有秒表、超时兜底由 api 的 timeoutMs 提供。
 function setupGroupPull(config) {
@@ -4771,6 +4778,9 @@ function taskNode(task) {
   var evidenceText = String(task.evidence || '').trim();
   if (fullText || (evidenceText && evidenceText !== task.summary)) {
     var detail = el('details', 'raw');
+    // 详情面板本身已经是一次点击了，原文别再藏在第二层折叠后面：默认摊开，
+    // 想收起长消息的人还能点 summary 收回去。
+    detail.open = true;
     detail.appendChild(el('summary', '', '查看完整原文'));
     detail.appendChild(el('p', '', fullText || evidenceText));
     detailBody.appendChild(detail);
@@ -5033,10 +5043,10 @@ function renderTimeline(data) {
       })
       .map(function (item) { return item.task; });
   });
-  var shown = 0;
-  columns.forEach(function (column) { shown += column.tasks.length; });
   var countNode = document.getElementById('agent-count');
-  if (countNode) countNode.textContent = '待办 ' + shown + ' 件';
+  // 这一行以前写「待办 25 件」，跟右边板子上的分组数字重复念一遍；它本来就是这块对话的抬头，
+  // 说清「这是谁」比再说一遍件数有用。
+  if (countNode) countNode.textContent = '待办助手';
   var nextIds = {};
   columns.forEach(function (column) {
     column.tasks.forEach(function (task) { if (task && task.id !== undefined) nextIds[task.id] = true; });
@@ -5343,10 +5353,79 @@ function initTimelineOverflow() {
   syncTimelineOverflow();
 }
 initTimelineOverflow();
+/* 抬头换口味：点「今日行程」这一块（或键盘 Enter / 空格）换下一种说法。
+   卡片、地图、按钮上的点击不算——那里各有各的动作，别抢。 */
+function flipHeadline() {
+  var headline = document.getElementById('headline');
+  var module = document.getElementById('overview');
+  var list = (window.__nhHeadlines && window.__nhHeadlines.length) ? window.__nhHeadlines : [];
+  if (!headline || !module || list.length < 2) return;
+  var at = ((window.__nhHeadlineAt || 0) + 1) % list.length;
+  window.__nhHeadlineAt = at;
+  headline.dataset.swap = '1';
+  module.dataset.pressed = '1';
+  window.setTimeout(function () {
+    headline.textContent = list[at];
+    delete headline.dataset.swap;
+    headline.setAttribute('title', '点一下换一种说法（' + (at + 1) + '/' + list.length + '）');
+  }, 140);
+  window.setTimeout(function () { delete module.dataset.pressed; }, 180);
+}
+function initHeadlineSwap() {
+  var module = document.getElementById('overview');
+  if (!module || module.dataset.swapBound === '1') return;
+  module.dataset.swapBound = '1';
+  module.addEventListener('click', function (event) {
+    var node = event.target;
+    if (node && node.closest && node.closest('button,a,input,select,textarea,summary,.trip-row,.trip-card,.trip-map-wrap,.trip-keys,#trip-map')) return;
+    flipHeadline();
+  });
+  var headline = document.getElementById('headline');
+  if (headline) {
+    headline.addEventListener('keydown', function (event) {
+      if (event.key === 'Enter' || event.key === ' ' || event.key === 'Spacebar') {
+        event.preventDefault();
+        flipHeadline();
+      }
+    });
+  }
+}
+initHeadlineSwap();
+/* 输入框里的底色字样也不止一种：空着、没在打字时轮着换，让人看见它能听懂哪几种话。
+   一打字就停（不抢着改用户输入的字），失焦清空后接着轮。
+   prefers-reduced-motion 的用户只留第一句：那里换字本身就算打扰。 */
+var _nhAskHints = [
+  '说一句话，我来改',
+  '「明天下午交实验报告」',
+  '「今天怎么安排，先办哪件」',
+  '「把这两趟并成一趟」',
+  '「以后周五下午打球」'
+];
+function initAskHints() {
+  var input = document.getElementById('agent-input');
+  if (!input || input.dataset.hintsBound === '1') return;
+  input.dataset.hintsBound = '1';
+  if (window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+  var at = 0;
+  window.setInterval(function () {
+    if (document.documentElement.dataset.motion === 'paused') return;
+    if (document.activeElement === input || input.value) return;
+    at = (at + 1) % _nhAskHints.length;
+    input.setAttribute('placeholder', _nhAskHints[at]);
+  }, 4200);
+}
+initAskHints();
 function render(data) {
   window.__nhTasks = data || {};
   var headline = document.getElementById('headline');
-  if (headline) headline.textContent = data.headline || '今天没有安排';
+  if (headline) {
+    /* 抬头有几种口味就存几种（后端给的顺序就是切换顺序）；换过一次后重排数据不跳回第一种。 */
+    var lines = (data.headlines && data.headlines.length) ? data.headlines.slice() : [data.headline || '今天没有安排'];
+    window.__nhHeadlines = lines;
+    window.__nhHeadlineAt = (window.__nhHeadlineAt || 0) % lines.length;
+    headline.textContent = lines[window.__nhHeadlineAt];
+    if (lines.length > 1) headline.setAttribute('title', '点一下换一种说法（' + (window.__nhHeadlineAt + 1) + '/' + lines.length + '）');
+  }
   var stats = data.stats || {};
   setColdStartTasks((stats.open || 0) + (stats.done || 0));
   var today = data.today || [];
@@ -5542,34 +5621,43 @@ function toggleTask(task, button) {
   sendAction(task, task.done ? 'reopen' : 'done', button);
 }
 
-function reportTaskLoadFailure(error) {
-  var headline = document.getElementById('headline');
-  if (headline) headline.textContent = '加载失败';
-  showFeedback('待办读取失败：' + error.message, 'error', loadTasks);
+// 取数失败只说明「这一下没连上」，不等于待办坏了：静默退避重来，界面上留着的还是上一次的内容。
+// 真断了由页面顶部那条 net-bar 说明（它已经讲了服务连不上、当前只读），待办这块不再叠一条红条，
+// 摘要抬头也不改成「加载失败」——演示时后端刚好在重启，屏幕上就红一片，那是把启动时序的账
+// 算到用户头上（用户 11-24 报过「这种情况不能出现在演示包里」）。
+var taskRetryTimer = 0;
+var taskRetryTries = 0;
+function retryTasksLater() {
+  window.clearTimeout(taskRetryTimer);
+  taskRetryTimer = window.setTimeout(function () {
+    taskRetryTries += 1;
+    primeTasks(taskRetryTries);
+  }, Math.min(400 * Math.pow(1.6, taskRetryTries), 5000));
 }
 
 function loadTasks() {
   // 待办一变，行程得跟着重排（trip.js 监听 nh:tasks-changed）。
   return syncTasks().then(function (value) {
+    taskRetryTries = 0;
+    window.clearTimeout(taskRetryTimer);
     document.dispatchEvent(new CustomEvent('nh:tasks-changed'));
     return value;
-  }).catch(reportTaskLoadFailure);
+  }).catch(retryTasksLater);
 }
 
 // 首次打开：页面可能来自 Service Worker 缓存，这时后端口还没起好；
-// 一次取数失败就把红条糊到脸上等于让用户替启动时序买单，所以先静默退避重试，
-// 重试用完还没通才走失败提示。
+// 一次取数失败就把红条糊到脸上等于让用户替启动时序买单，所以静默退避重试，
+// 一直试下去（服务回来自己就接上），从不在待办上报错。
 function primeTasks(attempt) {
   var tries = attempt || 0;
   return syncTasks().then(function (value) {
+    taskRetryTries = 0;
+    window.clearTimeout(taskRetryTimer);
     document.dispatchEvent(new CustomEvent('nh:tasks-changed'));
     return value;
-  }).catch(function (error) {
-    if (tries >= 5) {
-      reportTaskLoadFailure(error);
-      return;
-    }
-    window.setTimeout(function () { primeTasks(tries + 1); }, Math.min(400 * Math.pow(1.6, tries), 4000));
+  }).catch(function () {
+    taskRetryTries = tries;
+    retryTasksLater();
   });
 }
 
@@ -6067,7 +6155,7 @@ function loadHistoryGroups() {
     });
     renderHistoryGroups(groups);
   }).catch(function (error) {
-    note.textContent = '读取群列表失败：' + error.message;
+    note.textContent = '读取群列表失败：' + friendlyError(error && error.message);
   });
 }
 
@@ -6702,7 +6790,7 @@ function agentStampLine(line, stamp) {
   line.dataset.stamp = when.toISOString();
   line.dataset.time = when.toLocaleTimeString('zh-CN', {hour: '2-digit', minute: '2-digit', hour12: false});
 }
-function agentLine(kind, text, stamp) {
+function appendAgentLine(kind, text, stamp) {
   var log = document.getElementById('agent-log');
   if (!log || !text) return;
   keepAgentLogPinned(log);
@@ -6715,6 +6803,27 @@ function agentLine(kind, text, stamp) {
   log.scrollTop = log.scrollHeight;
   // 说过话就把示例提问收起来（恢复出来的历史也走这里）。
   agentSamplesSync();
+  return line;
+}
+// 对话记在这儿是「全部知道的」，屏幕上只画最后一段：往上翻才有「看更早的」。
+var AGENT_SEGMENT = 12;   // 一次画几行
+var AGENT_ROWS_MAX = 240; // 本地最多留几行（超出从头丢）
+var _agentRows = [];
+var _agentShown = AGENT_SEGMENT;
+function agentRowOf(line) {
+  return {
+    role: line.classList.contains('agent-line-user') ? 'user' : 'bot',
+    text: line._agentText === undefined ? line.textContent : line._agentText,
+    stamp: line.dataset.stamp || ''
+  };
+}
+function agentLine(kind, text, stamp) {
+  var line = appendAgentLine(kind, text, stamp);
+  if (!line) return;
+  _agentRows.push(agentRowOf(line));
+  if (_agentRows.length > AGENT_ROWS_MAX) _agentRows.splice(0, _agentRows.length - AGENT_ROWS_MAX);
+  _agentShown += 1;
+  agentMoreSync();
   rememberAgentLog();
   return line;
 }
@@ -6734,39 +6843,149 @@ function keepAgentLogPinned(log) {
   log.addEventListener('wheel', lifted, {passive: true});
   log.addEventListener('touchmove', lifted, {passive: true});
   new MutationObserver(function () {
-    if (!pinned) return;
-    // _holdUntil：过程行展开/折叠那一下自己管滚动位置，别让这里再贴一次底把它顶走。
     requestAnimationFrame(function () {
-      if (pinned && !(log._holdUntil && log._holdUntil > Date.now())) log.scrollTop = log.scrollHeight;
+      syncAgentLogScrollbar(log);
+      // _holdUntil：过程行展开/折叠那一下自己管滚动位置，别让这里再贴一次底把它顶走。
+      // 演启动动画那几百毫秒也不许贴底：标记是记录区里的绝对定位块，跟着内容一滚就出画。
+      if (log.dataset.waking === '1' || (log._holdUntil && log._holdUntil > Date.now())) return;
+      if (pinned) log.scrollTop = log.scrollHeight;
     });
   }).observe(log, {childList: true, subtree: true, characterData: true});
+  syncAgentLogScrollbar(log);
+}
+// 自己画的那条滚动条：条不在流里、不占宽度，只按 scrollTop / 内容高算它该在哪、多长。
+function syncAgentLogScrollbar(log) {
+  log = log || document.getElementById('agent-log');
+  if (!log) return;
+  var rail = log.querySelector('.agent-log-rail');
+  if (!rail) {
+    rail = document.createElement('div');
+    rail.className = 'agent-log-rail';
+    rail.setAttribute('aria-hidden', 'true');
+    log.appendChild(rail);
+    // 记录区只在滚动时变位置，滚动这一下顺手把它挪一挪；监听只挂一次。
+    if (!log._railScroll) {
+      log._railScroll = true;
+      log.addEventListener('scroll', function () { syncAgentLogScrollbar(log); }, {passive: true});
+    }
+  }
+  var view = log.clientHeight;
+  var full = log.scrollHeight;
+  var style = getComputedStyle(log);
+  var padTop = parseFloat(style.paddingTop) || 0;
+  var padBottom = parseFloat(style.paddingBottom) || 0;
+  var track = view - padTop - padBottom;
+  if (full <= view + 2 || track < 24) {
+    rail.classList.remove('is-on');
+    return;
+  }
+  var thumb = Math.max(24, Math.round(track * view / full));
+  var top = Math.round((track - thumb) * (log.scrollTop / (full - view)));
+  rail.style.top = (padTop + top) + 'px';
+  rail.style.height = thumb + 'px';
+  rail.classList.add('is-on');
 }
 function rememberAgentLog() {
+  try { localStorage.setItem('nh-agent-log', JSON.stringify(_agentRows)); } catch (error) {}
+}
+// 顶上那颗「看更早的」：还有没画出来的老对话才出现，画完了就消失。
+function agentMoreSync() {
   var log = document.getElementById('agent-log');
   if (!log) return;
-  var lines = [].filter.call(log.querySelectorAll('.agent-line'), function (line) {
-    return !line.classList.contains('agent-wait');
-  });
-  while (lines.length > 24) {
-    lines[0].remove();
-    lines.shift();
+  var btn = log.querySelector('.agent-more');
+  var hidden = Math.max(0, _agentRows.length - _agentShown);
+  if (!hidden) {
+    if (btn) btn.remove();
+    return;
   }
-  var rows = lines.map(function (line) {
-    return {role: line.classList.contains('agent-line-user') ? 'user' : 'bot', text: line._agentText === undefined ? line.textContent : line._agentText, stamp: line.dataset.stamp || ''};
-  });
-  try { localStorage.setItem('nh-agent-log', JSON.stringify(rows)); } catch (error) {}
+  if (!btn) {
+    btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'agent-more';
+    btn.addEventListener('click', agentLoadMore);
+    log.insertBefore(btn, log.firstChild);
+  }
+  btn.textContent = '看更早的 ' + Math.min(hidden, AGENT_SEGMENT) + ' 条（还有 ' + hidden + ' 条）';
 }
-function paintAgentHistory(rows) {
-  (rows || []).forEach(function (item) {
+// 往上翻一段：把屏幕上那几行整个重画成「多一段」，滚到的位置保持在原地，
+// 不然一按就跳回最底下，等于没看到老对话。
+function agentLoadMore() {
+  var log = document.getElementById('agent-log');
+  if (!log) return;
+  var keep = log.scrollHeight - log.scrollTop;
+  _agentShown = Math.min(_agentRows.length, _agentShown + AGENT_SEGMENT);
+  // 重画是从顶上补进来的，MutationObserver 那一下的贴底会把人从刚才那几行顶走，先按住它。
+  log._holdUntil = Date.now() + 300;
+  agentPaintSegment();
+  log.scrollTop = Math.max(0, log.scrollHeight - keep);
+}
+// 重画成「当前该显示的那一段」；pin 给初次还原用——一进来该停在最新一句，翻页不能这样。
+function agentPaintSegment(pin) {
+  var log = document.getElementById('agent-log');
+  if (!log) return;
+  [].forEach.call(log.querySelectorAll('.agent-line,.agent-more'), function (node) { node.remove(); });
+  var start = Math.max(0, _agentRows.length - _agentShown);
+  _agentRows.slice(start).forEach(function (item) {
     if (!item) return;
-    agentLine(item.role === 'user' ? 'user' : 'bot', item.text || item.content || '', item.stamp || '');
+    appendAgentLine(item.role === 'user' ? 'user' : 'bot', item.text || item.content || '', item.stamp || '');
+  });
+  agentMoreSync();
+  if (pin && log.scrollHeight > log.clientHeight) log.scrollTop = log.scrollHeight;
+}
+// 设置里那份「它记住的事」：读一遍 /api/agent/memory，每条后面挂一个删。
+// 只读不写是够的——要加就让它在对话里记（用户原话「不能为记而记」，这儿是给他看和删的）。
+function loadAgentMemory() {
+  var list = document.getElementById('rail-memory-list');
+  var msg = document.getElementById('rail-memory-message');
+  if (!list || !msg) return;
+  msg.textContent = '正在读取…';
+  api('/api/agent/memory').then(function (result) {
+    var items = (result && result.memories) || [];
+    list.innerHTML = '';
+    if (!items.length) {
+      msg.textContent = '还没记着什么。跟它说「记住：周三下午三点组会」就会出现在这儿。';
+      return;
+    }
+    msg.textContent = '记着 ' + items.length + ' 条';
+    items.forEach(function (item) {
+      var row = document.createElement('li');
+      var text = document.createElement('span');
+      text.textContent = item.text || '';
+      var del = document.createElement('button');
+      del.type = 'button';
+      del.className = 'memory-del';
+      del.textContent = '删';
+      del.setAttribute('aria-label', '删掉这条记忆：' + (item.text || ''));
+      del.addEventListener('click', function () {
+        del.disabled = true;
+        api('/api/agent/memory', {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({action: 'delete', id: item.id})
+        }).then(function () { loadAgentMemory(); }).catch(function (error) {
+          del.disabled = false;
+          msg.textContent = '没删掉：' + ((error && error.message) || '接口没通') + '，再点一次试试。';
+        });
+      });
+      row.appendChild(text);
+      row.appendChild(del);
+      list.appendChild(row);
+    });
+  }).catch(function (error) {
+    msg.textContent = '读取失败：' + ((error && error.message) || '接口没通');
   });
 }
+(function () {
+  var refresh = document.getElementById('rail-memory-refresh');
+  if (refresh) refresh.addEventListener('click', loadAgentMemory);
+})();
 function restoreAgentLog() {
   var saved = [];
   try { saved = JSON.parse(localStorage.getItem('nh-agent-log') || '[]'); } catch (error) { saved = []; }
   if (Array.isArray(saved) && saved.length) {
-    paintAgentHistory(saved);
+    _agentRows = saved.filter(Boolean);
+    _agentShown = AGENT_SEGMENT;
+    agentPaintSegment(true);
     return;
   }
   var session = '';
@@ -6775,7 +6994,10 @@ function restoreAgentLog() {
   api('/api/agent/chat?session_id=' + encodeURIComponent(session)).then(function (result) {
     var log = document.getElementById('agent-log');
     if (!log || log.querySelector('.agent-line')) return;
-    paintAgentHistory((result && result.messages) || []);
+    _agentRows = ((result && result.messages) || []).filter(Boolean);
+    _agentShown = AGENT_SEGMENT;
+    agentPaintSegment(true);
+    rememberAgentLog();
   }).catch(function () {});
 }
 function agentWait() {
@@ -6847,7 +7069,7 @@ var AGENT_TOOL_NAMES = {
   create: '新建', rename: '改标题', reschedule: '改期', act: '改状态',
   pin: '置顶', urgent: '标紧急', clear_finished: '清空已完成',
   day_plan: '看今天怎么排', plan_route: '看路线', poi_near: '看附近',
-  here: '改起点', set_place: '标地点'
+  here: '改起点', set_place: '标地点', merge_trips: '并趟'
 };
 var AGENT_ARG_NAMES = {
   summary: '写的是', deadline: '截止', title: '改成', due: '截止',
@@ -7098,21 +7320,23 @@ function procMode() {
 function procPaint(turn) {
   var sum = turn && turn.procSum;
   if (!sum) return;
-  var parts = [];
-  if (turn.thinkBlocks) parts.push('思考');
-  var box = turn.box;
-  var calls = 0;
+  // 这一行只说两件事：还在想，或者想了多久。以前写「思考 · 调用工具 2 · 整理结果」，
+  // 一行里塞三种状态、还看不出进度（用户 11-24 报「应该是只有一行可展开的思考x秒」）。
+  // 出错的条数留着——那不是过程细节，得当场看见。
   var bad = 0;
+  var box = turn.box;
   if (box) {
     Array.prototype.forEach.call(box.querySelectorAll('.agent-trace-list li'), function (li) {
-      if (li.querySelector('.agent-step-tool')) calls += 1;
       if (li.dataset.state === 'error') bad += 1;
     });
   }
-  if (calls) parts.push('调用工具' + (calls > 1 ? ' ' + calls : ''));
-  if (bad) parts.push('出错 ' + bad);
-  if (turn.settled) parts.push('整理结果');
-  sum.textContent = parts.length ? parts.join(' · ') : '过程';
+  if (turn.settled) {
+    var started = turn.startedAt || turn.settledAt || Date.now();
+    var seconds = Math.max(1, Math.round(((turn.settledAt || Date.now()) - started) / 1000));
+    sum.textContent = '思考 ' + seconds + ' 秒' + (bad ? ' · 出错 ' + bad : '');
+  } else {
+    sum.textContent = '思考中' + (bad ? ' · 出错 ' + bad : '');
+  }
   sum.setAttribute('aria-expanded', turn.procOpen ? 'true' : 'false');
   if (turn.settled) sum.removeAttribute('data-streaming');
   else sum.setAttribute('data-streaming', '');
@@ -7240,6 +7464,8 @@ function agentSealReply(turn) {
   turn.reply = null;
   turn.text = '';
   turn.sealed = true;
+  // 记着这块旁白：落定时如果它跟最终答案一字不差，就把它撤掉（见 agentStreamDone）。
+  turn.sealNote = note;
   if (turn.box) procRegister(turn, turn.box);
   var box = document.getElementById('agent-log');
   if (box) box.scrollTop = box.scrollHeight;
@@ -7365,6 +7591,8 @@ function agentStreamFrame(turn, frame) {
 function agentStreamDone(turn, result) {
   if (turn.settled) return;
   turn.settled = true;
+  // 计时收在这里：过程行要报「思考 x 秒」，秒数只能到落定这一帧为止。
+  turn.settledAt = Date.now();
   agentThinkSeal(turn);
   // 写完了：光标摘掉（CSS 只认 data-streaming），过程区里还挂着 running 的卡一律落定。
   if (turn.reply) turn.reply.removeAttribute('data-streaming');
@@ -7387,6 +7615,14 @@ function agentStreamDone(turn, result) {
   // fallback 但带 say：这句是按本地规则办出来的真结果（查了数、排了行程都是真的），
   // 照原样显示，只在开头标明没有模型在决定；扔掉它退回关键词匹配等于把真答案换成人造答案。
   var say = (result.fallback ? '（没有模型，这句按本地规则办）' : '') + (result.say || '没说上。');
+  // 旁白跟最终答案一字不差时，只留气泡：以前是先把它挪成灰字旁白、再出一遍气泡，
+  // 屏幕上同一句显示两次（用户 11-24 报「输出结果会输出两次，第一次会消失」）。
+  if (turn.sealNote && turn.sealNote.isConnected
+      && say.trim() === String(turn.sealNote.textContent || '').trim()) {
+    turn.sealNote.remove();
+    turn.sealNote = null;
+  }
+  turn.sealNote = null;
   // 过程行已经一条条画上去了；done 里的 trace 只补断在中间的尾巴，整块重画会让行数翻倍。
   if (!turn.box) {
     agentTrace(result.trace);
@@ -7425,6 +7661,12 @@ function agentStreamDone(turn, result) {
   }
   if (result.changed) {
     loadTasks();
+    // 并了趟就是改了行程表本身：右边那块得当场重画，不然用户看着「已合并」却一动不动（11-24 报）。
+    if ((result.trace || []).some(function (step) {
+      return step.kind === 'call' && step.tool === 'merge_trips' && step.ok === true;
+    }) && window.nhTrip && window.nhTrip.reload) {
+      window.nhTrip.reload();
+    }
     // 智能体刚加的常做事项：胶囊当场就要出现。走既有的 applyAgentRoutines（它就是「让胶囊重新拉一次」），
     // 不重画整块待办板，也不因此唤醒或收起 dock。
     applyAgentRoutines(dockIsAwake());
@@ -7509,7 +7751,8 @@ function agentDeadline(rest) {
 function agentMutate(path, body, doneText) {
   return api(path, {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)}).then(function (result) {
     if (result && result.ok === false) throw new Error(result.error || '没改成');
-    agentLine('bot', doneText);
+    // 服务端认出「表里已经有这一条」时给 note，就用它，别硬说「已新建」。
+    agentLine('bot', (result && result.note) || doneText);
     return loadTasks();
   }).catch(function (error) {
     agentLine('bot', (error && error.message) || '没改成');
@@ -7536,7 +7779,7 @@ function submitAgent(text, subject) {
   var session = '';
   try { session = sessionStorage.getItem('nh-agent-session') || ''; } catch (error) {}
   var payload = {text: raw, session_id: session};
-  var turn = {raw: raw, subject: subject, pending: pending, box: null, think: null, reply: null, text: '', settled: false};
+  var turn = {raw: raw, subject: subject, pending: pending, box: null, think: null, reply: null, text: '', settled: false, startedAt: Date.now(), settledAt: 0, sealNote: null};
   turn.broken = function (message) { agentStreamBroken(turn, message); };
   // 没有模型时后端回 fallback：这一轮交回本地规则办，跟以前一模一样。
   turn.fallbackToRules = function () { handleAgent(raw, true); };
@@ -7737,17 +7980,29 @@ function releaseMapDraws() {
   if (queued && api && api.__nhDraw) api.__nhDraw(queued[0], queued[1], queued[2]);
 }
 function animateAgentDock(dock, before, formBefore) {
-  if (!dock.animate || motionIsPaused() || dock.dataset.input === 'keyboard') return;
+  // 以前这里还有一条 `dataset.input === 'keyboard'` 就直接返回：敲过一次键之后，
+  // 这一整局的开合就再也没有过渡，卡片是「跳」的（用户 11-24 报「缺少动画过渡」）。
+  // 键盘党同样长着眼睛，动画照给；系统开了「减少动态」才关。
+  if (!dock.animate || motionIsPaused()) return;
   var after = dock.getBoundingClientRect();
   var form = document.getElementById('agent-form');
   var formAfter = form.getBoundingClientRect();
   if (!after.width || !after.height || !before.height) return;
   dock.getAnimations().forEach(function (animation) { animation.cancel(); });
-  var easing = getComputedStyle(dock).getPropertyValue('--ease-drawer').trim();
-  dock.animate([
-    {transform: 'translate(' + (before.left - after.left) + 'px,' + (before.top - after.top) + 'px) scale(' + before.width / after.width + ',' + before.height / after.height + ')'},
-    {transform: 'none'}
-  ], {duration: 240, easing: easing, pseudoElement: '::before'});
+  var easing = getComputedStyle(dock).getPropertyValue('--ease-drawer').trim() || 'ease';
+  // 卡片本体真的长起来/缩回去：只给 ::before 那层背景做 FLIP 的时候，里面的计数、输入栏、
+  // 记录区都是瞬间换到新尺寸的——收起看着就是「一下复原了」（用户 11-24）。
+  // 高度交给动画帧去演，绝不碰内联 height：那头是 applyChatSplit 定死的（拖出来的尺寸），
+  // 撤掉它卡片就回落到自然高 = 内容高，整页被撑长、main 一滚把抬头顶出屏幕，
+  // 连收起按钮和把手一起消失（用户 11-24 报「待办助手那一条都没了」）。
+  // 长完之后再贴一次输入框：wakeAgentDock 里那句 scrollIntoView 跑在生长动画之前，
+  // 量到的是旧高度，等卡片真长到 547 高，输入框就落到视口外（390×844 实测顶 1134，
+  // 视口 844、main 只剩 658，不手动滚就永远看不见自己打给谁）。
+  var grow = dock.animate([
+    {height: before.height + 'px', overflow: 'hidden'},
+    {height: after.height + 'px', overflow: 'hidden'}
+  ], {duration: 240, easing: easing});
+  if (grow.finished && grow.finished.then) grow.finished.then(revealAgentForm, function () {});
   form.animate([
     {transform: 'translate(' + (formBefore.left - formAfter.left) + 'px,' + (formBefore.top - formAfter.top) + 'px) scaleX(' + formBefore.width / formAfter.width + ')'},
     {transform: 'none'}
@@ -7765,13 +8020,106 @@ function agentSamplesSync() {
   if (!band || !log) return;
   band.hidden = !!log.querySelector('.agent-line');
 }
+// 空对话那句每次打开都不一样：同一句话看到第三次就成了装饰。池子里是「问一句 + 一个能照着说的例子」，
+// 随机取一组，并跳过上一次用的那组（会话内记着，刷新页面就换）。
+var agentEmptyPool = [
+  ['今天还有什么事？', '譬如：把取快递改到明天'],
+  ['要不要把剩下几件排一排？', '譬如：下午空着，帮我排一下'],
+  ['今天跑得过来吗？', '譬如：今天哪些事在三教附近'],
+  ['说一句，我接着办。', '譬如：刚才群里那条通知加进来'],
+  ['还有哪件没办？', '譬如：我上周记的那件事'],
+  ['今天的路怎么走？', '譬如：从图书馆到图文信息楼顺路吗'],
+  ['哪件快到期了？', '譬如：这周还有几件要交'],
+  ['要不要换个顺序？', '譬如：把交材料挪到上午'],
+  ['手上几件事你说，我来排。', '譬如：取快递、还书、交表，都在下午'],
+  ['今天从哪儿开始？', '譬如：我在立德楼，先去哪']
+];
+function rotateAgentEmpty() {
+  var node = document.querySelector('.agent-empty');
+  if (!node) return;
+  var q = node.querySelector('.agent-empty-q'), eg = node.querySelector('.agent-empty-eg');
+  if (!q || !eg) return;
+  var key = 'nh_agent_empty_last', last = -1;
+  try { last = parseInt(sessionStorage.getItem(key) || '-1', 10); } catch (error) { last = -1; }
+  var index = Math.floor(Math.random() * agentEmptyPool.length);
+  if (agentEmptyPool.length > 1 && index === last) index = (index + 1) % agentEmptyPool.length;
+  try { sessionStorage.setItem(key, String(index)); } catch (error) { /* 无痕模式写不进去，那就随机到底 */ }
+  q.textContent = agentEmptyPool[index][0];
+  eg.textContent = agentEmptyPool[index][1];
+}
+rotateAgentEmpty();
+
 Array.prototype.forEach.call(document.querySelectorAll('#agent-samples .agent-sample'), function (btn) {
   btn.addEventListener('click', function () { submitAgent(btn.textContent); });
 });
 agentSamplesSync();
+// 启动画面那只标记（logo + 那一下勾 + 那个点）在这里抄一份：开场遮罩 1.9 秒后就把自己摘掉了，
+// 之后展开对话要复用同一套图形和关键帧，不能现去 DOM 里找。
+var _nhMark = (function () {
+  var svg = document.querySelector('#nh-intro svg');
+  return svg ? svg.outerHTML : '';
+})();
+var _agentWakeTimer = 0;
+var _agentWakeTimer2 = 0;
+// 展开对话时先演一遍和启动画面同一套动画（勾画出来、点亮），演完再把内容亮出来。
+// 关了动效 / 系统要求减少动态的，就别让人白等这一下，直接给内容。
+function playAgentWake() {
+  var log = document.getElementById('agent-log');
+  if (!log || !_nhMark) return;
+  var still = document.documentElement.dataset.motion === 'paused' ||
+    (window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
+  if (still) return;
+  var box = log.querySelector('.agent-wake');
+  // 标记是记录区里的绝对定位块，跟着内容一起滚：记录区贴底时（有过对话就贴底）它会跟着被顶到
+  // 可视区上面去，看着就是「没居中」。演这几百毫秒旧内容是透明的，先把滚动拉回顶部再贴标记，
+  // 演完贴回底部再让内容淡进来，用户看不到中间这一下。
+  log._holdUntil = Date.now() + 1600;
+  log.dataset.waking = '1';
+  log.scrollTop = 0;
+  // 前面排着的「贴底」可能还在同一帧里，等它们跑完再压一次顶部。
+  requestAnimationFrame(function () {
+    if (log.dataset.waking === '1') log.scrollTop = 0;
+  });
+  if (!box) {
+    box = document.createElement('div');
+    box.className = 'agent-wake';
+    box.setAttribute('aria-hidden', 'true');
+    box.innerHTML = _nhMark;
+    log.appendChild(box);
+  }
+  // 复用上一次留下的盒子时把淡出重放一遍，不然第二次展开到这里时标记已经是透明的。
+  box.style.animation = 'none';
+  void box.offsetWidth;
+  box.style.animation = '';
+  window.clearTimeout(_agentWakeTimer);
+  window.clearTimeout(_agentWakeTimer2);
+  _agentWakeTimer = window.setTimeout(function () {
+    if (box.parentNode) box.parentNode.removeChild(box);
+    log._holdUntil = 0;
+    log.scrollTop = log.scrollHeight;
+    // 演完了不是直接切上去：换成淡入那一段，内容一点点浮上来。
+    log.dataset.waking = '2';
+    _agentWakeTimer2 = window.setTimeout(function () {
+      delete log.dataset.waking;
+    }, 260);
+  }, 1120);
+}
+// 输入框落在视口外就把它拉回来（只在真的看不见时动，看见就一点不挪，免得页面自己跳）。
+function revealAgentForm() {
+  var form = document.getElementById('agent-form');
+  if (!form) return;
+  var box = form.getBoundingClientRect();
+  if (box.bottom > window.innerHeight || box.top < 0) {
+    form.scrollIntoView({block: 'nearest', behavior: 'instant'});
+  }
+}
 function wakeAgentDock() {
   var dock = document.getElementById('agent-dock');
   if (!dock || dock.dataset.state === 'awake') return;
+  // 展开时会把对话滚进视口（下面那条 scrollIntoView），收起要回到展开前的位置，
+  // 否则地图和行程看着像被搬走过：滚的是 main 这一层，不是 window。
+  var scroller = dock.parentElement;
+  wakeScrollTop = scroller ? scroller.scrollTop : 0;
   var before = dock.getBoundingClientRect();
   var formBefore = document.getElementById('agent-form').getBoundingClientRect();
   holdMapDraws();
@@ -7786,6 +8134,11 @@ function wakeAgentDock() {
   animateAgentDock(dock, before, formBefore);
   var log = document.getElementById('agent-log');
   if (log) log.setAttribute('aria-live', 'polite');
+  // 展开先演一遍和启动画面同一套动画，演完再把内容亮出来（用户 11-24 要的「加载动画」）。
+  playAgentWake();
+  // 展开就先落到最新那条：以前停在顶部，看到的是最早几轮（用户 11-24 报）。
+  // 高度这一刻还没长完，所以同时按内容高直接贴底，动画期间也一直是最新一屏。
+  if (log) log.scrollTop = log.scrollHeight;
   var input = document.getElementById('agent-input');
   if (input && document.activeElement !== input) input.focus({preventScroll: true});
 }
@@ -7808,7 +8161,11 @@ function idleAgentDock() {
   var log = document.getElementById('agent-log');
   if (log) log.setAttribute('aria-live', 'off');
   if (dock.contains(document.activeElement)) document.activeElement.blur();
+  // 回到展开前那段位置：地图和行程就停在原处，不会因为「刚才对话把页面滚走了」看起来变了。
+  var scroller = dock.parentElement;
+  if (scroller) scroller.scrollTop = wakeScrollTop;
 }
+var wakeScrollTop = 0;
 // 只有真正显示着的模态框才该拦 Esc。#onboarding 内层的 [aria-modal] 节点自身没有 hidden，
 // 父级 hidden 时旧选择器照样命中，对话面板就永远收不起来。
 function agentModalOpen() {
@@ -7823,6 +8180,9 @@ function agentModalOpen() {
 // 对话那条：按像素存，上限每次现算 —— 「顶到今日概览」是动态的，不是写死的 70vh。
 var MAP_SPLIT_KEY = 'nh-map-split';
 var CHAT_SPLIT_KEY = 'nh-chat-split';
+// 对话区往下拉到这个高度就顺手收起整块（用户 11-24：收起不设限，收到底自动收）。
+// 上面这条线是「拉长」的界，跟它无关：拉长只能到概览那条线。
+var CHAT_COLLAPSE_AT = 180;
 
 function storedNumber(key) {
   try {
@@ -8010,8 +8370,21 @@ function chatDockBounds(dock) {
     // 拖到底是用户主动要对话区吃满左栏，就该允许它顶到概览下沿 +12（= chatCeiling()）；
     // 板子那行由 minmax(0,1fr) 收成 0，两条行距由 ≥1100 那条负 margin-top 让出来。
     // 1280×800 实测：max 停在 cap 418 时对话顶边 339.4，放开后 240.4（概览底 227.8 + 12）。
+  } else {
+    // 单列（<1100，没有待办板可让位）：自然高就是内容高，一条长对话能把卡片拉到整页那么长，
+    // main 一滚就把抬头、收起、把手一起顶出屏幕（用户 11-24 报「待办助手那一条都没了」）。
+    // 按容器高度收一次，留 96px 余量——跟 chatDockCap 给待办板留的是同一档。
+    var owner = dock.parentElement;
+    if (owner && owner.tagName.toLowerCase() === 'main') {
+      var room = Math.round(owner.clientHeight - 96);
+      if (room >= 320) {
+        max = Math.max(Math.min(max, room), 240);
+        // 下限要给把手留一档可拖空间（120px，跟桌面那档一样）；压到和上限齐平把手就没了。
+        min = Math.max(240, Math.min(min, max - 120));
+      }
+    }
   }
-  return {min: Math.round(min), max: Math.round(max), def: Math.round(def)};
+  return {min: Math.round(min), max: Math.round(max)};
 }
 // 默认高只量一次（每次唤醒重来）：量它要把内联高度撤掉，量的时候卡片正好在滚动位置上、
 // 有可能已经被拉高又滚过，量出来的「自然高」会掉到 96 这种荒唐值。唤醒那一下才是干净的。
@@ -8065,8 +8438,8 @@ function applyChatSplit() {
   }
   var px = storedNumber(CHAT_SPLIT_KEY);
   var b = chatDockBounds(dock);
-  // 没拖过就落在默认高（桌面薄窗口里默认高已经被板子的 96px 收过），拖过的按上下限夹一次。
-  var want = px ? Math.round(Math.min(b.max, Math.max(b.min, px))) : b.def;
+  // 没拖过就落在最大高（用户 11-24：以后展开默认给到最大）；拖过的按上下限夹一次。
+  var want = px ? Math.round(Math.min(b.max, Math.max(b.min, px))) : b.max;
   // 先把「要停的高度」定下来，再量一次真能到哪：上限本身还会被容器下沿、概览那条线、
   // 记录区最小高度再收一收，只有从默认高起步量到的那个数才可信（先量上限时记录区偏矮，报大了 40px）。
   setChatDockHeight(dock, want, b.min);
@@ -8123,9 +8496,10 @@ function wireSplit(el, opts) {
   });
   function end() {
     if (!drag) return;
+    var finished = drag;
     drag = null;
     el.classList.remove('is-dragging');
-    if (opts.end) opts.end();
+    if (opts.end) opts.end(finished);
   }
   el.addEventListener('pointerup', end);
   el.addEventListener('pointercancel', end);
@@ -8202,23 +8576,34 @@ function initPaneSplits() {
         return {y: event.clientY, startH: Math.round(chatDockEl.getBoundingClientRect().height), b: b};
       },
       move: function (drag, event, el) {
+        if (drag.collapsed) return;
         // 手往上走（dy<0）dock 长高，上面那块同量让出——把手贴在卡片上沿，所以它是跟着手走的。
         // 上限跟 aria-valuemax 取交集：那个数是 applyChatSplit 真量到的，拖动自己再算一遍会多出一个头
         // （实测报 541、拖上去落到 544）。
         var reach = Number(el.getAttribute('aria-valuemax')) || drag.b.max;
         var top = Math.min(drag.b.max, reach);
-        // 下限同样以 aria-valuemin 为准：那个数含了记录区余量（applyChatSplit 量出来的），
-        // 按下那一刻现算的 b.min 不知道记录区还剩多少，会多收 18px。
-        var floor = Number(el.getAttribute('aria-valuemin')) || drag.b.min;
-        var want = Math.round(Math.min(top, Math.max(floor, drag.startH - (event.clientY - drag.y))));
-        var h = setChatDockHeight(chatDockEl, want, drag.b.min);
+        // 往下收不设下限（用户 11-24）：以前这里夹着 aria-valuemin（默认高 −120），拉到手软也收不下去，
+        // 展开后反而没法用把手把对话收起来。现在一直跟着手走，收到 CHAT_COLLAPSE_AT 以下就整块收起。
+        var want = Math.round(Math.min(top, drag.startH - (event.clientY - drag.y)));
+        if (want <= CHAT_COLLAPSE_AT) {
+          want = CHAT_COLLAPSE_AT;
+          drag.collapsed = true;
+          setChatDockHeight(chatDockEl, want, CHAT_COLLAPSE_AT);
+          // 收起自己带 FLIP 过渡（idleAgentDock 里那条），这里不另补动画。
+          storeNumber(CHAT_SPLIT_KEY, null);
+          idleAgentDock();
+          return;
+        }
+        var h = setChatDockHeight(chatDockEl, want, CHAT_COLLAPSE_AT);
         // 内容顶着长（记录区最小高度）时实际值会大过写进去的数，aria 得说实话。
         if (h > Number(el.getAttribute('aria-valuemax'))) el.setAttribute('aria-valuemax', String(h));
         el.setAttribute('aria-valuenow', String(h));
         readoutFor(el, '对话 ' + h + 'px');
       },
-      end: function () {
-        // 存的就是松手那一刻的实际高度：可能刚被上限或下限退回来过。
+      end: function (drag) {
+        // 拖动途中已经收起了：这时量到的是收起后的高度，存下去下次展开会矮一截。
+        if (drag && drag.collapsed) { readoutFor(chatEl, ''); return; }
+        // 存的就是松手那一刻的实际高度：可能刚被上限退回来过。
         storeNumber(CHAT_SPLIT_KEY, chatDockEl.getBoundingClientRect().height);
         readoutFor(chatEl, '');
         if (!dockIsAwake()) clearChatDockHeight(chatDockEl);
@@ -8230,7 +8615,13 @@ function initPaneSplits() {
         var reach = Number(el.getAttribute('aria-valuemax')) || b.max;
         // 这里的正负跟拖动一致：手往下走 dock 变矮（把手是跟着手走的）。
         // 地图把手反过来：往下走地图变高，所以那边是 +dir。
-        var want = Math.round(Math.min(reach, Math.max(b.min, Math.round(chatDockEl.getBoundingClientRect().height) - dir * 24)));
+        var want = Math.round(Math.min(reach, Math.round(chatDockEl.getBoundingClientRect().height) - dir * 24));
+        // 键盘往下按到底也一样收起：把手能拉的，方向键也该办得到。
+        if (want <= CHAT_COLLAPSE_AT) {
+          storeNumber(CHAT_SPLIT_KEY, null);
+          idleAgentDock();
+          return;
+        }
         var h = setChatDockHeight(chatDockEl, want, b.min);
         el.setAttribute('aria-valuemin', String(b.min));
         el.setAttribute('aria-valuemax', String(reach));
@@ -8316,10 +8707,12 @@ function initAgentDock() {
     renderAgentChoices();
     submitAgent(text);
   });
-  // 语音输入：按住说话。以前 click 里先 wakeAgentDock() 再 rec.start()，所以一按麦克风
-  // 待机输入条就被顶开（用户看到的「点一下就弹对话框」）。现在按住期间 dock 保持 idle，
-  // 只盖一层虚化遮罩；等 rec.onresult 真拿到转写才 wake + submit。
-  // 取消（上滑 60px / Escape / pointercancel）与没听清都不发送，不留半条消息。
+  // 语音输入两种手法，各自顺手：
+  //   · 鼠标：点一下麦克风开始，再点一下（或点遮罩）结束——以前只有按住这一条，
+  //     鼠标按下抬起是同一瞬间，等于「点一下自动停止转写」（用户 11-24 报）。
+  //   · 手机/触控笔：按住说话、松开发送、上滑 60px 取消——手指按着不费力。
+  // 识别器改成 continuous：以前 false，说完一句停顿浏览器自己就收工，你想停的时候它已经停了。
+  // 转写先攒在 vs.text 里，等 onend 一起发：这样「点停」和「松手」拿到的是同一整句。
   var Speech = window.SpeechRecognition || window.webkitSpeechRecognition;
   if (!Speech) {
     voice.disabled = true;
@@ -8329,9 +8722,9 @@ function initAgentDock() {
   }
   var rec = new Speech();
   rec.lang = 'zh-CN';
-  rec.continuous = false;
+  rec.continuous = true;
   rec.interimResults = false;
-  var vs = { held: false, cancelled: false, startY: 0, done: false, lock: null };
+  var vs = { held: false, recording: false, tap: false, cancelled: false, startY: 0, done: false, lock: null, text: '' };
   var scrim = null;
 
   function scrimParts() {
@@ -8353,15 +8746,19 @@ function initAgentDock() {
     root.appendChild(wave);
     root.appendChild(status);
     document.body.appendChild(root);
+    // 遮罩盖着整屏，麦克风按钮在它下面：点样式的那一下就是「我说完了」。
+    root.addEventListener('click', function () {
+      if (vs.recording && vs.tap) voiceStop();
+    });
     scrim = { root: root, wave: wave, status: status };
     return scrim;
   }
   function voiceStatus(text) { scrimParts().status.textContent = text; }
   function voiceLive(on) { scrimParts().wave.classList.toggle('is-live', !!on); }
-  function voiceOpen() {
+  function voiceOpen(tap) {
     var s = scrimParts();
     s.root.hidden = false;
-    s.status.textContent = '松开发送 · 上滑取消';
+    s.status.textContent = tap ? '在听 · 说完点一下这里' : '松开发送 · 上滑取消';
     s.wave.classList.remove('is-live');
     voice.dataset.listening = 'true';
     requestAnimationFrame(function () { s.root.classList.add('is-shown'); });
@@ -8401,50 +8798,78 @@ function initAgentDock() {
   }
   function voiceCancel() {
     vs.done = true;
+    vs.recording = false;
     try { rec.abort(); } catch (error) {}
     holdScreen(false);
     voiceClose();
   }
-  function voiceStart() {
-    vs.done = false;
-    voiceOpen();
-    holdScreen(true);
-    try { rec.start(); } catch (error) { vs.done = true; voiceFail(); }
-  }
-  function voiceStop() {
-    // 松手不是结束：遮罩留着显示「正在转写…」，等 onresult / onerror 决定去留。
-    voiceStatus('正在转写…');
-    try { rec.stop(); } catch (error) { vs.done = true; voiceFail(); }
-  }
-  rec.onaudiostart = function () { if (!vs.cancelled) voiceStatus('准备中…'); };
-  rec.onsoundstart = function () { voiceLive(true); voiceStatus('在听 · 松开发送'); };
-  rec.onspeechend = function () { voiceLive(false); };
-  rec.onaudioend = function () { voiceLive(false); };
-  rec.onresult = function (event) {
-    var said = event.results && event.results[0] && event.results[0][0] ? event.results[0][0].transcript : '';
+  // 收尾只有这一条路：有字就发出去，没字就说一句「没听清」。点停、松手、出错都走这儿。
+  function voiceFinish() {
     vs.done = true;
+    vs.recording = false;
     holdScreen(false);
+    var said = (vs.text || '').replace(/\s+/g, ' ').trim();
     if (!said) { voiceFail(); return; }
     voiceClose();
     wakeAgentDock();
     submitAgent(said);
+  }
+  function voiceStart(tap) {
+    vs.done = false;
+    vs.cancelled = false;
+    vs.recording = true;
+    vs.tap = !!tap;
+    vs.text = '';
+    voiceOpen(vs.tap);
+    holdScreen(true);
+    try { rec.start(); } catch (error) { vs.done = true; vs.recording = false; voiceFail(); }
+  }
+  function voiceStop() {
+    if (!vs.recording) return;
+    // 停不是结束：遮罩留着显示「正在转写…」，等 onend 把攒下来的整句一起发。
+    vs.recording = false;
+    voiceStatus('正在转写…');
+    try { rec.stop(); } catch (error) { vs.done = true; voiceFail(); }
+  }
+  function voiceText(event) {
+    var text = '';
+    var results = (event && event.results) || [];
+    for (var i = 0; i < results.length; i++) {
+      var item = results[i] && results[i][0];
+      if (item && item.transcript) text += item.transcript;
+    }
+    return text;
+  }
+  rec.onaudiostart = function () { if (!vs.cancelled && !vs.tap) voiceStatus('准备中…'); };
+  rec.onsoundstart = function () { voiceLive(true); if (!vs.tap) voiceStatus('在听 · 松开发送'); };
+  rec.onspeechend = function () { voiceLive(false); };
+  rec.onaudioend = function () { voiceLive(false); };
+  rec.onresult = function (event) {
+    var said = voiceText(event);
+    if (said) vs.text = said;
+    // 点按模式边听边把听到的显示出来：不显示的话，用户不知道它到底听没听进去，只能盲点。
+    if (vs.tap && said) voiceStatus('听到：' + said.trim() + ' · 说完点一下这里');
   };
-  rec.onerror = function () {
+  rec.onerror = function (event) {
     if (vs.done) return; // onend 紧跟其后，只报一次
-    vs.done = true;
-    voiceFail();
+    // 只是这句没声音：还在录就别收工，接着听（continuous 下浏览器会先报 no-speech）。
+    if (vs.recording && event && event.error === 'no-speech') return;
+    voiceFinish();
   };
   rec.onend = function () {
-    if (vs.done) return; // 没拿到转写就结束了：收起遮罩，在 dock 里说一句
-    vs.done = true;
-    voiceFail();
+    if (vs.done) return;
+    // 还在录却自己收尾了（切后台、识别器空闲）：接着开，别让用户说着说着被静音。
+    if (vs.recording) {
+      try { rec.start(); return; } catch (error) { /* 开不起来就走收尾 */ }
+    }
+    voiceFinish();
   };
   function beginHold(y) {
     if (vs.held) return;
     vs.held = true;
     vs.cancelled = false;
     vs.startY = typeof y === 'number' ? y : 0;
-    voiceStart();
+    voiceStart(false);
   }
   function releaseHold() {
     if (!vs.held) return;
@@ -8453,7 +8878,14 @@ function initAgentDock() {
     else voiceStop();
   }
   voice.addEventListener('pointerdown', function (event) {
-    if (event.pointerType === 'mouse' && event.button !== 0) return;
+    if (event.pointerType === 'mouse') {
+      // 鼠标没有「按住」这一说：按下抬起是同一瞬间。点一下开始，再点一下结束。
+      if (event.button !== 0) return;
+      event.preventDefault(); // 别抢焦点：form 的 focusin 会把 dock 唤醒
+      if (vs.recording) voiceStop();
+      else if (!vs.held) voiceStart(true);
+      return;
+    }
     event.preventDefault(); // 别抢焦点：form 的 focusin 会把 dock 唤醒
     try { voice.setPointerCapture(event.pointerId); } catch (error) {}
     beginHold(event.clientY);
@@ -8493,7 +8925,7 @@ function initAgentDock() {
     releaseHold();
   });
   document.addEventListener('keydown', function (event) {
-    if (event.key !== 'Escape' || !vs.held) return;
+    if (event.key !== 'Escape' || (!vs.held && !vs.recording)) return;
     event.preventDefault();
     vs.held = false;
     vs.cancelled = true;
@@ -8531,30 +8963,6 @@ new MutationObserver(syncBotbarHeight).observe(document.documentElement, {attrib
 // 字体真正到位后行高还会变一次（首屏可能用回退字体画的）。
 if (document.fonts && document.fonts.ready) document.fonts.ready.then(syncBotbarHeight, function () {});
 
-// 待机输入条的实测高度，格式与 --nh-botbar-h 同一套：手机上的地图把手要用它把自己贴在
-// 输入条上沿（见 .pane-split-map 的 fixed 算式）。dock 的高度随 data-state 变，所以顺带
-// 观察它自己的尺寸——不用第二个 MutationObserver，也不会和上面那个 style 观察器互相激。
-var dockLast = null;
-function dockHeight() {
-  var dock = document.getElementById('agent-dock');
-  var h = dock ? Math.round(dock.getBoundingClientRect().height * 10) / 10 : 0;
-  return h > 1 ? h : 0;
-}
-function syncDockHeight() {
-  var h = dockHeight();
-  var next = h > 0 ? h + 'px' : '';
-  if (next === dockLast) return;
-  dockLast = next;
-  if (h > 0) document.documentElement.style.setProperty('--nh-dock-h', h + 'px');
-  else document.documentElement.style.removeProperty('--nh-dock-h');
-}
-syncDockHeight();
-window.addEventListener('resize', syncDockHeight);
-if (window.ResizeObserver) {
-  var dockEl = document.getElementById('agent-dock');
-  if (dockEl) new ResizeObserver(syncDockHeight).observe(dockEl);
-}
-if (document.fonts && document.fonts.ready) document.fonts.ready.then(syncDockHeight, function () {});
 
 // 置顶日程面板：手动拖高（用户希望把不要紧的 QQ 接入面板挤下去）。
 function initPinnedResize(){
@@ -8711,6 +9119,11 @@ function railCreateTask() {
     if (field) field.value = '';
     if (when) when.value = '';
     railShowNewForm(false);
+    if (result.duplicate) {
+      // 表里已经有同一句话：别再说「已新建」，用户会以为多了一条。
+      railNote(result.note || '这条已经在表里了。', 'ok');
+      return syncTasks();
+    }
     railNote('已新建：' + result.summary + (result.deadline ? '（' + String(result.deadline).slice(5, 16).replace('T', ' ') + ' 截止）' : '（没有截止时间，先放在「以后」）'), 'ok');
     return syncTasks();
   }).catch(function (error) {

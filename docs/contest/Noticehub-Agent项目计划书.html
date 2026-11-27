@@ -171,7 +171,7 @@ figure.dg { margin: 2.4mm 0 2.8mm; page-break-inside: avoid; font-family: "Micro
 <p>选型原则只有一条：能少一层就少一层。产品自带 Python 运行时，不需要 Node 构建链，不需要包管理器，断网也能完整跑。</p>
 <table>
   <thead><tr><th style="width:16%">位置</th><th style="width:30%">用了什么</th><th>为什么是它</th></tr></thead>
-  <tr><td>语言与运行时</td><td>Python 3.14（虚拟环境），打包后是自带运行时的独立 exe</td><td>标准库就够：HTTP 服务、SQLite、JSON、正则、并发、zip 全在里面</td></tr>
+  <tr><td>语言与运行时</td><td>Python 3.14（虚拟环境），打包后是自带运行时的独立 exe</td><td>HTTP 服务、SQLite、JSON、正则、并发、zip 都用标准库；模型编排另接 LangGraph / LangChain，随包内置</td></tr>
   <tr><td>Web 服务</td><td>标准库 <code>ThreadingHTTPServer</code>，路由表登记在 <code>noticehub/routes.py</code>，共 <b>92 条</b> <code>/api</code>（GET 51 / POST 43）</td><td>不引 Flask/Django：一个本地单用户服务，框架只会多一层依赖和一条要交代的攻击面</td></tr>
   <tr><td>存储</td><td>SQLite 单文件 <code>digest.sqlite3</code>（标准库 <code>sqlite3</code>）</td><td>一个文件可备份、可搬、可离线；不装数据库服务</td></tr>
   <tr><td>前端</td><td>原生 HTML/CSS/ES5+ JS，无框架无构建：<code>page.html</code> 600,836 字节，另有 12 个前端脚本共 8,637 行</td><td>手机端要的是首屏快和离线可用；构建链一上，改一行要等一遍编译</td></tr>
@@ -179,7 +179,7 @@ figure.dg { margin: 2.4mm 0 2.8mm; page-break-inside: avoid; font-family: "Micro
   <tr><td>在线底图</td><td>Leaflet 1.9.4（unpkg 动态加载，只挂在「OSM 瓦片」这一档）</td><td>默认自绘不联网；想换真底图时才去取，不填也完整可用</td></tr>
   <tr><td>离线外壳</td><td>Service Worker（壳缓存 v8）+ <code>webmanifest</code></td><td>加到桌面后全屏进、断网能开壳；只缓存页面壳，个人数据不进 Cache Storage</td></tr>
   <tr><td>模型接入</td><td>OpenAI 兼容 HTTP：云端密钥 / 本机 Ollama / 自定义端点；服务商、模型名与接口地址在设置页选择，「保存并测试」当场校验连通</td><td>同一层协议承接三类后端，换模型不涉及代码改动；密钥仅存服务端，不回显、不入日志；本机模型零调用成本，数据不出机器</td></tr>
-  <tr><td>智能体编排</td><td>不用 LangChain、LlamaIndex、AutoGen 这类框架，循环写在 <code>application/agent_chat.py</code>：一张 16 件工具的表，模型只提出调用请求，服务端校验参数后执行，最多 2 轮</td><td>调用链四个动作：意图识别、计划、工具调用、结果回流，界面上逐条显示调了什么、参数是什么、返回了什么。编排与这份日志落在同一份文件里，改一次就能对上；框架要解决的多智能体协作、向量检索、多 provider 适配，在这条链上没有对应的活</td></tr>
+  <tr><td>智能体编排</td><td>自研循环写在 <code>application/agent_chat.py</code>：一张 16 件工具的表，模型只提出调用请求，服务端校验参数后执行，最多 2 轮；待办裁决一段已改用 LangGraph 的状态图（检索 → 判定 → 护栏），出口经 LangChain 的 ChatOpenAI 统一重试与解析</td><td>调用链四个动作：意图识别、计划、工具调用、结果回流，界面上逐条显示调了什么、参数是什么、返回了什么。编排与这份日志落在同一份文件里，改一次就能对上。下一步把 LangGraph 的持久化状态与人工确认接进长任务，让中断的对话能接着跑</td></tr>
   <tr><td>协议接入</td><td>OneBot（NapCat 协议端）、微信本地库、钉钉、学习通</td><td>全部本机进程，不租服务器、不用公网回调</td></tr>
   <tr><td>测试</td><td><code>unittest</code> 分模块跑；Playwright 驱动本机 Edge 跑浏览器级用例；node 跑 PWA 用例</td><td>浏览器用例用系统已装的 Edge，不下载浏览器；界面行为（遮挡、折行、点击命中）有真浏览器盯着</td></tr>
   <tr><td>分发</td><td>PyInstaller 双 spec（启动器 + 主程序）→ 离线演示包 zip</td><td>在评审与演示用的机器上不用装 Python，解压双击即起</td></tr>
@@ -302,6 +302,8 @@ figure.dg { margin: 2.4mm 0 2.8mm; page-break-inside: avoid; font-family: "Micro
   <tr><td>Qwen 系列模型</td><td>量化版</td><td>Apache-2.0</td><td>意图理解与参数抽取</td></tr>
   <tr><td>three.js</td><td class="num">r160</td><td>MIT</td><td>三维校园地图渲染（<code>three.module.min.js</code> 随包内置，不联网加载）</td></tr>
   <tr><td>PyInstaller</td><td class="num">6.22.3</td><td>GPL-2.0 附 bootloader 例外</td><td>打离线演示包（仅打包期使用，不参与运行）</td></tr>
+  <tr><td>LangGraph</td><td class="num">1.2.24</td><td>MIT</td><td>待办裁决的状态图编排（检索 → 判定 → 护栏），随包内置</td></tr>
+  <tr><td>langchain-core / langchain-openai</td><td class="num">1.8.4 / 1.8.5</td><td>MIT</td><td>模型出口的统一重试、结构化输出解析与缓存，随包内置</td></tr>
   <tr><td>OpenStreetMap 数据</td><td>—（2026-11 抓取）</td><td>ODbL 1.0（© OpenStreetMap contributors）</td><td>校园底图与楼栋轮廓按 z18 楼体填充重绘，不是原始瓦片</td></tr>
 </table>
 <p class="note">自研部分：采集与去重、待办状态机、行程排程、校园地点表与课表解析、等距地图渲染、对话协议与工具执行、界面与演示版。地图层提供两条并行路径：默认渲染自绘等距底图，不取任何瓦片服务，断网可用；同时接入高德、百度与 OpenStreetMap 三档在线底图，高德与百度在设置页填入各自密钥即启用、OSM 无需密钥，三档随时切换，而算路与排程始终在本地路网内完成。楼栋轮廓与相对坐标据 OpenStreetMap 数据重绘（© OpenStreetMap contributors，ODbL 1.0），不是原始瓦片；楼层高度为示意值。</p>

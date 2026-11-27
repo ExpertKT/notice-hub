@@ -121,7 +121,7 @@ class FreeWindowsTest(unittest.TestCase):
     def test_no_lesson_means_whole_day(self) -> None:
         windows = free_windows([])
         self.assertEqual(len(windows), 1)
-        self.assertEqual((windows[0]["start"], windows[0]["end"]), ("08:00", "19:00"))
+        self.assertEqual((windows[0]["start"], windows[0]["end"]), ("08:00", "21:30"))
 
     def test_short_gap_is_not_a_window(self) -> None:
         windows = free_windows([_lesson("09:00", "10:00"), _lesson("10:10", "11:00")])
@@ -226,8 +226,10 @@ class PlanDayTest(unittest.TestCase):
         self.assertEqual(plan["trips"], [])
         self.assertEqual(plan["unscheduled"], [])
 
-    def test_overflow_is_reported_with_alternative(self) -> None:
-        # 固定第二站在远处，锁住时间窗溢出，不随校园采样坐标调整改变题意。
+    def test_far_stop_past_closing_time_is_still_placed(self) -> None:
+        # 每站停多久都是假定的，拿假定时长反推「今天办不完」会直接吞掉用户的事
+        # （11-24 用户报的就是「改个时间，还书直接没了」）。所以远处那站照样排进去，
+        # 排到几点就写几点，不再落进 overflow。
         pois = [dict(p, x=2000, y=0) if p['id'] == 'wujin' else dict(p) for p in POIS]
         plan = plan_day(
             [_task(1, "取材料 立德楼 407"), _task(2, "交报告 武进楼 B203")],
@@ -235,12 +237,33 @@ class PlanDayTest(unittest.TestCase):
             lessons=[_lesson("14:00", "15:40")],
             today=DAY,
             now=dt.datetime(2026, 11, 16, 12, 0),
-            day_end="16:10",  # 保留可用的课后窗口，远处第二站必须明确溢出。
+            day_end="16:10",
         )
         self.assertEqual(len(plan["trips"]), 1)
-        self.assertEqual(len(plan["trips"][0]["stops"]), 1)
-        self.assertEqual(len(plan["overflow"]), 1)
-        self.assertIn("明天上午", plan["overflow"][0]["reason"])
+        titles = [stop["title"] for stop in plan["trips"][0]["stops"]]
+        self.assertEqual(titles, ["取材料 立德楼 407", "交报告 武进楼 B203"])
+        self.assertEqual(plan["overflow"], [])
+        # 排到几点必须比 16:10 这个收工时间更晚——晚归要写在行程上，而不是把事删掉。
+        self.assertGreater(plan["trips"][0]["end_at"], "16:10")
+
+    def test_unreachable_deadline_warns_instead_of_dropping(self) -> None:
+        # 截止时间只用来提醒：来不及也照着排，嘴里说清几点才到。
+        plan = plan_day(
+            [_task(1, "交报告 武进楼 B203", deadline="2026-11-16 15:30:00")],
+            pois=POIS,
+            lessons=[_lesson("14:00", "15:40")],
+            today=DAY,
+            now=dt.datetime(2026, 11, 16, 12, 0),
+        )
+        self.assertEqual(len(plan["trips"]), 1)
+        stop = plan["trips"][0]["stops"][0]
+        self.assertEqual(stop["title"], "交报告 武进楼 B203")
+        self.assertEqual(plan["overflow"], [])
+        self.assertTrue(
+            any("15:30" in line and "交报告 武进楼 B203" in line and "最快" in line
+                for line in plan["warnings"]),
+            plan["warnings"],
+        )
 
     def test_closing_window_warning(self) -> None:
         # 营业时间是测试输入；真实地点采样不含窗口时间，不能替它编造。
@@ -657,6 +680,95 @@ class ManualOrderTest(unittest.TestCase):
         self.assertEqual(len(plan["trips"]), 2)
         self.assertEqual([stop["title"] for stop in plan["trips"][0]["stops"]], ["还书"])
         self.assertEqual([stop["title"] for stop in plan["trips"][1]["stops"]], ["吃饭"])
+
+    def test_a_dragged_stop_too_long_for_today_stays_in_its_trip(self) -> None:
+        """拖进来的那一站塞不进 21:30 前的那段，也得留在它被拖进去的那一趟。
+
+        以前的写法是把它单独排成新的一趟，用户看到的是「我拖进第一趟，它跑到第二趟去了」。
+        """
+        lessons = [_lesson("16:00", "17:40")]
+        routines = [
+            {"title": "还书", "place": "图书馆", "minutes": 10},
+            {"title": "打印", "place": "图文信息中心楼", "minutes": 10},
+        ]
+        plan = plan_day(
+            [],
+            pois=POIS,
+            lessons=lessons,
+            routines=routines,
+            extra=[{"title": "自习", "place": "图书馆", "minutes": 90}],
+            order=["还书", "自习", "打印"],
+            groups=[["还书", "自习", "打印"]],
+            # 只排 21:00 以后那半小时：90 分钟的自习怎么都塞不进 21:30 前。
+            day_start="21:00",
+            today=DAY,
+            now=dt.datetime(2026, 11, 16, 8, 0),
+        )
+        self.assertEqual(len(plan["trips"]), 1)
+        trip = plan["trips"][0]
+        self.assertEqual([stop["title"] for stop in trip["stops"]], ["还书", "自习", "打印"])
+        # 拖进来的那一站不受 21:30 收工线约束，这一趟就走到几点算几点。
+        self.assertGreater(trip["end_at"], "21:30")
+        self.assertEqual(plan["overflow"], [])
+
+    def test_a_dragged_stop_does_not_evict_the_rest_of_that_trip(self) -> None:
+        """插一站进来，不能把同一趟里本来就排好的站挤成「今天没排进」。"""
+        lessons = [_lesson("16:00", "17:40")]
+        routines = [
+            {"title": "还书", "place": "图书馆", "minutes": 10},
+            {"title": "打印", "place": "图文信息中心楼", "minutes": 10},
+        ]
+        plain = plan_day([], pois=POIS, lessons=lessons, routines=routines,
+                         today=DAY, now=dt.datetime(2026, 11, 16, 8, 0))
+        self.assertEqual([stop["title"] for trip in plain["trips"] for stop in trip["stops"]],
+                         ["还书", "打印"])
+        plan = plan_day([], pois=POIS, lessons=lessons, routines=routines,
+                        extra=[{"title": "自习", "place": "图书馆", "minutes": 90}],
+                        order=["还书", "自习", "打印"], groups=[["还书", "自习", "打印"]],
+                        today=DAY, now=dt.datetime(2026, 11, 16, 8, 0))
+        titles = [stop["title"] for trip in plan["trips"] for stop in trip["stops"]]
+        self.assertIn("打印", titles, "拖进来别的站，原来这趟里的「打印」不该被挤出去：%s" % titles)
+
+    def test_a_dragged_stop_does_not_evict_another_trip(self) -> None:
+        """拖进来的那一趟排到了晚上，排在它后面的另一趟还得在行程里。
+
+        11-24 用户报的是「我拖进来一个东西，之前的行程就没了」：那天课排满，只剩
+        17:40-21:30 一段，放宽只顾了被拖的那一趟，后面的整组被收工线判成「今天没排进」。
+        """
+        lessons = [
+            _lesson("08:00", "09:40"),
+            _lesson("10:00", "11:40"),
+            _lesson("14:00", "15:40"),
+            _lesson("16:00", "17:40"),
+        ]
+        routines = [
+            {"title": "还书", "place": "图书馆", "minutes": 10},
+            {"title": "吃饭", "place": "第一餐厅", "minutes": 30},
+        ]
+        kwargs = {
+            "pois": POIS,
+            "lessons": lessons,
+            "routines": routines,
+            "today": DAY,
+            "now": dt.datetime(2026, 11, 16, 8, 0),
+        }
+        plain = plan_day([], **kwargs)
+        self.assertEqual(
+            [stop["title"] for trip in plain["trips"] for stop in trip["stops"]],
+            ["还书", "吃饭"],
+        )
+        plan = plan_day(
+            [],
+            extra=[{"title": "自习", "place": "图书馆", "minutes": 90}],
+            order=["还书", "自习"],
+            groups=[["还书", "自习"]],
+            **kwargs,
+        )
+        placed = [stop["title"] for trip in plan["trips"] for stop in trip["stops"]]
+        self.assertIn("自习", placed, "拖进来的这站要留在它那趟：%s" % placed)
+        self.assertIn("吃饭", placed,
+                      "拖进教学区那一趟，生活区那趟不该整组消失：%s / 没排进 %s"
+                      % (placed, [item["title"] for item in plan["overflow"]]))
 
 
 if __name__ == "__main__":

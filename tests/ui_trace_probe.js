@@ -41,12 +41,13 @@
   // 11-22 起过程区默认折起，回复里留一行摘要按钮（.agent-proc-sum）排在过程块前面，
   // 点它才摊开。这条探针验的是「行本身能不能滚到位」，所以用例在建页面前把「展开」
   // 这个偏好种进了 localStorage（等于用户点开过一次）。要锁的是：摘要那一行在、
-  // 说的是展开态、且写清了这一轮做了什么——折起来的时候根本不该有可滚的行。
+  // 说的是展开态、且写清了这一轮想了多久（用户 11-24 把三合一摘要改成「思考 N 秒」）——
+  // 折起来的时候根本不该有可滚的行。
   var sums = log.querySelectorAll('.agent-proc-sum');
   check(sums.length === 6, '六轮对话里过程摘要不是一行一轮：' + sums.length);
   var sumNow = sums[sums.length - 1];
   check(sumNow.getAttribute('aria-expanded') === 'true', '摘要行不是展开态，行不该是可见的');
-  check(sumNow.textContent.indexOf('调用工具') >= 0, '摘要行没写清这一轮调了什么：' + sumNow.textContent);
+  check(/思考\s*\d+\s*秒/.test(sumNow.textContent), '摘要行没写出这一轮想了多久：' + sumNow.textContent);
   check(sumNow.getClientRects().length > 0, '摘要行自己看不见');
   check(box.previousElementSibling === sumNow, '摘要行没排在这一轮过程块的紧上面');
   check(log.scrollHeight > log.clientHeight, '多轮对话没有形成滚动');
@@ -77,6 +78,12 @@
   check(rows[2].getBoundingClientRect().bottom <= document.getElementById('agent-form').getBoundingClientRect().top + 1, '自动滚动后最后一步被输入栏遮挡');
   check(log.scrollHeight - log.clientHeight - log.scrollTop <= BOTTOM_SLACK, '新回复没有滚到底');
   check(document.documentElement.scrollWidth <= innerWidth + 1, '长站名导致页面横向溢出');
+  // 展开对话时产品会先演一遍开机动画（page.html playAgentWake）：这 1.1 秒里记录区的
+  // 旧内容被定成 opacity:0 + pointer-events:none，演完才亮出来。这一行必须等它收尾再量，
+  // 否则 elementFromPoint 点在被有意藏起来的行上，穿过去的是底下的东西——那不是浮层遮挡。
+  // 等 10 秒还挂着才是真没收尾（动画循环、或者计时器被反复清掉）。
+  await wait(function () { return !log.dataset.waking; },
+             '展开动画没有收尾（data-waking 一直挂着）');
   rows.forEach(function (row) {
     check(row.scrollWidth <= row.clientWidth + 1, '过程文字横向溢出');
     // 必须 instant：page.html 的 html 上写了 scroll-behavior:smooth，默认会滑一段，

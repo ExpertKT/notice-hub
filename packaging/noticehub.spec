@@ -9,10 +9,14 @@ _MANIFEST = os.path.join(SPECPATH, "app.manifest")
 
 hiddenimports = [
     "pypdfium2",
+    # shift-demo 子命令在函数里 import，静态分析看不见；漏了就是打包版一跑就 ModuleNotFoundError。
+    "tools.shift_demo_dates",
 ]
 datas = []
 binaries = []
-for package in ("PIL", "pypdfium2"):
+# langgraph/langchain 有动态导入与随包数据（tiktoken 词表、langsmith schema），
+# 逐个点名必漏；按 collect_all 整包收，和 PIL 一个待遇。
+for package in ("PIL", "pypdfium2", "langgraph", "langchain_core", "langchain_openai"):
     try:
         d, b, h = collect_all(package)
     except ImportError:

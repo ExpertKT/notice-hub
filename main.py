@@ -24,6 +24,15 @@ if str(PROJECT_ROOT) not in sys.path:
 
 from noticehub.bootstrap import cli as cli_commands  # noqa: E402
 
+
+def _shift_demo_command(args) -> int:
+    """演示包的日期平移：打包版里没有能跑的 python，所以做成子命令。"""
+    from tools.shift_demo_dates import main as shift_main
+
+    if getattr(args, "data_dir", ""):
+        return shift_main([args.data_dir])
+    return shift_main([str(cli_commands.load_settings(args).data_dir)])
+
 # 子命令全表：(名字, 一行帮助, 处理函数, ((参数名, 关键字参数), ...))。
 # 位置参数与选项在这里没有区别，谁带前导「-」谁是选项。加命令只往下面添一项，
 # 拼 parser 的逻辑只有一份，别再复制粘贴第 11 遍。
@@ -66,6 +75,13 @@ _COMMANDS = (
         ),
     ),
     ("catchup", "从 NapCat 补采最近的历史群消息", cli_commands.command_catchup, ()),
+    (
+        "shift-demo", "把演示数据的日期挪到今天（只改日期，不动内容）",
+        _shift_demo_command,
+        (
+            ("--data-dir", {"default": "", "dest": "data_dir", "help": "演示数据目录，默认读配置"}),
+        ),
+    ),
     (
         "doctor", "自检", cli_commands.command_doctor,
         (

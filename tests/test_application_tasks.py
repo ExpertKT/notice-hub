@@ -70,6 +70,23 @@ class CreateTaskTest(unittest.TestCase):
         created = create_task(self.store, "整理桌面")
         self.assertEqual(created["deadline"], "")
 
+    def test_same_summary_and_deadline_twice_keeps_one_task(self) -> None:
+        """同一句话、同一个截止时间再说一遍：认回原来那条，表里只留一条。"""
+        first = create_task(self.store, "去图文信息中心楼还投影仪", "2026-11-25T15:00")
+        again = create_task(self.store, " 去图文信息中心楼 还投影仪 ", "2026-11-25T15:00")
+        self.assertTrue(again["duplicate"])
+        self.assertEqual(again["task_id"], first["task_id"])
+        self.assertIn("已经在表里了", again["note"])
+        self.assertEqual(len(self.store.list_tasks()), 1)
+
+    def test_same_summary_with_another_deadline_is_a_second_task(self) -> None:
+        """同名但截止时间不同是两件事（这周交一次、下周再交一次），不能吃掉。"""
+        first = create_task(self.store, "交周报", "2026-11-25T15:00")
+        second = create_task(self.store, "交周报", "2026-12-02T15:00")
+        self.assertNotIn("duplicate", second)
+        self.assertNotEqual(second["task_id"], first["task_id"])
+        self.assertEqual(len(self.store.list_tasks()), 2)
+
     def test_validation_messages(self) -> None:
         cases = (
             (12, "", "summary 必须是文本"),
@@ -331,3 +348,34 @@ class OverviewHeadlineTest(unittest.TestCase):
             dt.datetime(2026, 9, 30, 9, 0),
         )["headline"]
         self.assertEqual(headline, "今天没有要截止的事")
+
+
+class HeadlineVariantsTest(unittest.TestCase):
+    """抬头不是只有一种说法：件数 / 最近一件事 / 今天几趟，前端点一下轮着换。
+
+    这一段只管「有几种、是什么」；切换与动画在页面里（tests.test_webapp 锁）。
+    """
+
+    def test_next_item_line_names_place_and_task(self) -> None:
+        task = {"status": "open", "title": "还书", "place": "图书馆", "deadline": "", "overdue": False}
+        board = overview([task], {"today": [task], "candidates": []}, dt.datetime(2026, 9, 30, 9, 0))
+        self.assertEqual(board["headlines"][0], board["headline"])
+        self.assertIn("最近一件事：去「图书馆」还书", board["headlines"])
+
+    def test_next_item_without_a_place_still_reads(self) -> None:
+        task = {"status": "open", "title": "交班费", "deadline": "", "overdue": False}
+        board = overview([task], {"today": [task], "candidates": []}, dt.datetime(2026, 9, 30, 9, 0))
+        self.assertIn("最近一件事：交班费", board["headlines"])
+
+    def test_trip_line_counts_trips_and_stops(self) -> None:
+        board = overview(
+            [{"status": "open", "deadline": ""}],
+            {"today": [], "candidates": []},
+            dt.datetime(2026, 9, 30, 9, 0),
+            trips=[{"start_at": "08:00", "stops": [{"place": "教学区"}, {"place": "图书馆"}]}],
+        )
+        self.assertIn("今天 1 趟 · 2 站", board["headlines"])
+
+    def test_one_line_means_no_fake_variant(self) -> None:
+        board = overview([], {"today": [], "candidates": []}, dt.datetime(2026, 9, 30, 9, 0))
+        self.assertEqual(board["headlines"], [board["headline"]], "没有第二种数据就别编第二种说法")

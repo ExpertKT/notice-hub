@@ -195,6 +195,92 @@
     if (zoom) zoom.hidden = true;
   }
 
+  // 别的板块要一张只读的 2D 校园图（设置页「校园地图」卡）：画的是 planeMap 出的同一张
+  // SVG，取点用的是主页 2D 的同一条算术（pickAt 的 2D 分支）。不读主页的 planeFrame /
+  // planeCenter，也不碰主页那枚针，所以两边永远是同一张底图、同一套坐标。
+  function mountPlane(host, plan, opts) {
+    opts = opts || {};
+    if (!host || !plan) return null;
+    var frame = null;
+    var marker = null;
+    var last = null;
+    var themeWatch = null;
+    function paint() {
+      var box = host.getBoundingClientRect();
+      if (!box.width || !box.height) return false;
+      var next = planeMap(plan, box.width, box.height, opts.center || null);
+      if (!next) return false;
+      frame = next;
+      host.innerHTML = next.html;
+      host.dataset.mapPlane = '2d';
+      if (!marker) {
+        // 与主页那枚针同一套 class：针的形状、配色都从页面样式来，这里不另画圆点。
+        marker = document.createElement('span');
+        marker.className = 'map-here-marker is-active';
+        var dot = document.createElement('span');
+        dot.className = 'map-here-dot';
+        marker.appendChild(dot);
+      }
+      marker.hidden = true;
+      host.appendChild(marker);
+      return true;
+    }
+    if (!paint()) return null;
+    var api = {
+      // 屏幕点 → 校区坐标：与主页 2D 的 pickAt 同一行算术。
+      pick: function (clientX, clientY) {
+        var rect = host.getBoundingClientRect();
+        return {
+          x: frame.x + (clientX - rect.left) / frame.scale,
+          y: frame.y + (clientY - rect.top) / frame.scale
+        };
+      },
+      mark: function (x, y) {
+        if (!marker || !isFinite(x) || !isFinite(y)) return;
+        last = { x: Number(x), y: Number(y) };
+        marker.hidden = false;
+        // 针是 44px 的盒子、锚点在中心，和主页 placeHereMarker 一样往左上各推 22。
+        placeHereMarker(marker, (last.x - frame.x) * frame.scale, (last.y - frame.y) * frame.scale);
+      },
+      // 换数据、换主题之后重画；定下来的点跟着回来。
+      redraw: function (nextPlan) {
+        if (nextPlan) plan = nextPlan;
+        if (!paint()) return;
+        if (last) api.mark(last.x, last.y);
+      },
+      destroy: function () {
+        if (themeWatch) { themeWatch.disconnect(); themeWatch = null; }
+      }
+    };
+    // 点一下取一个点：拖动（>8px）不算点，控件上的点击不算点——与 bindPicking 同一条判据。
+    var downAt = null;
+    host.addEventListener('pointerdown', function (event) {
+      downAt = { x: event.clientX, y: event.clientY };
+    });
+    host.addEventListener('pointermove', function (event) {
+      if (typeof opts.onMove !== 'function') return;
+      var at = api.pick(event.clientX, event.clientY);
+      if (isFinite(at.x) && isFinite(at.y)) opts.onMove(at);
+    });
+    host.addEventListener('pointerup', function (event) {
+      if (!downAt) return;
+      var moved = Math.abs(event.clientX - downAt.x) + Math.abs(event.clientY - downAt.y);
+      downAt = null;
+      // 拖动地图不算点位置，不然每拖一下都落一个点。
+      if (moved > 8) return;
+      if (event.target.closest && event.target.closest('.map-modes, .map-keys, .map3d-zoom, .map-add, .map-place-tool')) return;
+      var at = api.pick(event.clientX, event.clientY);
+      if (!isFinite(at.x) || !isFinite(at.y)) return;
+      if (typeof opts.onPick === 'function') opts.onPick(at);
+    });
+    // 主题是 data-theme 切换、颜色在 SVG 里是烤进去的：跟主页一样盯一眼属性，换了就重画。
+    if (window.MutationObserver) {
+      themeWatch = new MutationObserver(function () { api.redraw(); });
+      themeWatch.observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme'] });
+    }
+    return api;
+  }
+
   // 「绕楼」这一档到底是真沿路网走，还是只是在楼块之间绕了个弯：后端算完每段走法，
   // 这里如实说出来（tooltip + 切换时的一句提示），不自己猜——绕楼体硬画出来的弯
   // 不能冒充路网，那是用户最能一眼看穿的地方。
@@ -502,20 +588,63 @@
   // 时间、件数、停留多久、为什么排这一站仍收进 title（栏窄，小字成列看不清）。
   // 这段路画不准才标：degraded=true 表示路网走不通、只能连直线穿楼（reason='straight'）。
   // no_leg（起点没有来处）/ missing_data（缺坐标）是「没有这一段」，不是「画不准」，一律不标——标了等于诬告。
-  function degradedBadge(stop) {
-    var road = stop.road;
-    if (!road || road.degraded !== true) return '';
-    // 两个类一起挂：trip-degraded 给版式（铺满/边框/字号），trip-route-degraded 只改颜色。
-    return '<span class="trip-degraded trip-route-degraded">这一段没接上路网，按直线估的距离</span>';
-  }
-
+  // 标本身在 renderTrips 里拼，挂在当趟卡片的下沿：它说的是整趟怎么算的距离，不是某一站的事。
   function isDegraded(stop) {
     return !!(stop && stop.road && stop.road.degraded === true);
   }
 
-  // 单站 → 一条 .trip-row。renderTrips 现在按站单独取（横排还要在站与站之间插连接线），
-  // rowsOf(trip) 只是「把整趟的站全部连起来」的旧入口，仍给别处用。
-  function stopRow(stop) {
+  // 整趟只有一句提示，就得点名是哪一段：以前只说「这一段」，人不知道该信哪一个时间。
+  // 每站 road 记的是「从上一站走过来这一段」，所以按到站时间 + 地点点名——
+  // 只报地点不够用：同一趟里连着两站都是图书馆，说「到图书馆那段」等于没说。
+  function degradedNote(stops) {
+    var bad = [];
+    (stops || []).forEach(function (stop) {
+      if (!isDegraded(stop)) return;
+      var to = stop.place || stop.title || '这一站';
+      bad.push((stop.arrive ? stop.arrive + ' ' : '') + '到「' + esc(to) + '」');
+    });
+    if (!bad.length) return '';
+    var tail = bad.length === 1 ? '这一段' : (bad.length === 2 ? '这两段' : '这几段');
+    return '<p class="trip-degraded trip-route-degraded">' + bad.join('、') + tail +
+      '没接上路网，按直线估的距离</p>';
+  }
+
+  // 一排三块、左右交替：单数排从左往右（1-2-3），双数排从右往左（6-5-4），再下一排又是 7-8-9。
+  // 位置写成 --r / --c 两个自定义属性交给 page.html 的 .trip-row{grid-row:var(--r,auto)}；
+  // 窄屏那条媒体查询把它们盖回 auto，所以别在 style 里直接写 grid-row（内联会盖过媒体查询）。
+  // 连线分两种：同一排里往下一块是横线（反向排里下一块在左边，所以线挂在左边那一侧），
+  // 一排的最后一格（第 3、6、9 块）往下接一条竖线——除非它已经是最后一站。
+  // 四站以内另走一条：上面 1-2、下面 4-3（3 在 2 底下），2 和 3 之间那条竖线正好是折返点
+  // （用户 11-24 指定的形状；五站以上三列蛇形更好认，保持原样）。
+  function gridCell(index, total) {
+    if (total <= 4) {
+      var spot = [[1, 1, ' is-hlink'], [1, 2, ' is-link'], [2, 2, ' is-hlink-rev'], [2, 1, '']][index] ||
+        [1, 1, ''];
+      var last = index === total - 1;
+      return {
+        style: ' style="--r:' + spot[0] + ';--c:' + spot[1] + '"',
+        cls: last ? '' : spot[2]
+      };
+    }
+    var row = Math.floor(index / 3) + 1;
+    var slot = index % 3;
+    var reversed = row % 2 === 0;
+    var col = reversed ? 3 - slot : slot + 1;
+    var cls = '';
+    if (index < total - 1) {
+      if (slot === 2) cls = ' is-link';
+      else cls = reversed ? ' is-hlink-rev' : ' is-hlink';
+    }
+    return {
+      style: ' style="--r:' + row + ';--c:' + col + '"',
+      cls: cls
+    };
+  }
+
+  // 单站 → 一块 .trip-row 卡片。index/total 只用来算它在蛇形里的格子；
+  // 不给（rowsOf 那种整趟拼接的老用法）就退化成自动排布。
+  function stopRow(stop, index, total) {
+    var cell = typeof index === 'number' ? gridCell(index, total) : { style: '', cls: '' };
     var where = [stop.place, stop.room].filter(Boolean).join(' · ') || stop.title;
     // 小文案只讲这件事本身：地点和房间号上面那行已经念过，标题里再抄一遍（「第一餐厅 吃饭」
     // 「找同学拿材料 立德楼512」）就会把后半句真正的事务挤到看不见。
@@ -529,23 +658,19 @@
     }
     var detail = [stop.arrive, stop.title, stop.room, stop.minutes ? '留 ' + stop.minutes + ' 分钟' : '', stop.why]
       .filter(Boolean).join(' · ');
-    // 标了「没接上路网」的这一站整行铺满、解释落到地点名下面一行：
-    // 平铺后各站横排，那句长中文跟着挤在时间地点后面会把整排撑出栏外（1280/390 都量到过截断）。
-    var degraded = isDegraded(stop);
     // data-stop 只给 routineSlotAt 用：拖某一站的时候要先把它自己从候选里摘掉再算位次，
     // 靠 title 里那段拼出来的说明认不出是哪一站。
-    return '<li class="trip-row' + (degraded ? ' is-degraded' : '') + '" data-stop="' +
+    return '<li class="trip-row' + cell.cls + '"' + cell.style + ' data-stop="' +
       esc(stop.title) + '" title="' + esc(detail) + '">' +
       '<span class="trip-what"><span class="trip-line">' +
       (stop.arrive ? '<span class="trip-when">' + esc(stop.arrive) + '</span>' : '') +
       '<b>' + esc(where) + '</b></span>' +
       (sub ? '<span class="trip-sub">' + esc(sub) + '</span>' : '') +
-      degradedBadge(stop) +
-      '</span></li>';
-  }
-
-  function rowsOf(trip) {
-    return (trip.stops || []).map(stopRow).join('');
+      '</span>' +
+      // 今天这一站不去了：行程要能随时增删（用户 11-24）。只改今天，待办本身不动。
+      '<button type="button" class="trip-row-x" data-stop-skip="' + esc(stop.title) +
+      '" aria-label="今天不去这一站" title="今天不去这一站">×</button>' +
+      '</li>';
   }
 
   // 每一档给一句「下一步能怎么办」。以前抬头后面直接贴后端那句机器原因（还带 ISO 日期
@@ -629,9 +754,9 @@
   // 平铺趟次：抬头一行「第 N 趟」药丸 + 同行的「教学区 · 3 件 · 走 14 分钟」；
   // 各站横着一排（时间在上、地点在下），站与站之间用连接线续上，超过一屏自动换行继续连。
   // 每趟仍是 .trip-card、每站仍是 .trip-row：拖站换位、落点判定（routineSlotAt）靠这两个类找元素。
-  // 连接线是「上一站 → 下一站」的一段横线，只在排得下一行的时候画。窄屏三站排不下会换行，
-  // 换行处那段线就挂在行尾、指着哪儿也不通；而「该不该藏」要靠量布局，量完一藏布局又变，
-  // 会来回抖。所以窄屏干脆不画线（见 page.html 的 .trip-link 规则），这里不做动态判断。
+  // 各站是一排三块的卡片、第二排从右往左接过来（蛇形），折返处那条竖线是 .trip-row.is-link 的
+  // ::after（画在自己下沿正中），不是 DOM 里的 flex 子元素——所以它永远不会被拉长、也不会单独占一行。
+  // 窄屏收成一列，线在 page.html 的媒体查询里关掉。
   function renderTrips(plan) {
     var list = $('trip-list');
     if (!list) return;
@@ -644,16 +769,14 @@
         (trip.zone || '').trim(), stops.length + ' 件',
         trip.walk_minutes ? '走 ' + trip.walk_minutes + ' 分钟' : ''].filter(Boolean).join(' · ');
       var headTip = [trip.start_at, trip.end_at].filter(Boolean).join('–');
-      var rows = stops.map(function (stop, si) {
-        var row = stopRow(stop);
-        // 标了「没接上路网」的那一站自己铺满一行：它前面再画一段连接线，
-        // 就成了一条挂在上一行末尾、哪儿也不通的长线。
-        return si && !isDegraded(stop) ? '<span class="trip-link" aria-hidden="true"></span>' + row : row;
-      }).join('');
+      var rows = stops.map(function (stop, si) { return stopRow(stop, si, stops.length); }).join('');
+      // 「按直线估的距离」说的是这一趟怎么算的，不是某一站的事，所以落在卡片下沿、整趟一句；
+      // 但一句里要点名是哪一段（degradedNote）。
+      var note = degradedNote(stops);
       return '<article class="trip-card"><div class="trip-card-head">' +
         '<span class="trip-leg" title="' + esc(headTip) + '">第 ' + (ti + 1) + ' 趟</span>' +
         '<span class="trip-leg-meta">' + esc(metaLine) + '</span></div>' +
-        '<ul class="trip-rows">' + rows + '</ul></article>';
+        '<ul class="trip-rows' + (stops.length <= 4 ? ' is-duo' : '') + '">' + rows + '</ul>' + note + '</article>';
     }).join('') || '<p class="trip-empty">今天没有要出门的事。新的事进来会说一声要不要重排。</p>';
 
     if ($('trip-title')) $('trip-title').textContent = state.route ? '这次路线' : '今天几趟';
@@ -832,6 +955,8 @@
   }
 
   function renderRoutineChips(items) {
+    // 拖进来加站要先知道这一站在哪栋楼、待多久：chip 上只有标题，数据留一份。
+    state.routines = items;
     var box = $('trip-routine-chips');
     if (!box) return;
     box.innerHTML = items.length
@@ -858,37 +983,59 @@
     return Math.abs(a.top - b.top) < Math.min(a.height, b.height) / 2;
   }
 
+  // 这一趟是横着排还是竖着排。第二站不在第一排时不能就此判成竖排：is-duo 是两列，
+  // 三、四站就会折到第二排，第一排仍然是横着的（判成竖排会让拖拽按 y 比分，落点和画线全错）。
+  // 只要有两站同在一排就是横排；只有一站时按长宽比猜。
+  function tripIsHorizontal(rows) {
+    if (!rows.length) return false;
+    var first = rows[0].getBoundingClientRect();
+    for (var i = 1; i < rows.length; i += 1) {
+      if (sameTripLine(first, rows[i].getBoundingClientRect())) return true;
+    }
+    return rows.length === 1 && first.width >= first.height * 2;
+  }
+
   // 第 index 条缝画在哪儿：横排时是两站之间的一条竖线（或行首/行尾），换行处是横线。
   // 线就是「这一站插进来以后会落在的位置」，落点判定与画线共用这一个函数，不会两处各算一遍。
-  function rowGapSegment(rows, index) {
+  // 第 index 条缝画在哪儿：横排时是两站之间的一条竖线（或行首/行尾），换行处是横线。
+  // 线就是「这一站插进来以后会落在的位置」，落点判定与画线共用这一个函数，不会两处各算一遍。
+  // horizontal 由调用方按整趟给（含被拖着的那一站）：摘掉自己之后剩两站分在两排，
+  // 不代表这一趟是竖排，自己再判一次就会和落点判定算出两个方向。
+  function rowGapSegment(rows, index, horizontal) {
     var count = rows.length;
     var k = Math.max(0, Math.min(index, count));
     var first = rows[0].getBoundingClientRect();
     var last = rows[count - 1].getBoundingClientRect();
-    var horizontal = count > 1
-      ? sameTripLine(first, rows[1].getBoundingClientRect())
-      : first.width >= first.height * 2;
+    if (horizontal == null) horizontal = tripIsHorizontal(rows);
     if (k <= 0) {
-      return horizontal
-        ? { x1: first.left, y1: first.top, x2: first.left, y2: first.bottom }
-        : { x1: first.left, y1: first.top, x2: first.right, y2: first.top };
+      if (!horizontal) return { x1: first.left, y1: first.top, x2: first.right, y2: first.top };
+      // 行首那条线放在远离同排邻居的一侧：第二排的第一块在第 3 列，它的邻居在左边，
+      // 「插在最前面」那条线就得落在它的右边，不然会画到两块中间去。
+      var nextBox = count > 1 && sameTripLine(first, rows[1].getBoundingClientRect())
+        ? rows[1].getBoundingClientRect() : null;
+      var x0 = nextBox && nextBox.left < first.left ? first.right : first.left;
+      return { x1: x0, y1: first.top, x2: x0, y2: first.bottom };
     }
     if (k >= count) {
       var tailHorizontal = count > 1
         ? sameTripLine(rows[count - 2].getBoundingClientRect(), last)
         : horizontal;
-      return tailHorizontal
-        ? { x1: last.right, y1: last.top, x2: last.right, y2: last.bottom }
-        : { x1: last.left, y1: last.bottom, x2: last.right, y2: last.bottom };
+      if (!tailHorizontal) return { x1: last.left, y1: last.bottom, x2: last.right, y2: last.bottom };
+      var prevBox = count > 1 ? rows[count - 2].getBoundingClientRect() : null;
+      var xEnd = prevBox && prevBox.left < last.left ? last.right : last.left;
+      return { x1: xEnd, y1: last.top, x2: xEnd, y2: last.bottom };
     }
     var a = rows[k - 1].getBoundingClientRect();
     var b = rows[k].getBoundingClientRect();
     if (sameTripLine(a, b)) {
-      var x = (a.right + b.left) / 2;
+      // 两块之间的缝：取两对内沿的中点。蛇形里第二排是从右往左数的，
+      // 这一格的下一块在它左边，(a.right + b.left) / 2 会算到两块自己身上去。
+      var x = (Math.max(a.left, b.left) + Math.min(a.right, b.right)) / 2;
       return { x1: x, y1: Math.min(a.top, b.top), x2: x, y2: Math.max(a.bottom, b.bottom) };
     }
-    // 换行了：线挂在下一行的正上方，从它左边画到右边。
-    return { x1: b.left, y1: (a.bottom + b.top) / 2, x2: b.right, y2: (a.bottom + b.top) / 2 };
+    // 折返点：两块同一列、上下相邻，缝是它们之间那条竖线。
+    var cx = b.left + b.width / 2;
+    return { x1: cx, y1: Math.min(a.bottom, b.top), x2: cx, y2: Math.max(a.bottom, b.top) };
   }
 
   // 指针落点是行程里的哪一格：在横排里比每行的横向中线，左半插它前面、右半插它后面；
@@ -946,9 +1093,26 @@
         continue;
       }
       var first = rows[0].getBoundingClientRect();
-      var horizontal = count > 1
-        ? sameTripLine(first, rows[1].getBoundingClientRect())
-        : first.width >= first.height * 2;
+      // 朝向按整趟定（连被拖着的那一站一起看）：摘掉自己以后剩下两站分在两排，
+      // 不代表这一趟是竖排——is-duo 两列时三站本来就折行，判成竖排会让落点按 y 比、线也画横。
+      var horizontal = tripIsHorizontal(all);
+      // 蛇形排布里第二排是从右往左数的：这一格的同一排邻居要是在它左边，
+      // 那「指针过了中线」就意味着插在它前面，不是后面。方向按同一排的邻居判，
+      // 找不到同排邻居（这一排只有它一格）就按从左往右。
+      function forward(ri) {
+        var box = rows[ri].getBoundingClientRect();
+        for (var qi = ri + 1; qi < count; qi += 1) {
+          var nb = rows[qi].getBoundingClientRect();
+          if (!sameTripLine(box, nb)) continue;
+          return nb.left > box.left;
+        }
+        for (var pj = ri - 1; pj >= 0; pj -= 1) {
+          var pb = rows[pj].getBoundingClientRect();
+          if (!sameTripLine(box, pb)) continue;
+          return box.left > pb.left;
+        }
+        return true;
+      }
       var found = null;
       for (var ri = 0; ri < count; ri += 1) {
         var box = rows[ri].getBoundingClientRect();
@@ -961,8 +1125,9 @@
         // 同一尺度（横向距离）加上跑出这一行的惩罚，跨行的两个候选才能比。
         var distance = Math.abs(coord - mid) + slip * 4;
         if (found && distance >= found.distance) continue;
-        var index = coord < mid ? ri : ri + 1;
-        found = { trip: ci, index: index, distance: distance, row: rows[ri], seg: rowGapSegment(rows, index) };
+        var before = horizontal && !forward(ri) ? coord > mid : coord < mid;
+        var index = before ? ri : ri + 1;
+        found = { trip: ci, index: index, distance: distance, row: rows[ri], seg: rowGapSegment(rows, index, horizontal) };
       }
       // 一行都没贴到，但指针在这张卡附近（抬头、行间余白、左右留白、两趟之间那条缝）：
       // 按最近的缝算。以前这里是 ±24 硬拒绝，拖到趟标题或两趟中间就返回 null，
@@ -976,7 +1141,7 @@
             Math.abs(y - (cardBox.top + cardBox.height / 2)) +
             Math.abs(x - (cardBox.left + cardBox.width / 2)),
           row: rows[Math.min(gapIndex, count - 1)],
-          seg: rowGapSegment(rows, gapIndex)
+          seg: rowGapSegment(rows, gapIndex, horizontal)
         };
       }
       if (found && (!best || found.distance < best.distance)) best = found;
@@ -988,29 +1153,37 @@
   // 所以这里是「挪」不是「再加一条」，否则行程里会出现两条一模一样的。
   // stopIndex 是「摘掉自己以后」的位次（routineSlotAt 就是这么给的），所以不用再补偿一位；
   // 以前在这里减一，等于把落点线画的位置又挪回去一格。
-  function moveRoutineStop(plan, title, tripIndex, stopIndex) {
-    if (!plan || !Array.isArray(plan.trips)) return false;
+  // create 只在「刚加进来」那一段传真：那时后端已经认这个标题了，按落点补一条站再发 groups
+  // 才落得住（塞不下被放进「今天没排进」的站，在 trips 里根本找不到）。
+  // 还没加进计划的站不能靠这里凭空造一条站——只发 order 后端收不到（见 dropRoutine）。
+  function moveRoutineStop(plan, title, tripIndex, stopIndex, create) {
+    if (!plan || !Array.isArray(plan.trips) || !plan.trips.length) return false;
     var name = String(title == null ? '' : title).trim();
     if (!name) return false;
-    for (var ti = 0; ti < plan.trips.length; ti += 1) {
+    // 落点那一趟的序号算出来越界（服务端刚少了一趟）就按最后一趟落地，不要静默松手：
+    // 拖进第 1 趟、页面上什么都不动，用户没法知道这一下算不算数。
+    var target = plan.trips[tripIndex] || plan.trips[plan.trips.length - 1];
+    var stop = null;
+    for (var ti = 0; ti < plan.trips.length && !stop; ti += 1) {
       var stops = plan.trips[ti].stops || [];
       for (var si = 0; si < stops.length; si += 1) {
         if (String(stops[si].title == null ? '' : stops[si].title).trim() !== name) continue;
-        var target = plan.trips[tripIndex];
-        if (!target) return false;
-        var stop = stops.splice(si, 1)[0];
-        var list = target.stops || (target.stops = []);
-        list.splice(Math.max(0, Math.min(stopIndex, list.length)), 0, stop);
-        return true;
+        stop = stops.splice(si, 1)[0];
+        break;
       }
     }
-    return false;
+    var list = target.stops || (target.stops = []);
+    if (!stop && !create) return false;
+    // 刚加进来、却被后端放进「今天没排进」的：按落点新建一条站。
+    // 紧接着 pushPlanOrder 把站序交给服务端重算，回来的是带地点和时间的那一站。
+    list.splice(Math.max(0, Math.min(stopIndex, list.length)), 0, stop || { title: name });
+    return true;
   }
 
-  function appendRoutineStop(plan, title) {
+  function appendRoutineStop(plan, title, create) {
     if (!plan || !Array.isArray(plan.trips) || !plan.trips.length) return false;
     var last = plan.trips.length - 1;
-    return moveRoutineStop(plan, title, last, (plan.trips[last].stops || []).length);
+    return moveRoutineStop(plan, title, last, (plan.trips[last].stops || []).length, create);
   }
 
   function orderNote(text) {
@@ -1082,15 +1255,81 @@
 
   // 松手后落在别的趟里也算数：groups 带着趟边界一起提交，服务端就按这个分组存，
   // 不再按 place.zone 把人拆回原来那区（agent_plan.save_plan_order 的 docstring 原话）。
-  function dropRoutine(title, slot) {
+  function routineByTitle(title) {
+    var name = String(title == null ? '' : title).trim();
+    var list = state.routines || [];
+    for (var i = 0; i < list.length; i += 1) {
+      var item = list[i] || {};
+      if (String(item.title == null ? '' : item.title).trim() === name) return item;
+    }
+    return null;
+  }
+
+  // 松手落在行程里、可这一站今天本来没排进来：那就把它加进来，别把「拖了没反应」当回答
+  // （用户 11-24：「我想把吃饭直接拖进行程，结果告诉我今天没排进行程」）。
+  // 加完再按松手的位置摆一次，位置照样算数。
+  function addRoutineStop(title, slot) {
+    var item = routineByTitle(title) || {};
+    return api(PLAN, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        action: 'add',
+        date: String(state.plan && state.plan.date || ''),
+        title: title,
+        place: String(item.place || ''),
+        minutes: item.minutes
+      }),
+      timeoutMs: 15000
+    }).then(function (body) {
+      if (body && body.plan) render(body.plan);
+      if (!slot) return true;
+      return dropRoutine(title, slot, true);
+    }, function (error) {
+      orderNote('「' + title + '」没加进行程（' +
+        (error && error.message ? error.message : '连不上服务') + '），再拖一次试试。');
+      return false;
+    });
+  }
+
+  // 从今天的行程里去掉一站：记在「这一天不用去」上，刷新也不会自己冒回来。
+  function skipStop(title) {
+    return api(PLAN, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        action: 'skip',
+        date: String(state.plan && state.plan.date || ''),
+        title: title
+      }),
+      timeoutMs: 15000
+    }).then(function (body) {
+      orderNote('');
+      if (body && body.plan) render(body.plan);
+      return true;
+    }, function (error) {
+      orderNote('「' + title + '」没去掉（' +
+        (error && error.message ? error.message : '连不上服务') + '），再点一次试试。');
+      return false;
+    });
+  }
+
+  function dropRoutine(title, slot, justAdded) {
     if (!state.plan) return Promise.resolve(false);
     var before = planTitles(state.plan);
     var moved = slot
-      ? moveRoutineStop(state.plan, title, slot.trip, slot.index)
-      : appendRoutineStop(state.plan, title);
+      ? moveRoutineStop(state.plan, title, slot.trip, slot.index, justAdded)
+      : appendRoutineStop(state.plan, title, justAdded);
     if (!moved) {
-      orderNote('「' + title + '」今天没排进行程，先把这一站加进来再摆位置。');
-      return Promise.resolve(false);
+      // 刚加进来的还落不下去（今天一趟都没有）：说一句就收，别再发一轮 add 打转。
+      if (justAdded) {
+        orderNote('「' + title + '」加进行程了，今天没排出趟来，明天再摆。');
+        return Promise.resolve(false);
+      }
+      // 今天没排进行程的那一站：先让后端加进来（add 带着标题/地点/时长），加完再落位。
+      // 已经在行程里的（只是松手等于没挪）就别白跑一趟请求。
+      if (planTitles(state.plan).indexOf(title) >= 0) return Promise.resolve(false);
+      return addRoutineStop(title, slot);
     }
     if (planTitles(state.plan) === before) {
       // 松手等于没挪：不吭声（用户 11-22 定，11-23 又点了一次「蚊子提示」）。
@@ -1276,9 +1515,6 @@
   var sketchFrame = null;
   var planeZoom = 1;
   var planeCenter = null;
-  // 游标是不是「拿出来」了：只有拿出来的时候才在地图上摆那根针。
-  // 以前没有这个状态，针一直亮着——地图上一块常驻的高亮，用户嫌挡路，也没法收回去。
-  var cursorMode = false;
   try {
     var savedMode = localStorage.getItem('nh_map_mode');
     if (savedMode) mode.id = savedMode;
@@ -1399,14 +1635,8 @@
     });
     // 「我在哪」：选一处地点就按它算起点，路线、时刻、米数一起重排。
     // 用原生 select 而不是自绘下拉——手机上系统选择器触控面积够，也不用另写键盘操作。
-    var cursor = document.createElement('button');
-    cursor.type = 'button';
-    cursor.className = 'map-cursor-tool';
-    cursor.title = '移动游标，确定出发位置';
-    cursor.setAttribute('aria-label', '移动起点游标');
-    cursor.innerHTML = '<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="6"/><path d="M12 1v7m0 8v7M1 12h7m8 0h7"/></svg>';
-    cursor.addEventListener('click', function () { flyHere(cursor); });
-    tools.appendChild(cursor);
+    // 原先这条旁边还有一颗准星按钮（叫出游标、拖针改起点），两条路都在定起点，用户 11-24
+    // 直接说「功能重叠了」。改为一条：选楼定起点，针按起点常亮，拖针仍是微调。
     var pick = document.createElement('select');
     pick.id = 'map-here-select';
     pick.className = 'map-here-select';
@@ -1530,9 +1760,6 @@
     box.querySelectorAll('[data-map-line]').forEach(function (button) {
       button.setAttribute('aria-pressed', button.getAttribute('data-map-line') === currentLine ? 'true' : 'false');
     });
-    // 游标按钮要有状态：读屏和自动化都得看得出针现在是拿出来的还是收回去了。
-    var cursorButton = box.querySelector('.map-cursor-tool');
-    if (cursorButton) cursorButton.setAttribute('aria-pressed', cursorMode ? 'true' : 'false');
     var credit = box.querySelector('.map-credit');
     var current = modeSpec(mode.id);
     if (current && current.credit) {
@@ -2371,8 +2598,11 @@
   }
 
   function markerVisible(plan) {
-    // 针只属于「游标拿出来了」这个状态：收起来的地图上不该留一颗常亮的点。
-    return !!(cursorMode && plan && (hereDraft || plan.here || centerHere()) && !state.route && boxTallEnough());
+    // 针就是「我现在在哪」：选过起点就常亮，选了「图书馆」地图上就得看见那颗点。
+    // 以前要先点准星把游标「叫出来」才亮；那颗按钮跟「我在…」重叠，用户 11-24 报
+    // 「功能重叠了」后删掉，只剩这一条路。没选过起点（plan.here 为空）就不画，
+    // 免得针停在图正中冒充「我在这儿」。
+    return !!(plan && (hereDraft || plan.here) && !state.route && boxTallEnough());
   }
 
   // 平面坐标 → 外层容器里的像素位置（针的锚点是底尖，所以上移 44、左移 22 居中）。
@@ -2403,72 +2633,6 @@
     if (!host) return null;
     var box = host.getBoundingClientRect();
     return pickAt({ clientX: box.left + box.width / 2, clientY: box.top + box.height / 2 });
-  }
-
-  var hereFlight = null;
-  // 收起来只是关掉这个界面状态：起点早存进服务端了，不会因为收起游标就丢。
-  function closeCursor() {
-    cursorMode = false;
-    hereDraft = null;
-    if (hereFlight) { hereFlight.cancel(); hereFlight = null; }
-    window.clearTimeout(hereSaveTimer);
-    hideHereLens();
-    var box = markerHost();
-    var prompt = box && box.querySelector('.map-cursor-prompt');
-    if (prompt) {
-      prompt.getAnimations().forEach(function (animation) { animation.cancel(); });
-      prompt.style.opacity = '0';
-    }
-    if (hereMarker) {
-      hereMarker.hidden = true;
-      hereMarker.classList.remove('is-active');
-    }
-    refreshModes();
-  }
-
-  // 游标按钮：点一下拿出来，再点一下收回去。用户原话「点侧栏按钮叫出游标，再点退不出去」。
-  function flyHere(button) {
-    if (cursorMode) { closeCursor(); return; }
-    cursorMode = true;
-    var marker = ensureHereMarker();
-    // 起点已经存过就落在那个点上，没有才从地图正中起手。
-    // 以前无条件从正中开一个草稿，于是「叫出游标」= 悄悄把起点挪到画面中心，
-    // 地图一挪动针就跑到页面中间去，看着就像针不在地图上。
-    var saved = state.plan && state.plan.here;
-    var at = saved && Number.isFinite(saved.x) && Number.isFinite(saved.y) ? saved : centerHere();
-    if (!marker || !at) {
-      // 拿不出针就当没进这个模式，否则按钮亮着、图上什么都没有。
-      cursorMode = false;
-      refreshModes();
-      note('地图还在准备，稍后再点游标');
-      return;
-    }
-    if (hereFlight) hereFlight.cancel();
-    hereDraft = saved ? null : at;
-    positionHere(state.plan);
-    var box = markerHost().getBoundingClientRect();
-    var from = button.getBoundingClientRect();
-    var target = hereScreen({ here: at });
-    var x = from.left - box.left + from.width / 2;
-    var y = from.top - box.top + from.height / 2;
-    var reduce = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-    if (!reduce && marker.animate) hereFlight = marker.animate([
-      { transform: 'translate(' + (x - 22) + 'px,' + (y - 22) + 'px)', opacity: 1 },
-      { transform: 'translate(' + ((x + target.x) / 2 - 44) + 'px,' + ((y + target.y) / 2 - 56) + 'px)', opacity: 1, offset: .5 },
-      { transform: marker.style.transform, opacity: 1 }
-    ], { duration: 440, easing: 'cubic-bezier(.23,1,.32,1)' });
-    var prompt = markerHost().querySelector('.map-cursor-prompt');
-    if (!prompt) {
-      prompt = document.createElement('p');
-      prompt.className = 'map-cursor-prompt';
-      prompt.setAttribute('role', 'status');
-      prompt.textContent = '移动游标以确定出发位置';
-      markerHost().appendChild(prompt);
-    }
-    prompt.getAnimations().forEach(function (animation) { animation.cancel(); });
-    prompt.animate([{ opacity: 0 }, { opacity: 1, offset: .12 }, { opacity: 1, offset: .8 }, { opacity: 0 }], { duration: reduce ? 1 : 3000 });
-    marker.focus({ preventScroll: true });
-    refreshModes();
   }
 
   function showHereLens(at) {
@@ -2521,10 +2685,6 @@
       // 提示文字给读屏留着，视觉上不再压在地图上。
       '.trip-map-wrap .map-here-hint{display:block;position:absolute;width:1px;height:1px;',
       'overflow:hidden;clip-path:inset(50%);white-space:nowrap}',
-      // 那句「移动游标以确定出发位置」原来是一条横贯画布的白带，正好压在楼名上。
-      // 收成左上角一颗小胶囊，跟 3D/2D 那列一行放得下，交代完就淡出。
-      '.trip-map-wrap .map-cursor-prompt{left:64px;right:auto;top:8px;max-width:calc(100% - 148px);',
-      'padding:4px 8px;border-radius:var(--r-2,10px);font-size:11px;line-height:1.4}',
       // 路线档按钮的按下态原来只有 16% 的淡底，扫一眼分不出现在走的是哪一档。
       '.map-line-tools button[aria-pressed=true]{background:var(--accent);color:var(--on-accent)}',
       '.map-line-tools button[aria-pressed=true]:hover{background:var(--accent);color:var(--on-accent)}'
@@ -2634,7 +2794,6 @@
     var before = null;
     marker.addEventListener('pointerdown', function (event) {
       if (dragging || (event.button !== undefined && event.button !== 0)) return;
-      if (hereFlight) hereFlight.cancel();
       window.clearTimeout(hereSaveTimer);
       dragging = true;
       pointer = event.pointerId;
@@ -2859,13 +3018,6 @@
     refreshModes();
     bindPicking();
     bindPaint();
-    // Esc 也把游标收回去：拖到一半不想挪了，不用非得再跑一趟侧栏那颗按钮。
-    document.addEventListener('keydown', function (event) {
-      if (event.key !== 'Escape' || !cursorMode) return;
-      closeCursor();
-      var button = mapWrap() && mapWrap().querySelector('.map-cursor-tool');
-      if (button) button.focus();
-    });
     loadModeConf().then(function () {
       refreshModes();
       if (mode.id !== 'sketch') choose(mode.id);
@@ -2902,6 +3054,19 @@
       });
     }
     var chips = $('trip-routine-chips');
+    // 站上的 ×：今天这一站不去了，交服务端记下来再重画。
+    var stopList = $('trip-list');
+    if (stopList) {
+      stopList.addEventListener('click', function (event) {
+        var button = event.target.closest ? event.target.closest('[data-stop-skip]') : null;
+        if (!button) return;
+        event.preventDefault();
+        event.stopPropagation();
+        button.disabled = true;
+        var title = button.getAttribute('data-stop-skip') || '';
+        if (title) skipStop(title);
+      });
+    }
     if (chips) {
       loadRoutines();
       chips.addEventListener('click', function (event) {
@@ -3140,6 +3305,8 @@
   window.nhMap = {
     // 进取点态，点一下地图把落点交给 callback({x,y,lat,lon,crs})。opts 预留。
     beginPick: function (callback) { beginPick(callback); },
+    // 在任意 host 里挂一张只读的 2D 校园图（设置页那张卡用），点一下把 {x,y} 交给 onPick。
+    mount: function (host, plan, opts) { return mountPlane(host, plan, opts); },
     endPick: function () { stopPicking(); },
     redraw: function () { if (state.plan) drawMap(state.plan); },
     // 第三方 register 之后重画底图那排按钮：modeBar 只在建栏时遍历一次注册表，

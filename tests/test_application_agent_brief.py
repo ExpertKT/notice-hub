@@ -328,15 +328,18 @@ class AgentBriefHttpTest(unittest.TestCase):
             self.assertEqual(response.status, 200)
             return response.read().decode("utf-8")
 
-    def test_homepage_omits_the_strip_until_the_switch_is_on(self) -> None:
-        quiet = self._page()
-        self.assertNotIn('id="agent-brief"', quiet)
-        self.assertNotIn("loadAgentBrief", quiet)
-        os.environ["NOTICEHUB_AGENT_SHELL"] = "1"
-        shown = self._page()
-        self.assertIn('id="agent-brief"', shown)
-        self.assertIn("loadAgentBrief();", shown)
-        self.assertNotIn("AGENT_BRIEF_START", shown)
+    def test_homepage_has_no_brief_strip_whatever_the_switch_says(self) -> None:
+        # 用户 11-23 让把首页那条「今况」整段拿掉（浮球上的角标与今况仍留着）：
+        # 所以两个开关状态下都不该再出现这段，占位注释也不该留着。
+        for value in ("", "1"):
+            if value:
+                os.environ["NOTICEHUB_AGENT_SHELL"] = value
+            else:
+                os.environ.pop("NOTICEHUB_AGENT_SHELL", None)
+            page = self._page()
+            self.assertNotIn('id="agent-brief"', page)
+            self.assertNotIn("loadAgentBrief", page)
+            self.assertNotIn("AGENT_BRIEF_START", page)
 
     def _floatball(self) -> str:
         request = urllib.request.Request(self.base + "/floatball", headers={"X-Token": "secret"})

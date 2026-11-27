@@ -735,6 +735,19 @@ class AgentChatTurnTest(unittest.TestCase):
         self.assertNotIn("已记", _say_from([outcome]))
         self.assertEqual(self.store.list_tasks(), [])
 
+    def test_saying_the_same_thing_twice_in_chat_keeps_one_task(self) -> None:
+        """同一句话在对话里连说两遍：第二遍认回原来那条，别再说「已新建」。"""
+        payload = [{"name": "create", "summary": "去图文信息中心楼还投影仪", "deadline": "2026-11-25 15:00"}]
+        poster = lambda messages: _reply("已新建", payload)  # noqa: E731
+        words = "明天三点去图文信息中心楼还投影仪"
+        first = chat_turn(self.store, self.settings, "session1234", words, poster=poster)
+        second = chat_turn(self.store, self.settings, "session1234", words, poster=poster)
+        self.assertTrue(first["changed"])
+        self.assertFalse(second["changed"])
+        self.assertEqual(len(self.store.list_tasks()), 1)
+        self.assertIn("已经在表里了", second["say"])
+        self.assertNotIn("已新建", second["say"])
+
     def test_noted_claim_is_replaced_by_the_tool_detail(self) -> None:
         """没改动就说了「已记」：这句话必须被工具结果替换掉。"""
         result = chat_turn(
@@ -1973,8 +1986,9 @@ class DayPlanPartTest(unittest.TestCase):
         self.assertNotIn('没认出', step['detail'], '「中午」不该再落成「按上午算」')
         self.assertEqual(step['result']['windows'][0]['start'], '11:30')
 
-    def test_tasks_pushed_out_of_the_afternoon_are_named_not_dropped(self) -> None:
-        # 截止在中午的事，从 13:30 起排就一定赶不上：必须点名说排不进，不许悄悄消失。
+    def test_task_due_at_noon_stays_in_the_afternoon_and_late_arrival_is_named(self) -> None:
+        # 截止在中午的事，从 13:30 起排一定赶不上：照样排进去，把几点才到说清楚。
+        # 不许因为「赶不上」就把它从行程里抹掉（11-24 用户报过「改个时间，还书直接没了」）。
         self._task('noon', '图书馆交班会材料', deadline='%sT12:00' % self.clock.date().isoformat())
         morning = self._turn('今天上午把要办的事排一下', {'name': 'day_plan'})
         self.assertIn('图书馆交班会材料', [stop['title'] for trip in morning['result']['trips']
@@ -1982,9 +1996,12 @@ class DayPlanPartTest(unittest.TestCase):
                       '上午排得进的事，下午排不进才谈得上被挤掉')
 
         later = self._turn('今天下午再排一下', {'name': 'day_plan', 'part': '下午'})
-        self.assertEqual([item['title'] for item in later['result']['overflow']], ['图书馆交班会材料'])
-        self.assertFalse(later['result']['trips'])
-        self.assertIn('这几件排不进下午：图书馆交班会材料', later['detail'], later['detail'])
+        self.assertEqual([stop['title'] for trip in later['result']['trips']
+                          for stop in trip['stops']], ['图书馆交班会材料'])
+        self.assertEqual(later['result']['overflow'], [])
+        self.assertTrue(any('12:00' in line and '图书馆交班会材料' in line and '最快' in line
+                            for line in later['result']['warnings']),
+                        later['result']['warnings'])
 
 
 class HereDetailDayTest(unittest.TestCase):
@@ -2078,6 +2095,31 @@ class ReadOnlySayTest(unittest.TestCase):
         self.assertNotIn("记下了", result["say"], "一个字都没落库，不许说记下了")
         self.assertEqual(result["say"], "还没写进待办。直接说要记的标题和时间。")
         self.assertEqual(self.store.list_tasks(), [])
+
+    def test_claiming_the_trip_was_reshuffled_without_a_write_is_blocked(self) -> None:
+        """用户报过一句「已把下午 5 点校园跑加进第一趟行程」，而那一轮库里一个字节没动。
+
+        行程口吻（已加进/已排进/已合并）和记忆口吻一样是「声称改成了」，没落库就得顶掉。
+        """
+
+        def send(messages):
+            return _reply("已把下午 5 点的校园跑加进第一趟行程，就在教学区那一趟里")
+
+        result = chat_turn(
+            self.store, self.settings, "session1234", "今天下午五点想去操场跑个校园跑",
+            poster=send,
+        )
+        self.assertFalse(result["changed"])
+        self.assertNotIn("加进第一趟行程", result["say"], "没落库却说已加进行程，这是假成功")
+        self.assertIn("还没写进待办", result["say"])
+        self.assertEqual(self.store.list_tasks(), [])
+
+    def test_trip_claim_words_are_recognised(self) -> None:
+        from noticehub.application.agent_chat import _missed_write
+
+        for line in ("已排进第一趟", "已合并成一趟", "行程已更新", "已经排好", "已把校园跑加进第一趟行程"):
+            self.assertTrue(_missed_write(line), line)
+        self.assertFalse(_missed_write("今天 1 趟 · 5 站"))
 
     def test_failed_write_reports_failure_and_keeps_the_plan_line_honest(self) -> None:
         def send(messages):

@@ -5003,6 +5003,7 @@ class _Handler(SettingsPostMixin, BaseHTTPRequestHandler):
             map_config,
             save_here,
             save_map_keys,
+            save_plan_adjust,
             save_plan_order,
             save_routines,
             save_schedule,
@@ -5031,8 +5032,12 @@ class _Handler(SettingsPostMixin, BaseHTTPRequestHandler):
             elif action == "here":
                 # 「我在图书馆」：起点换到这儿，回给页面的 plan 已经按新起点重排。
                 result = save_here(settings, payload)
+            elif action in ("add", "skip"):
+                # 行程临时增删：拖进来的一站（add）、说过不用去的一站（skip）。
+                # 存完立刻按新结论重排，回给页面的就是重算过的 plan。
+                result = save_plan_adjust(settings, payload)
             elif path == PLAN_PATH:
-                raise ValueError("action 只能是 order、here")
+                raise ValueError("action 只能是 order、here、add、skip")
             else:
                 result = save_schedule(settings, payload)
         except ValueError as error:

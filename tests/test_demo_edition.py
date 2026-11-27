@@ -136,7 +136,10 @@ class DemoEditionTest(unittest.TestCase):
         # 重建离线包时少搬一样，包双击就打不开或者行程是空的，而构建依旧「成功」。
         build = (ROOT / "packaging" / "build.ps1").read_text(encoding="utf-8")
         self.assertIn("demo\\启动演示-安装版.cmd", build)
-        self.assertIn("'启动演示.cmd'", build)
+        # 包里的入口名要排在正式版的「先看我.txt」和两个 exe 前面，否则人家照安装说明点
+        # QQ-Notice-Hub.exe，演示就起了个正式版（用户 11-24：两个 exe 分不清）。
+        self.assertIn("'0-开始演示（双击这个）.cmd'", build)
+        self.assertIn("'00-演示先看.txt'", build)
         self.assertIn("demo-seed", build)
         self.assertIn("demo\\seed.py", build)
         for item in ("digest.sqlite3", "campus_schedule.json", "campus_routines.json"):
@@ -144,7 +147,7 @@ class DemoEditionTest(unittest.TestCase):
 
     def test_build_never_packs_a_key(self) -> None:
         # 交出去的包里不放钥匙：谁的私人 key 都不该跟着 zip 走一遍。
-        # 要用真对话的人自己把 key 放到解压后的 启动演示.cmd 同目录（启动器读 %~dp0llm.key）。
+        # 要用真对话的人自己把 key 放到解压后的 0-开始演示（双击这个）.cmd 同目录（启动器读 %~dp0llm.key）。
         build = (ROOT / "packaging" / "build.ps1").read_text(encoding="utf-8")
         # 注释里可以解释钥匙放哪，命令里不许出现：出现就意味着又被搬进包里了。
         # 唯一允许出现的地方是打包末尾那道「发现就删包并报错」的检查，它只会删、不会拷。

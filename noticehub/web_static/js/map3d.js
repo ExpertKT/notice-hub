@@ -106,7 +106,15 @@ var ROAD_WIDTH = {
 };
 
 function token(name) {
-  return window.getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+  var value = window.getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+  // 这里取的颜色只往 WebGL 里送（THREE.Color 不认 alpha，会判一条警告再丢掉），
+  // 剥掉 alpha 再交出去；SVG 那边用的是 trip.js 自己的 token，透明度照旧。
+  return value.replace(/^rgba\(([^,]+,[^,]+,[^,]+),[^)]+\)$/i, 'rgb($1)');
+}
+// 光照强度也走 CSS 变量：浅色主题要多补一档天光，侧墙才不发灰；深色主题照旧。
+function tokenNumber(name, fallback) {
+  var value = parseFloat(window.getComputedStyle(document.documentElement).getPropertyValue(name));
+  return isFinite(value) ? value : fallback;
 }
 function sizeOf(p, model) {
   return model.size[p.kind] || [52, 34, 12];
@@ -511,8 +519,14 @@ function render(host, plan, opt, box, model) {
   labelBox.className = 'map3d-labels';
   host.appendChild(labelBox);
 
-  scene.add(new THREE.HemisphereLight(0xffffff, 0x9a9a8a, 1.15));
-  var sun = new THREE.DirectionalLight(0xffffff, 1.5);
+  // 天光（半球光）是侧墙的主要来源：天空色白、地面反弹色用校区底色，浅色主题下要多给一档，
+  // 太阳那盏反而收一点——两边一让，侧墙明暗差小了，整张图不再像傍晚（用户 11-24：光照发暗）。
+  scene.add(new THREE.HemisphereLight(
+    0xffffff,
+    new THREE.Color(token('--map-campus')),
+    tokenNumber('--map-sky', 1.15)
+  ));
+  var sun = new THREE.DirectionalLight(0xffffff, tokenNumber('--map-sun', 1.5));
   sun.position.set(-reach * 0.7, reach * 1.6, reach * 0.5);
   sun.castShadow = true;
   sun.shadow.mapSize.set(1024, 1024);

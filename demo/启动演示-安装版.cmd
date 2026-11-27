@@ -9,7 +9,7 @@ set NOTICEHUB_WEB=1
 set NOTICEHUB_WEB_PORT=8899
 set NOTICEHUB_WEB_TOKEN=demo
 rem 演示版是 1.1.0-beta.19，线上正式版 1.1.0 比它新：开着更新检查会立刻挂「有新版本」横幅
-rem 并自动下好包，评委点一下就把比赛版换成不含智能体的正式版。关掉通道，不提示也不下载。
+rem 并自动下好包，点一下就把比赛版换成不含智能体的正式版。关掉通道，不提示也不下载。
 set NOTICEHUB_UPDATE_CHANNEL=off
 set PYTHONUTF8=1
 if not exist "%~dp0demo-data\digest.sqlite3" (
@@ -36,6 +36,9 @@ if exist "%~dp0map.keys" for /f "usebackq tokens=1* delims==" %%a in ("%~dp0map.
   if /i "%%a"=="amap_secret" set NOTICEHUB_AMAP_JS_SECURITY_CODE=%%b
   if /i "%%a"=="baidu_ak" set NOTICEHUB_BAIDU_JS_AK=%%b
 )
+rem 演示数据的日期是打包那天写死的：换一天打开，今天那几条就成了逾期。
+rem 起服务前把日期整体挪到今天（只改日期，不动内容；同一天重复跑不叠加）。
+"%~dp0noticehub.exe" shift-demo >nul 2>&1
 start "" "%~dp0noticehub.exe" run
 echo 正在等页面起来……
 curl -s -o nul --retry 20 --retry-connrefused --retry-delay 1 "http://127.0.0.1:8899/api/health?token=demo"

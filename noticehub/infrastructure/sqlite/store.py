@@ -1261,6 +1261,15 @@ class Store:
             ).fetchall()
         return [_task_event_row(row) for row in rows]
 
+    def add_task_event(self, task_id: Any, event: str, detail: Any = None) -> None:
+        """公开的事件写入口（裁决审计等）：一条 task_events 记录。"""
+        stamp = iso(now_local())
+        name = str(event or "").strip()
+        if not name:
+            return
+        with self._connect() as connection:
+            self._add_event(connection, task_id, name, detail if detail is not None else {}, stamp)
+
     def task_stats(self) -> dict[str, int]:
         with self._connect() as connection:
             rows = connection.execute(

@@ -267,6 +267,26 @@ class TodayPlanTest(unittest.TestCase):
         self.assertIn("去一食堂吃饭", titles)
         self.assertEqual([item["task_id"] for item in plan["unscheduled"]], [2])
 
+    def test_today_lessons_ride_along_with_the_plan(self) -> None:
+        """模型要能说「那会儿你在上实验课（16:00-17:40）」，就得有人把今天的课给它。
+
+        只带今天的课：别的日子的课塞进来，答案是错的。
+        """
+        import noticehub.application.agent_plan as plan_mod
+
+        chars = list(plan_mod._WEEKDAY_CHARS)
+        today_ch = chars[plan_mod.now_local().isoweekday() - 1]
+        other_ch = next(ch for ch in chars if ch != today_ch)
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = SimpleNamespace(data_dir=Path(tmp))
+            save_schedule(settings, {"text": "周%s 16:00-17:40 大学物理实验 武进楼 B203\n周%s 08:00-09:40 高等数学 立德楼"
+                                     % (today_ch, other_ch)})
+            plan = today_plan(_Store([]), settings)
+        names = [item["name"] for item in plan["lessons"]]
+        self.assertEqual(names, ["大学物理实验"])
+        self.assertEqual(plan["lessons"][0]["start"], "16:00")
+        self.assertEqual(plan["lessons"][0]["end"], "17:40")
+
     def test_plan_survives_without_any_config(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             settings = SimpleNamespace(data_dir=Path(tmp))
