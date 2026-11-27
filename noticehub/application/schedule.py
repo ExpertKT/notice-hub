@@ -5,8 +5,10 @@ from __future__ import annotations
 import datetime as dt
 import hashlib
 import logging
+import time
 from typing import Any, Callable
 
+from noticehub.application import task_verdict
 from noticehub.domain.time import iso, parse_iso
 from noticehub.ingest.summarizer import (
     Digest,
@@ -32,6 +34,50 @@ def _group_names(host: Any) -> dict[str, str]:
     except Exception:  # noqa: BLE001 - 摘要正文的显示名读不到不值得中断推送
         LOGGER.warning("读取群名失败，推送里先显示群号", exc_info=True)
         return {}
+
+
+def _verdicts(host: Any, records: list[dict[str, Any]]) -> dict[str, tuple[str, str]]:
+    """本批消息的模型判定：msg_id → (verdict, method)。
+
+    先看库里已落的判定（以前判过就直接复用）；没判过的只判这一批，不扫全库。
+    任何失败都退回空字典，摘要线照旧走规则——判定失败不许把推送流程带崩。
+    """
+    if not bool(getattr(host.settings, "llm_enabled", False)):
+        return {}
+    backend = str(getattr(host.settings, "llm_backend", "auto") or "auto").strip().lower()
+    has_key = bool(str(getattr(host.settings, "dashscope_api_key", "") or "").strip())
+    if backend in {"auto", "openai"} and not has_key:
+        # auto 下没配置密钥时只能去起 codebuddy CLI，那会一路卡到超时；
+        # 判定不值得让整轮摘要等它，直接退回规则。
+        return {}
+    ids = [str(record.get("msg_id") or "") for record in records if str(record.get("msg_id") or "")]
+    if not ids:
+        return {}
+    try:
+        marks = host.store.marks_for(ids)
+    except Exception:  # noqa: BLE001 - 读判定失败不值得中断整轮推送
+        LOGGER.warning("读取历史判定失败，本批退回关键词规则", exc_info=True)
+        marks = {}
+    missing = [
+        record
+        for record in records
+        if str(record.get("msg_id") or "") and str(record.get("msg_id")) not in marks
+    ]
+    if missing:
+        try:
+            from noticehub.web.inbox import classify_rows
+
+            fresh = classify_rows(host.settings, missing, store=host.store)
+        except Exception as error:  # noqa: BLE001 - 模型/网络怎么坏都只影响判定质量
+            LOGGER.warning("LLM 语义判定失败，本批退回关键词规则：%s", error)
+            fresh = {}
+        for msg_id, entry in fresh.items():
+            marks[msg_id] = entry
+    return {
+        str(msg_id): (str(entry.get("verdict") or ""), str(entry.get("method") or ""))
+        for msg_id, entry in marks.items()
+        if str(entry.get("verdict") or "").strip()
+    }
 
 
 def tick(now: dt.datetime | None = None, *, service: Any) -> list[Digest]:
@@ -78,6 +124,8 @@ def tick(now: dt.datetime | None = None, *, service: Any) -> list[Digest]:
             host._retry()
             return produced
 
+    # 紧急抢先发仍按规则走（它的排序与截断不动）；下面的窗口摘要才用模型判定换候选。
+    verdicts = _verdicts(host, records)
     immediate_records = [
         record
         for record in records
@@ -94,6 +142,7 @@ def tick(now: dt.datetime | None = None, *, service: Any) -> list[Digest]:
                 now=stamp,
                 history=history,
                 group_names=_group_names(host),
+                verdicts=verdicts,
             )
             host._publish(digest, when=stamp)
             produced.append(digest)
@@ -124,6 +173,7 @@ def tick(now: dt.datetime | None = None, *, service: Any) -> list[Digest]:
         now=stamp,
         history=history,
         group_names=_group_names(host),
+        verdicts=verdicts,
     )
     if digest.items:
         host._publish(digest, when=stamp)
@@ -145,14 +195,25 @@ def tick(now: dt.datetime | None = None, *, service: Any) -> list[Digest]:
     return produced
 
 
+EVENT_MODEL_BUDGET_SECONDS = 20.0
+
+
 def sync_tasks(host: Any, digest: Digest) -> list[dict[str, Any]]:
     """把摘要里的行动项写入待办库；提醒类不重复建任务。"""
     if digest.kind in {"morning", "evening"}:
         return []
     changed: list[dict[str, Any]] = []
+    # 一个窗口最多 30 条，每条问模型最坏 30 秒——不设总预算，推送会卡到 15 分钟不动。
+    # 20 秒够几条消息问完，又不至于让这一轮明显变慢；超出的部分交回规则。
+    budget_until = time.monotonic() + EVENT_MODEL_BUDGET_SECONDS
+    budget_noted = False
     for item in digest.items:
         # 先合并事件再判门槛：否则「没有 deadline 的纯信息」在 is_task_eligible 就被筛掉了。
-        event_level = host._merge_extracted_event(item)
+        model_budget = budget_until - time.monotonic()
+        if model_budget <= 0 and not budget_noted:
+            budget_noted = True
+            host.logger.info("本轮模型抽事件预算用完，其余按规则处理")
+        event_level = host._merge_extracted_event(item, model_budget=model_budget)
         if not is_task_eligible(item, host.settings):
             continue
         category = str(item.get("category") or "info")
@@ -182,8 +243,7 @@ def sync_tasks(host: Any, digest: Digest) -> list[dict[str, Any]]:
             source = "file"
         elif "image" in event:
             source = "image"
-        task_id = host.store.upsert_task(
-            task_key=key,
+        upsert_kwargs = dict(
             summary=summary,
             audience=str(item.get("audience") or ""),
             condition=str(item.get("condition") or ""),
@@ -204,6 +264,19 @@ def sync_tasks(host: Any, digest: Digest) -> list[dict[str, Any]]:
             source=source,
             classification_reason=str(classification.get("reason") or ""),
         )
+        # FW-02：先裁决与已有待办的关系（merge/update/dismiss），new 才照旧建条。
+        # 复用循环已算的 model_budget，不再读时钟；层内任何失败都降级成 new/merge。
+        verdict = task_verdict.decide_verdict(
+            host.settings,
+            host.store,
+            {"summary": summary, "deadline": upsert_kwargs["deadline"]},
+            model_budget=model_budget,
+        )
+        task_id = task_verdict.apply_verdict(
+            host.store, verdict, task_key=key, upsert_kwargs=upsert_kwargs
+        )
+        if task_id is None:
+            task_id = host.store.upsert_task(task_key=key, **upsert_kwargs)
         if task_id:
             item["task_id"] = task_id
             item["task_url"] = host._task_url(task_id)
@@ -221,7 +294,10 @@ def import_existing_tasks(days: int = 7, *, service: Any, now: Callable[[], dt.d
     host = service
     cutoff = now() - dt.timedelta(days=max(1, int(days)))
     today_start = now().replace(hour=0, minute=0, second=0, microsecond=0)
-    total = 0
+    # 先把要回填的条目按摘要收齐。拿事件（规则 + 可能问一次模型）是这条路上最贵的一步，
+    # 几百条串行跑要卡很久，所以先一次性并发取完；合并、判门槛、写库仍在下面按原顺序串行。
+    # 预取结果挂在条目上，`_sync_tasks` 再合并时不会再问第二遍模型。
+    batches: list[tuple[dict[str, Any], list[dict[str, Any]]]] = []
     for row in host.store.recent_digests(limit=400):
         kind = str(row.get("kind") or "")
         if kind in {"morning", "evening", "silent"}:
@@ -230,6 +306,12 @@ def import_existing_tasks(days: int = 7, *, service: Any, now: Callable[[], dt.d
         if created and created < cutoff:
             continue
         items = [payload_to_item(entry) for entry in (row.get("items") or []) if isinstance(entry, dict)]
+        if items:
+            batches.append((row, items))
+    host._prefetch_events([item for _, pending in batches for item in pending])
+    total = 0
+    for row, items in batches:
+        kind = str(row.get("kind") or "")
         filtered: list[dict[str, Any]] = []
         for item in items:
             # 与 sync_tasks 同一条规则：先合并事件再判门槛，历史回填也吃这份时间。

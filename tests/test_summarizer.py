@@ -32,8 +32,10 @@ from qq_digest import build_llm_prompt, clean_text, local_action, local_summary 
 NOW = dt.datetime(2026, 9, 28, 18, 0, 0)
 GROUP = "学院通知群"
 # 模型返回体里那条「像样的」待办：多个用例都要用它，抽出来省得每次抄一遍字段。
+# id 必须与 record("m1", ...) 的 msg_id 一致——prompt 契约要求原样抄回行首 id，
+# 答错 id 的 patch 按对齐规则不认领（LC-03 d）。
 STUB_ITEM = {
-    "id": 1,
+    "id": "m1",
     "keep": True,
     "summary": "班长今晚18:00前提交材料",
     "action": "班长提交材料",
@@ -241,6 +243,31 @@ class SummarizerTest(unittest.TestCase):
             digest = build_digest(settings, [record("m1", "请各班班长今天18:00前提交材料")], now=NOW)
         refine.assert_not_called()
         self.assertEqual(digest.llm_error, "未配置 DASHSCOPE_API_KEY")
+
+    def test_rejected_deadline_reaches_the_page_as_llm_error(self) -> None:
+        """模型确实用了、只是给的截止时间被拦下：条目照留，但页面要能看出时间是模型编的。"""
+        settings = settings_for(dashscope_api_key="sk-test", llm_backend="openai")
+        merge = summarizer_module.qq_digest._merge_refined
+
+        def fake_refine(items, *args, **kwargs):
+            return merge(
+                items,
+                {"items": [{"summary": "改后摘要", "deadline": "2023-12-29T00:00:00"}]},
+                reference=kwargs.get("reference"),
+                notes=kwargs.get("notes"),
+            )
+
+        path = "noticehub.ingest.summarizer.qq_digest.refine_with_dashscope"
+        with mock.patch(path, side_effect=fake_refine):
+            digest = build_digest(settings, [record("m1", "请各班班长今天18:00前提交材料")], now=NOW)
+
+        self.assertTrue(digest.llm_used)
+        self.assertFalse(digest.llm_retryable)
+        self.assertIn("离现在太远", digest.llm_error)
+        self.assertEqual(1, len(digest.items))
+        self.assertEqual("改后摘要", digest.items[0]["summary"])
+        # 模型给的 2023 被丢掉，规则自己算出来的今天 18:00 留着。
+        self.assertEqual(dt.datetime(2026, 9, 28, 18, 0), digest.items[0]["deadline_dt"])
 
     def test_llm_failure_falls_back(self) -> None:
         settings = settings_for(
@@ -697,10 +724,12 @@ class LlmPromptToneTest(unittest.TestCase):
             self.assertIn("「%s」" % phrase, self.prompt)
 
     def test_prompt_keeps_the_json_contract(self) -> None:
+        # LC-03 d：prompt 契约已加 id（原样抄回行首 id），断言随产品契约同步，不放宽。
         self.assertIn(
-            '{"items": [{"summary": ..., "action": ..., "category": ..., "deadline": ...}]}',
+            '{"items": [{"id": ..., "summary": ..., "action": ..., "category": ..., "deadline": ...}]}',
             self.prompt,
         )
+        self.assertIn("原样抄回", self.prompt)
         self.assertIn("顺序与输入一致", self.prompt)
         self.assertIn("条数必须相同", self.prompt)
         self.assertIn("不要解释", self.prompt)
@@ -714,6 +743,51 @@ class LlmPromptToneTest(unittest.TestCase):
         self.assertIn("[2] 发送者：班长", self.prompt)
         self.assertLess(self.prompt.index("[1] 发送者："), self.prompt.index("[2] 发送者："))
         self.assertIn("原文：请各班长今晚18:00前提交材料", self.prompt)
+
+
+class ModelVerdictTest(unittest.TestCase):
+    """模型判定决定谁能进摘要；没判定（含模型失败）时行为与改动前一模一样。"""
+
+    def setUp(self) -> None:
+        self.settings = settings_for()
+
+    def test_model_notice_keeps_what_the_rules_would_drop(self) -> None:
+        records = [record("m1", "这个作业到底什么时候交啊？", sender="同学B")]
+        without = build_digest(self.settings, records, now=NOW)
+        self.assertEqual([item["msg_id"] for item in without.items], [])
+        digest = build_digest(self.settings, records, now=NOW, verdicts={"m1": ("notice", "llm")})
+        self.assertEqual([item["msg_id"] for item in digest.items], ["m1"])
+        self.assertEqual(digest.items[0]["verdict"], "notice")
+        self.assertEqual(digest.items[0]["verdict_method"], "llm")
+
+    def test_model_suspect_and_noise_stay_out_of_the_digest(self) -> None:
+        records = [
+            record("m1", "请各班班长今天18:00前提交材料"),
+            record("m2", "请各班班长今天18:00前提交材料"),
+        ]
+        digest = build_digest(
+            self.settings,
+            records,
+            now=NOW,
+            verdicts={"m1": ("suspect", "llm"), "m2": ("noise", "llm")},
+        )
+        self.assertEqual(digest.items, [])
+
+    def test_messages_without_a_verdict_follow_the_rules_unchanged(self) -> None:
+        records = [
+            record("m1", "请各班班长今天18:00前提交材料"),
+            record("m2", "哈哈哈哈", sender="同学A"),
+        ]
+        plain = build_digest(self.settings, records, now=NOW)
+        empty = build_digest(self.settings, records, now=NOW, verdicts={})
+        self.assertEqual([item["msg_id"] for item in plain.items], ["m1"])
+        self.assertEqual(
+            [item["msg_id"] for item in empty.items],
+            [item["msg_id"] for item in plain.items],
+        )
+        self.assertEqual(plain.items[0]["verdict_method"], "heuristic")
+        self.assertEqual(empty.items[0]["verdict_method"], "heuristic")
+        self.assertNotIn("verdict", plain.items[0])
 
 
 if __name__ == "__main__":

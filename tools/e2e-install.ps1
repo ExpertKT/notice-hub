@@ -182,7 +182,7 @@ $hadBrowser = Test-Path Env:BROWSER
 $oldBrowser = $env:BROWSER
 $env:BROWSER = 'nonexistent-browser-probe'
 $before = @(InstallProcesses | Select-Object -ExpandProperty ProcessId)
-$proc = Start-Process -FilePath $exe -WorkingDirectory $InstallDir -PassThru
+$proc = Start-Direct -Path $exe -WorkingDirectory $InstallDir
 Write-Host ("launched pid {0}" -f $proc.Id)
 $deadline = (Get-Date).AddSeconds($HealthTimeoutSeconds)
 $health = $null
@@ -367,7 +367,7 @@ if ($VerifyTrayQuit) {
     Write-Host "=== 7. tray quit (automated, no human at the icon) ==="
     $trayPid = $proc.Id
     $launcherExe = Join-Path $InstallDir 'QQ-Notice-Hub.exe'
-    $quit = Start-Process -FilePath $launcherExe -ArgumentList '--quit' -PassThru -Wait -WindowStyle Hidden
+    $quit = Start-Direct -Path $launcherExe -Arguments @('--quit'); $quit.WaitForExit(60000) | Out-Null
     Check "launcher --quit exits 0" ($quit.ExitCode -eq 0) ("exit={0}" -f $quit.ExitCode)
     Start-Sleep -Seconds 3
     Check "tray process is gone" (-not (Get-Process -Id $trayPid -ErrorAction SilentlyContinue)) ("pid={0}" -f $trayPid)

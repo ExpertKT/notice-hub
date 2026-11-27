@@ -7,8 +7,10 @@
 from __future__ import annotations
 
 import datetime as dt
+import json
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -22,7 +24,7 @@ from noticehub.platform.config import Settings  # noqa: E402
 from noticehub.ingest.event_extract import extract_events  # noqa: E402
 from noticehub.delivery.push import Pusher  # noqa: E402
 from noticehub.platform.retry import LLMRequestError  # noqa: E402
-from noticehub.delivery.service import DigestService  # noqa: E402
+from noticehub.delivery.service import DigestService, PREFETCHED_EVENTS  # noqa: E402
 from noticehub.infrastructure.sqlite.store import Store  # noqa: E402
 from noticehub.ingest.summarizer import Digest, build_digest  # noqa: E402,F401
 from noticehub.platform.timeutil import iso, now_local  # noqa: E402
@@ -61,6 +63,22 @@ class FakeBot:
         return True
 
 
+class _InlineExecutor:
+    """串行替身：把并发池换成原地调用，用来对照「不并发也照样对」。"""
+
+    def __init__(self, *args: object, **kwargs: object) -> None:
+        self.max_workers = 1
+
+    def __enter__(self) -> "_InlineExecutor":
+        return self
+
+    def __exit__(self, *exc: object) -> bool:
+        return False
+
+    def map(self, func, items):  # noqa: ANN001, ANN201 - 与 ThreadPoolExecutor.map 同形
+        return [func(item) for item in items]
+
+
 class RecordingPusher(Pusher):
     """记录每次推送正文；fail_times 控制前几次故意失败。"""
 
@@ -93,6 +111,17 @@ def record(msg_id: str, content: str, *, minutes_ago: int, group: str = "g1", se
         content=content,
         ts=iso(stamp),
         received_at=iso(stamp),
+    )
+
+
+def classify_as_notice(client, settings, rows) -> str:
+    """判定调用替身：整批都判成通知，不碰网络。
+
+    带 ``dashscope_api_key`` 的用例会把自动线带进语义判定，真实 HTTP 会打到
+    ``dashscope_endpoint``（401/超时都随环境变），所以判定这一层要显式打桩。
+    """
+    return json.dumps(
+        [{"msg_id": str(row["msg_id"]), "verdict": "notice", "reason": "通知"} for row in rows]
     )
 
 
@@ -529,6 +558,403 @@ class ServiceTest(unittest.TestCase):
         )
         self.assertEqual(task["details"], ["地点：A楼202", "地点：B楼301"])
 
+    # -------------------------------------------------- 事件抽取的模型兜底
+    @staticmethod
+    def event_item(text: str, msg_id: str) -> dict:
+        return {
+            "message": SimpleNamespace(text=text, sender="李老师"),
+            "category": "info",
+            "action": "",
+            "summary": "",
+            "details": [],
+            "group_name": "学院通知群",
+            "msg_id": msg_id,
+        }
+
+    def test_rule_hit_never_asks_the_model(self) -> None:
+        # 规则已经抽到事件：一次模型都不该调，避免为每条消息花钱。
+        self.settings.dashscope_api_key = "sk-test"
+        self.settings.llm_enabled = True
+        item = self.event_item("明天下午3点半在A楼202开会", "m-llm-1")
+        with mock.patch("noticehub.ingest.event_extract.chat_completion") as chat:
+            level = self.svc._merge_extracted_event(item)
+
+        self.assertEqual(chat.call_count, 0)
+        self.assertEqual(level, "high")
+        self.assertEqual(item["condition"], "地点：A楼202")
+
+    def test_model_fills_in_when_the_rules_find_nothing(self) -> None:
+        self.settings.dashscope_api_key = "sk-test"
+        self.settings.llm_enabled = True
+        item = self.event_item("实验报告交给班长，别拖到最后一天", "m-llm-2")
+        reply = (
+            '[{"when_start": "2026-11-27T23:59:00", "when_end": null, "where": "A305", '
+            '"what": "交实验报告", "confidence": "high"}]'
+        )
+        with mock.patch("noticehub.ingest.event_extract.chat_completion", return_value=reply) as chat:
+            level = self.svc._merge_extracted_event(item)
+
+        self.assertEqual(chat.call_count, 1)
+        self.assertEqual(level, "high")
+        self.assertEqual(item["deadline_dt"], dt.datetime(2026, 11, 27, 23, 59))
+        self.assertEqual(item["condition"], "地点：A305")
+        self.assertEqual(item["summary"], "交实验报告")
+
+    def test_broken_model_leaves_the_rules_result_untouched(self) -> None:
+        # 模型抛错 / 返回垃圾：结果与「只有规则」逐字段相同，且不向上抛。
+        self.settings.dashscope_api_key = "sk-test"
+        self.settings.llm_enabled = True
+        text = "实验报告交给班长，别拖到最后一天"
+        broken = self.event_item(text, "m-llm-3")
+        garbage = self.event_item(text, "m-llm-3")
+        with mock.patch(
+            "noticehub.ingest.event_extract.chat_completion", side_effect=RuntimeError("模型超时")
+        ) as chat:
+            broken_level = self.svc._merge_extracted_event(broken)
+        self.assertEqual(chat.call_count, 1)
+        with mock.patch("noticehub.ingest.event_extract.chat_completion", return_value="我看看啊"):
+            garbage_level = self.svc._merge_extracted_event(garbage)
+
+        self.assertEqual(broken_level, "")
+        self.assertEqual(garbage_level, "")
+        self.assertEqual(broken, garbage)
+        self.assertNotIn("deadline_dt", broken)
+
+    def test_switch_off_never_asks_the_model(self) -> None:
+        self.settings.dashscope_api_key = "sk-test"
+        item = self.event_item("实验报告交给班长", "m-llm-4")
+        self.settings.llm_events_enabled = False
+        with mock.patch("noticehub.ingest.event_extract.chat_completion") as chat:
+            self.svc._merge_extracted_event(item)
+        self.assertEqual(chat.call_count, 0)
+
+        self.settings.llm_events_enabled = True
+        self.settings.llm_enabled = False
+        with mock.patch("noticehub.ingest.event_extract.chat_completion") as chat:
+            self.svc._merge_extracted_event(item)
+        self.assertEqual(chat.call_count, 0)
+
+    def test_exhausted_budget_keeps_the_rules_result(self) -> None:
+        # 预算为 0 时一次都不许问模型，结果必须与「只有规则」逐字段相同。
+        self.settings.dashscope_api_key = "sk-test"
+        self.settings.llm_enabled = True
+        text = "实验报告交给班长，别拖到最后一天"
+        budgeted = self.event_item(text, "m-llm-5")
+        rules_only = self.event_item(text, "m-llm-5")
+        with mock.patch("noticehub.ingest.event_extract.chat_completion") as chat:
+            level = self.svc._merge_extracted_event(budgeted, model_budget=0.0)
+        self.assertEqual(chat.call_count, 0)
+
+        self.settings.dashscope_api_key = ""  # 模型不可用，只能走规则
+        self.assertEqual(self.svc._merge_extracted_event(rules_only), level)
+        self.assertEqual(budgeted, rules_only)
+
+    def test_budget_is_passed_through_to_the_model_call(self) -> None:
+        # 预算必须从 service 一路传到 extract_events_llm_status：断在半路的话，
+        # 修复回路就看不到剩余额度，第二发会突破调用方给的总预算。
+        self.settings.dashscope_api_key = "sk-test"
+        self.settings.llm_enabled = True
+        item = self.event_item("下周答辩顺序表已发群文件，地点在报告厅。", "m-llm-17")
+        with mock.patch(
+            "noticehub.delivery.service.extract_events_llm_status",
+            return_value=([], ""),
+        ) as status:
+            self.svc._merge_extracted_event(item, model_budget=12.5)
+        self.assertEqual(status.call_count, 1)
+        self.assertEqual(status.call_args.kwargs.get("model_budget"), 12.5)
+
+    def test_place_only_rule_still_asks_the_model_for_the_time(self) -> None:
+        # 规则只抽到「有地点没时间」的 low：模型能补「下周」，不许让规则抢答成没时间。
+        self.settings.dashscope_api_key = "sk-test"
+        self.settings.llm_enabled = True
+        item = self.event_item("下周答辩顺序表已发群文件，地点在报告厅。", "m-llm-12")
+        reply = (
+            '[{"when_start": "2026-11-30T09:00:00", "when_end": null, "where": "报告厅", '
+            '"what": "答辩", "confidence": "high"}]'
+        )
+        with mock.patch("noticehub.ingest.event_extract.chat_completion", return_value=reply) as chat:
+            level = self.svc._merge_extracted_event(item)
+
+        self.assertEqual(chat.call_count, 1)
+        self.assertEqual(level, "high")
+        self.assertEqual(item["deadline_dt"], dt.datetime(2026, 11, 30, 9, 0))
+        self.assertEqual(item["condition"], "地点：报告厅")
+
+    def test_place_only_rule_survives_a_failing_model(self) -> None:
+        # 问模型只为补时间：模型抛错时规则的 low 与地点一字不动，也不向上抛。
+        self.settings.dashscope_api_key = "sk-test"
+        self.settings.llm_enabled = True
+        item = self.event_item("答辩当天到报告厅签到，别迟到。", "m-llm-13")
+        with mock.patch(
+            "noticehub.ingest.event_extract.chat_completion", side_effect=RuntimeError("模型超时")
+        ) as chat:
+            level = self.svc._merge_extracted_event(item)
+
+        self.assertEqual(chat.call_count, 1)
+        self.assertEqual(level, "low")
+        self.assertEqual(item["condition"], "地点：报告厅")
+        self.assertNotIn("deadline_dt", item)
+
+    def test_model_event_failure_is_reported_and_rules_are_kept(self) -> None:
+        # 模型没答上来要留一条原因给页面（否则和「模型说没有事件」长得一样），
+        # 同时规则抽到的地点一个字不能丢。
+        self.settings.dashscope_api_key = "sk-test"
+        self.settings.llm_enabled = True
+        item = self.event_item("答辩当天到报告厅签到，别迟到。", "m-llm-15")
+        with mock.patch(
+            "noticehub.ingest.event_extract.chat_completion", side_effect=RuntimeError("模型超时")
+        ):
+            self.assertEqual(self.svc._merge_extracted_event(item), "low")
+
+        self.assertEqual(item["condition"], "地点：报告厅")
+        self.assertIn("模型超时", self.svc._llm_payload()["events_error"])
+        self.assertIn("模型超时", self.svc._meta_info()["events_error"])
+
+    def test_events_error_is_cleared_by_the_next_success(self) -> None:
+        # 下一次模型正常答了（哪怕是合法空数组），上一条原因必须被清掉。
+        self.settings.dashscope_api_key = "sk-test"
+        self.settings.llm_enabled = True
+        self.store.meta_set("llm_events_error", "模型抽事件失败：模型超时")
+        reply = (
+            '[{"when_start": "2026-11-30T09:00:00", "when_end": null, "where": "报告厅", '
+            '"what": "答辩", "confidence": "high"}]'
+        )
+        item = self.event_item("下周答辩顺序表已发群文件，地点在报告厅。", "m-llm-16")
+        with mock.patch("noticehub.ingest.event_extract.chat_completion", return_value=reply):
+            self.assertEqual(self.svc._merge_extracted_event(item), "high")
+
+        self.assertEqual(self.svc._llm_payload()["events_error"], "")
+        self.assertEqual(self.svc._meta_info()["events_error"], "")
+
+    def test_events_error_falls_back_to_empty_when_the_store_fails(self) -> None:
+        # 读 meta 失败只让页面少一行解释，不许把 /api/meta 打成 500。
+        with mock.patch.object(self.store, "meta_get", side_effect=RuntimeError("磁盘坏了")):
+            self.assertEqual(self.svc._meta_info()["events_error"], "")
+
+    def test_stripped_refine_deadline_is_visible_in_the_status_payload(self) -> None:
+        # 精炼只丢了截止时间这一处：模型确实用了、也不该重试，但原因必须出现在
+        # 状态接口里，否则用户只看到「没有截止时间」，以为是原文没写。
+        digest = Digest(
+            kind="window",
+            window_start=NOW,
+            window_end=NOW,
+            items=[self.event_item("材料改在月底二十八号前提交，别拖。", "m-gate-1")],
+            message_ids=["m-gate-1"],
+            message_count=1,
+            llm_used=True,
+            llm_error="模型给的时间离现在太远（2023-12-29 00:00），这条按没写时间处理",
+            llm_retryable=False,
+        )
+
+        self.assertTrue(self.svc._publish(digest, when=NOW))
+        payload = self.svc._llm_payload()
+        self.assertIn("离现在太远", payload["last_error"])
+        self.assertEqual(iso(NOW), payload["last_error_at"])
+        # 甩掉一个时间不是可重试故障：重试也变不出正确年份，不许把这批消息往后推。
+        self.assertFalse(self.svc.last_defer_reason)
+
+    def test_place_only_rule_is_kept_when_the_model_gives_no_time(self) -> None:
+        # 模型答了一条仍然没有时间的（地点还答成大厅）：保留规则那条，不替换。
+        self.settings.dashscope_api_key = "sk-test"
+        self.settings.llm_enabled = True
+        item = self.event_item("答辩当天到报告厅签到，别迟到。", "m-llm-14")
+        reply = (
+            '[{"when_start": null, "when_end": null, "where": "大厅", '
+            '"what": "签到", "confidence": "low"}]'
+        )
+        with mock.patch("noticehub.ingest.event_extract.chat_completion", return_value=reply) as chat:
+            level = self.svc._merge_extracted_event(item)
+
+        self.assertEqual(chat.call_count, 1)
+        self.assertEqual(level, "low")
+        self.assertEqual(item["condition"], "地点：报告厅")
+        self.assertNotIn("deadline_dt", item)
+
+    def test_a_dropped_model_time_still_keeps_the_rule_place(self) -> None:
+        # 模型把时间编到 2023 年：闸门丢掉这个时间字段，但规则抽到的地点不能被弄丢。
+        self.settings.dashscope_api_key = "sk-test"
+        self.settings.llm_enabled = True
+        item = self.event_item("答辩当天到报告厅签到，别迟到。", "m-llm-17")
+        reply = (
+            '[{"when_start": "2023-12-28T12:00:00", "when_end": null, "where": "大厅", '
+            '"what": "签到", "confidence": "high"}]'
+        )
+        with mock.patch("noticehub.ingest.event_extract.chat_completion", return_value=reply) as chat:
+            level = self.svc._merge_extracted_event(item)
+
+        self.assertEqual(chat.call_count, 1)
+        self.assertEqual(level, "low")
+        self.assertEqual(item["condition"], "地点：报告厅")
+        self.assertNotIn("deadline_dt", item)
+        self.assertIn("离现在太远", self.svc._meta_info()["events_error"])
+
+    def test_lc03_fuzzy_time_entry_never_reaches_summary_or_deadline(self) -> None:
+        # LC-03 口径B（终局裁定）：idx12「下个月月初」时间地点皆无 → 模型条目整条丢弃，
+        # summary 不被 what 填充、不进待办倒计时；error 留痕可查。IDX12-CANDIDATE 挂账。
+        self.settings.dashscope_api_key = "sk-test"
+        self.settings.llm_enabled = True
+        item = self.event_item(
+            "下个月月初有个编程马拉松，具体时间和地点等通知，先报名的拉群。", "m-lc03-12"
+        )
+        reply = (
+            '[{"when_start": null, "when_end": null, "where": "", '
+            '"what": "参加编程马拉松", "confidence": "low"}]'
+        )
+        with mock.patch("noticehub.ingest.event_extract.chat_completion", return_value=reply) as chat:
+            level = self.svc._merge_extracted_event(item)
+
+        # LC-01 修复回路默认开：这条坏条目会再问一次（同一份 schema），修不好照旧丢弃。
+        # 契约是「模糊时间进不了 summary/deadline」，不是调用次数——两发都不许漏进来。
+        self.assertEqual(chat.call_count, 2)
+        self.assertNotEqual(level, "low")
+        self.assertNotIn("参加编程马拉松", str(item.get("summary") or ""))
+        self.assertNotIn("deadline_dt", item)
+        self.assertNotEqual(self.svc._meta_info()["events_error"], "")
+
+        # 修复回路关掉时回到单发+丢弃：恰好 1 次调用，结果与上面逐字段一致。
+        self.settings.llm_events_repair_enabled = False
+        single = self.event_item(
+            "下个月月初有个编程马拉松，具体时间和地点等通知，先报名的拉群。", "m-lc03-12"
+        )
+        with mock.patch("noticehub.ingest.event_extract.chat_completion", return_value=reply) as chat:
+            single_level = self.svc._merge_extracted_event(single)
+        self.assertEqual(chat.call_count, 1)
+        self.assertEqual(single_level, level)
+        self.assertEqual(single, item)
+
+    def test_lc03_chatter_stays_empty_end_to_end(self) -> None:
+        # 闲聊全链路防回归走真实入口 _sync_tasks：规则对「今天/明天」会猜出 medium 时间，
+        # 但 _event_level_blocks / is_task_eligible 把它挡在待办外——一条任务都不许建。
+        self.settings.dashscope_api_key = "sk-test"
+        self.settings.llm_enabled = True
+        for text in ("哈哈哈哈今天食堂的糖醋排骨绝了", "收到，明天见"):
+            item = self.event_item(text, "m-lc03-chatter")
+            digest = Digest(kind="window", window_start=NOW, window_end=NOW, items=[item], id=1)
+            reply = (
+                '[{"when_start": null, "when_end": null, "where": "", '
+                '"what": "吃糖醋排骨", "confidence": "low"}]'
+            )
+            with mock.patch("noticehub.ingest.event_extract.chat_completion", return_value=reply), \
+                 mock.patch("noticehub.ingest.event_extract.now_local", return_value=NOW):
+                self.svc._sync_tasks(digest)
+            # 契约是「不建待办」：规则对闲聊猜出的 medium 时间会留在 item 上（既有行为），
+            # 但 _event_level_blocks 必须把它挡在待办库外。
+            self.assertEqual(self.store.list_tasks(), [], text)
+
+    def test_place_only_with_no_budget_never_asks_the_model(self) -> None:
+        self.settings.dashscope_api_key = "sk-test"
+        self.settings.llm_enabled = True
+        item = self.event_item("答辩当天到报告厅签到，别迟到。", "m-llm-15")
+        with mock.patch("noticehub.ingest.event_extract.chat_completion") as chat:
+            level = self.svc._merge_extracted_event(item, model_budget=0.0)
+
+        self.assertEqual(chat.call_count, 0)
+        self.assertEqual(level, "low")
+        self.assertEqual(item["condition"], "地点：报告厅")
+
+    def test_model_time_merges_into_the_rule_event_without_losing_the_place(self) -> None:
+        # 逐字段合并①：规则给了地点、模型只补时间（what 相同配对成功）——
+        # 地点必须还在 details，deadline 用模型的；整批替换会把地点弄丢。
+        self.settings.dashscope_api_key = "sk-test"
+        self.settings.llm_enabled = True
+        item = self.event_item("答辩当天到报告厅签到，别迟到。", "m-merge-1")
+        reply = (
+            '[{"when_start": "2026-11-30T09:00:00", "when_end": null, "where": "", '
+            '"what": "签到", "confidence": "medium"}]'
+        )
+        with mock.patch("noticehub.ingest.event_extract.chat_completion", return_value=reply) as chat:
+            level = self.svc._merge_extracted_event(item)
+
+        self.assertEqual(chat.call_count, 1)
+        self.assertEqual(level, "medium")
+        self.assertEqual(item["deadline_dt"], dt.datetime(2026, 11, 30, 9, 0))
+        self.assertIn("地点：报告厅", item["details"])
+        self.assertEqual(item["condition"], "地点：报告厅")
+
+    def test_unmatched_model_event_is_appended_and_earliest_deadline_wins(self) -> None:
+        # 逐字段合并②：模型答了一条与规则不同的事件（what 配不上）——两条都在，
+        # deadline 取最早的那个；整批替换会把规则那条连同地点一起丢掉。
+        self.settings.dashscope_api_key = "sk-test"
+        self.settings.llm_enabled = True
+        item = self.event_item("答辩当天到报告厅签到，别迟到。", "m-merge-2")
+        reply = (
+            '[{"when_start": "2026-11-28T08:00:00", "when_end": null, "where": "行政楼101", '
+            '"what": "领准考证", "confidence": "high"}]'
+        )
+        with mock.patch("noticehub.ingest.event_extract.chat_completion", return_value=reply) as chat:
+            level = self.svc._merge_extracted_event(item)
+
+        self.assertEqual(chat.call_count, 1)
+        self.assertEqual(level, "high")
+        self.assertEqual(item["deadline_dt"], dt.datetime(2026, 11, 28, 8, 0))
+        self.assertIn("地点：报告厅", item["details"])
+        self.assertIn("地点：行政楼101", item["details"])
+
+    def test_conflicting_model_place_keeps_both_places_deduplicated(self) -> None:
+        # 逐字段合并③：what 配上但 where 不同——两个地点都进 details 且不重复，
+        # condition 仍先写规则那个；连问两次也不许堆出重复条目。
+        self.settings.dashscope_api_key = "sk-test"
+        self.settings.llm_enabled = True
+        item = self.event_item("答辩当天到报告厅签到，别迟到。", "m-merge-3")
+        reply = (
+            '[{"when_start": "2026-11-30T09:00:00", "when_end": null, "where": "大厅", '
+            '"what": "签到", "confidence": "high"}]'
+        )
+        with mock.patch("noticehub.ingest.event_extract.chat_completion", return_value=reply):
+            level = self.svc._merge_extracted_event(item)
+            self.svc._merge_extracted_event(item)
+
+        self.assertEqual(level, "high")
+        self.assertEqual(item["condition"], "地点：报告厅")
+        self.assertEqual(item["details"], ["地点：报告厅", "地点：大厅"])
+        self.assertEqual(item["deadline_dt"], dt.datetime(2026, 11, 30, 9, 0))
+
+    def test_model_event_budget_stops_asking_after_it_runs_out(self) -> None:
+        # 第一条花掉预算，第二条就必须只走规则（call_count 精确为 1）。
+        self.settings.dashscope_api_key = "sk-test"
+        self.settings.llm_enabled = True
+        first = self.event_item("实验报告交给班长，别拖到最后一天", "m-llm-6")
+        second = self.event_item("材料交给学委，别忘", "m-llm-7")
+        digest = Digest(kind="window", window_start=NOW, window_end=NOW, items=[first, second], id=1)
+        reply = (
+            '[{"when_start": "2026-11-27T23:59:00", "when_end": null, "where": "A305", '
+            '"what": "交实验报告", "confidence": "high"}]'
+        )
+        stamps = iter([0.0, 0.0, 100.0])  # 起算 0、第一条 0、第二条已超 20 秒预算
+        with mock.patch(
+            "noticehub.ingest.event_extract.chat_completion", return_value=reply
+        ) as chat, mock.patch(
+            "noticehub.application.schedule.time.monotonic",
+            lambda: next(stamps, 100.0),
+        ), mock.patch("noticehub.ingest.event_extract.now_local", return_value=NOW):
+            self.svc._sync_tasks(digest)
+
+        self.assertEqual(chat.call_count, 1)
+        self.assertEqual(first["deadline_dt"], dt.datetime(2026, 11, 27, 23, 59))
+        self.assertNotIn("deadline_dt", second)
+
+    def test_place_only_message_still_gets_one_model_ask_for_a_time(self) -> None:
+        # 只有地点没有时间：仍要问一次模型补时间（「下周」这类它才答得出来）；
+        # 模型也没给出时间时，地点照留，也不该建待办。
+        self.settings.dashscope_api_key = "sk-test"
+        self.settings.llm_enabled = True
+        item = self.event_item("材料放在行政楼302，自己去拿。", "m-llm-8")
+        digest = Digest(kind="window", window_start=NOW, window_end=NOW, items=[item], id=1)
+        reply = (
+            '[{"when_start": null, "when_end": null, "where": "行政楼302", '
+            '"what": "拿材料", "confidence": "low"}]'
+        )
+        with mock.patch(
+            "noticehub.ingest.event_extract.chat_completion", return_value=reply
+        ) as chat, mock.patch("noticehub.ingest.event_extract.now_local", return_value=NOW):
+            self.svc._sync_tasks(digest)
+
+        self.assertEqual(chat.call_count, 1)
+        self.assertEqual(item["condition"], "地点：行政楼302")
+        self.assertEqual(item["details"], ["地点：行政楼302"])
+        self.assertNotIn("deadline_dt", item)
+        self.assertEqual(self.store.list_tasks(), [])
+
     def test_medium_event_without_action_does_not_create_task(self) -> None:
         # 「今天下午3点放假，停电通知」只是信息：事件到 medium，却没有动词也没有地点。
         item = {
@@ -613,6 +1039,170 @@ class ServiceTest(unittest.TestCase):
             task["deadline"].startswith(day(1, 15, 30).isoformat(timespec="minutes")), task["deadline"]
         )
         self.assertIn("地点：B楼301", task["details"])
+
+    # ------------------------------------------------- 回填并发（只并发「拿事件」）
+    @staticmethod
+    def _reply(when: dt.datetime, where: str, what: str) -> str:
+        return (
+            '[{"when_start": "%s", "when_end": null, "where": "%s", '
+            '"what": "%s", "confidence": "high"}]'
+            % (when.isoformat(timespec="seconds"), where, what)
+        )
+
+    def _payload(self, *texts: str) -> list[dict]:
+        base = {"group": "g1", "sender": "李老师", "score": 4, "importance": 4, "created_at": iso(NOW)}
+        return [{**base, "text": text, "category": "info", "summary": ""} for text in texts]
+
+    def _insert(self, store, payload: list[dict]) -> None:
+        store.insert_digest(
+            kind="window",
+            window_start=iso(NOW),
+            window_end=iso(NOW),
+            body="",
+            message_count=len(payload),
+            llm_used=False,
+            payload=payload,
+        )
+
+    def _record_upserts(self, store) -> list[str]:
+        """记下建任务的摘要顺序：并发只许发生在「拿事件」，写库必须仍是原顺序。"""
+        real = store.upsert_task
+        written: list[str] = []
+
+        def record(**kwargs):
+            written.append(str(kwargs.get("summary") or ""))
+            return real(**kwargs)
+
+        patcher = mock.patch.object(store, "upsert_task", record)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return written
+
+    @staticmethod
+    def _task_view(store) -> list[dict]:
+        keys = ("summary", "deadline", "condition", "details", "category", "importance", "status")
+        return [{key: task.get(key) for key in keys} for task in store.list_tasks()]
+
+    def test_import_existing_tasks_prefetches_events_concurrently_in_order(self) -> None:
+        # 回填的「拿事件」走并发（两条消息必须同时在飞），合并/判门槛/写库仍按条目原序；
+        # 每条只问一次模型——预取结果被「过滤」和「_sync_tasks」两次合并共用。
+        self.settings.dashscope_api_key = "sk-test"
+        self.settings.llm_enabled = True
+        text_a = "实验报告交给班长，别拖到最后一天"
+        text_b = "材料交给学委，别忘"
+        replies = {
+            text_a: self._reply(day(1, 15, 30), "A305", "交实验报告"),
+            text_b: self._reply(day(1, 9, 0), "B301", "交材料"),
+        }
+        barrier = threading.Barrier(2, timeout=20)
+        lock = threading.Lock()
+        asked: list[str] = []
+
+        def concurrent_chat(settings, messages, **kwargs):
+            body = json.dumps(messages, ensure_ascii=False)
+            text = text_a if text_a in body else text_b
+            with lock:
+                asked.append(text)
+            barrier.wait()  # 串行跑会在这里超时，正好把「没并发」判红
+            return replies[text]
+
+        written = self._record_upserts(self.store)
+        self._insert(self.store, self._payload(text_a, text_b))
+        with mock.patch(
+            "noticehub.ingest.event_extract.chat_completion", side_effect=concurrent_chat
+        ), mock.patch("noticehub.delivery.service.now_local", return_value=NOW), mock.patch(
+            "noticehub.ingest.event_extract.now_local", return_value=NOW
+        ):
+            total = self.svc.import_existing_tasks(days=7)
+
+        # 串行对照：同一个池换成就地调用，结果必须逐字段相同。
+        settings_b, store_b, _pusher_b, svc_b = self.new_service("serial")
+        settings_b.dashscope_api_key = "sk-test"
+        settings_b.llm_enabled = True
+        written_b = self._record_upserts(store_b)
+        self._insert(store_b, self._payload(text_a, text_b))
+        with mock.patch(
+            "noticehub.ingest.event_extract.chat_completion",
+            side_effect=lambda settings, messages, **kwargs: replies[
+                text_a if text_a in json.dumps(messages, ensure_ascii=False) else text_b
+            ],
+        ), mock.patch(
+            "noticehub.delivery.service.ThreadPoolExecutor", _InlineExecutor
+        ), mock.patch("noticehub.delivery.service.now_local", return_value=NOW), mock.patch(
+            "noticehub.ingest.event_extract.now_local", return_value=NOW
+        ):
+            total_serial = svc_b.import_existing_tasks(days=7)
+
+        self.assertEqual((total, total_serial), (2, 2))
+        self.assertEqual(sorted(asked), sorted([text_a, text_b]))  # 每条只问一次模型
+        self.assertEqual(written, ["交实验报告", "交材料"])  # 写库按条目原顺序
+        self.assertEqual(written_b, written)
+        self.assertEqual(self._task_view(self.store), self._task_view(store_b))
+
+    def test_import_existing_tasks_keeps_going_when_one_model_call_fails(self) -> None:
+        # 一条消息问模型抛错：它按规则结果处理（没时间就不建待办），另一条照常回填，
+        # 整批不抛，也不许把已经抽到的结果一起丢掉。
+        self.settings.dashscope_api_key = "sk-test"
+        self.settings.llm_enabled = True
+        text_a = "实验报告交给班长，别拖到最后一天"
+        text_b = "材料交给学委，别忘"
+        reply_b = self._reply(day(1, 9, 0), "B301", "交材料")
+
+        def flaky_chat(settings, messages, **kwargs):
+            if text_a in json.dumps(messages, ensure_ascii=False):
+                raise RuntimeError("模型超时")
+            return reply_b
+
+        self._insert(self.store, self._payload(text_a, text_b))
+        with mock.patch(
+            "noticehub.ingest.event_extract.chat_completion", side_effect=flaky_chat
+        ), mock.patch("noticehub.delivery.service.now_local", return_value=NOW), mock.patch(
+            "noticehub.ingest.event_extract.now_local", return_value=NOW
+        ):
+            total = self.svc.import_existing_tasks(days=7)
+
+        self.assertEqual(total, 1)
+        self.assertEqual([task["summary"] for task in self.store.list_tasks()], ["交材料"])
+
+    def test_prefetch_events_turns_one_failing_item_into_no_events(self) -> None:
+        # 预取这一层自己的兜底：单条抽事件抛错当「没抽到」，不许把整批回填带崩。
+        item = self.event_item("实验报告交给班长，别拖到最后一天", "m-prefetch-1")
+        with mock.patch.object(
+            DigestService, "_events_for_text", side_effect=RuntimeError("抽事件炸了")
+        ):
+            prefetched = self.svc._prefetch_events([item])
+
+        self.assertEqual(prefetched, {id(item): []})
+        self.assertEqual(item[PREFETCHED_EVENTS], [])
+
+    def test_prefetch_events_isolates_a_message_that_fails_to_read(self) -> None:
+        # 锁的是隔离契约本身：半路取不到文本的条目只少它自己的事件，其余条目的结果
+        # 与串行逐字相同、顺序不变。生产路径上 item["message"] 来自
+        # summarizer.payload_to_item 造的 qq_digest.Message（frozen dataclass，text 已
+        # str 化），读 text 不会抛；这条用例只用桩模拟「取文本这一步出事」。
+        class BoomText:
+            sender = "李老师"
+
+            @property
+            def text(self):
+                raise RuntimeError("kaboom")
+
+        good_a = self.event_item("明天下午3点半在A楼202开会", "m-boom-1")
+        broken = self.event_item("", "m-boom-2")
+        broken["message"] = BoomText()
+        good_b = self.event_item("材料放到在职硕士楼收发室", "m-boom-3")
+        items = [good_a, broken, good_b]
+        serial = [self.svc._events_for_text(item["message"].text) for item in (good_a, good_b)]
+
+        prefetched = self.svc._prefetch_events(items)
+
+        self.assertEqual(prefetched[id(broken)], [])
+        self.assertEqual(broken[PREFETCHED_EVENTS], [])
+        self.assertEqual(prefetched[id(good_a)], serial[0])
+        self.assertEqual(prefetched[id(good_b)], serial[1])
+        self.assertEqual(len(serial[0]), 1)
+        self.assertEqual(serial[0][0]["where"], "A楼202")
+        self.assertEqual(list(prefetched), [id(item) for item in items])
 
     def test_ambiguous_action_becomes_candidate(self) -> None:
         self.svc.on_message(record("m1", "记得明天可能要交报名表", minutes_ago=11, sender="同学"))
@@ -878,7 +1468,7 @@ class ServiceTest(unittest.TestCase):
         with mock.patch(
             "qq_digest.refine_with_dashscope",
             side_effect=LLMRequestError("LLM 请求失败: connection refused"),
-        ):
+        ), mock.patch("noticehub.web.inbox._call", side_effect=classify_as_notice):
             svc.tick(now=NOW)
         self.assertEqual(len(pusher.calls), 0)
         self.assertEqual(store.counts()["unprocessed"], 1)
@@ -905,11 +1495,46 @@ class ServiceTest(unittest.TestCase):
         with mock.patch(
             "qq_digest.refine_with_dashscope",
             side_effect=LLMRequestError("LLM HTTP 401: bad key", status=401),
-        ):
+        ), mock.patch("noticehub.web.inbox._call", side_effect=classify_as_notice):
             svc.tick(now=NOW)
         self.assertEqual(len(pusher.calls), 1)
         self.assertEqual(store.counts()["unprocessed"], 0)
         self.assertEqual(store.meta_get("llm_fallbacks_total"), "1")
+
+    def test_verdict_model_failure_falls_back_to_the_rules_instead_of_dropping(self) -> None:
+        """密钥过期时通知不许被关键词猜测判成「疑似」而整批静默归档。"""
+        settings, store, pusher, svc = self.new_service(
+            "verdict-down",
+            window_minutes=1,
+            dashscope_api_key="test-key",
+            llm_max_retries=0,
+            llm_retry_backoff=0.0,
+        )
+        svc.on_message(record("m1", "【学院通知】关于2026年国庆节放假安排的通知", minutes_ago=2))
+
+        with mock.patch(
+            "qq_digest.refine_with_dashscope", side_effect=lambda items, *args, **kwargs: items
+        ), mock.patch(
+            "noticehub.web.inbox._call",
+            side_effect=RuntimeError("HTTP Error 401: Unauthorized"),
+        ):
+            produced = svc.tick(now=NOW)
+
+        self.assertEqual(len(pusher.calls), 1)
+        self.assertEqual([digest.kind for digest in produced], ["window"])
+        self.assertEqual(produced[0].items[0].get("verdict_method"), "heuristic")
+        self.assertEqual(store.counts()["unprocessed"], 0)
+        # 判定失败时的关键词猜测不许当成真实判定落库（否则这条会被永久钉成 suspect）。
+        self.assertEqual(store.marks_for(["m1"]), {})
+        self.assertIn("401", svc._llm_payload()["verdict_error"])
+
+    def test_meta_info_carries_the_verdict_error(self) -> None:
+        """模型没参与判定的原因要进元信息（页面据此说话），读失败只给空串。"""
+        self.assertEqual(self.svc._meta_info()["verdict_error"], "")
+        self.store.meta_set("llm_verdict_error", "HTTP Error 401: Unauthorized")
+        self.assertEqual(self.svc._meta_info()["verdict_error"], "HTTP Error 401: Unauthorized")
+        with mock.patch.object(self.store, "meta_get", side_effect=RuntimeError("磁盘坏了")):
+            self.assertEqual(self.svc._meta_info()["verdict_error"], "")
 
     def test_quiet_hours_hold_batch_until_morning(self) -> None:
         settings, store, pusher, svc = self.new_service(

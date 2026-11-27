@@ -912,6 +912,32 @@ class Store:
                 ),
             )
 
+    def marks_for(self, msg_ids: Any) -> dict[str, dict[str, str]]:
+        """按 msg_id 批量读已落的判定（只读，不判定也不改任何行）。
+
+        自动摘要线只想知道「本批这些消息以前判过没有」，所以按 id 精确取，
+        不扫全表。
+        """
+        ids = [str(value) for value in _clean_sequence(msg_ids)]
+        if not ids:
+            return {}
+        result: dict[str, dict[str, str]] = {}
+        for start in range(0, len(ids), 500):
+            chunk = ids[start:start + 500]
+            sql = (
+                "SELECT msg_id, verdict, reason, method FROM inbox_marks"
+                " WHERE msg_id IN (%s)" % ", ".join("?" for _ in chunk)
+            )
+            with self._connect() as connection:
+                rows = connection.execute(sql, chunk).fetchall()
+            for row in rows:
+                result[str(row["msg_id"])] = {
+                    "verdict": str(row["verdict"] or ""),
+                    "reason": str(row["reason"] or ""),
+                    "method": str(row["method"] or ""),
+                }
+        return result
+
     def unmarked_messages(
         self,
         *,

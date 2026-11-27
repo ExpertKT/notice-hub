@@ -9,6 +9,8 @@ import urllib.error
 import urllib.request
 from typing import Any
 
+from noticehub.ingest.attachments import chat_completion
+
 
 _CACHE_TTL = 600.0
 _cache_lock = threading.Lock()
@@ -56,6 +58,37 @@ KEYWORDS = {
     "chat": ("闲聊", "聊天", "水群", "摸鱼", "交流群"),
 }
 CATEGORIES = ("course", "activity", "market", "chat", "other")
+
+# 与 _llm 里实际解析的形状一致：外层 {"groups": [...]}，每项 group_id / category / reason。
+# 后端不认 response_format 时仍会返回自由文本，下面 parse_json、逐条校验与
+# 「必须覆盖全部群」的检查都是兜底，别删。
+_GROUP_LLM_SCHEMA = {
+    "type": "json_schema",
+    "json_schema": {
+        "name": "group_categories",
+        "strict": True,
+        "schema": {
+            "type": "object",
+            "properties": {
+                "groups": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "group_id": {"type": "string"},
+                            "category": {"type": "string", "enum": list(CATEGORIES)},
+                            "reason": {"type": "string"},
+                        },
+                        "required": ["group_id", "category", "reason"],
+                        "additionalProperties": False,
+                    },
+                }
+            },
+            "required": ["groups"],
+            "additionalProperties": False,
+        },
+    },
+}
 
 
 def _heuristic(groups: list[dict[str, Any]], error: str = "") -> dict[str, Any]:
@@ -111,18 +144,24 @@ def _llm(settings: Any, groups: list[dict[str, Any]], sample: dict[str, list[str
                 last_error = None
                 for _attempt in range(2):
                     try:
-                        request = urllib.request.Request(settings.dashscope_endpoint, data=json.dumps({"model": model, "messages":[{"role":"user","content":batch_instruction}], "temperature":0, "reasoning_effort":"none", "max_tokens":900}, ensure_ascii=False).encode(), headers={"Authorization": "Bearer " + str(settings.dashscope_api_key), "Content-Type":"application/json"}, method="POST")
-                        with urllib.request.urlopen(request, timeout=settings.llm_timeout) as response:
-                            body = json.loads(response.read().decode())
-                            message = body["choices"][0]["message"]
-                            content = message.get("content") or message.get("thinking") or ""
-                            parsed = parse_json(content)
-                            raw_batch = parsed.get("groups") if isinstance(parsed, dict) else parsed
-                            if not isinstance(raw_batch, list):
-                                raise ValueError("LLM 返回缺少 groups")
-                            merged.extend(raw_batch)
-                            last_error = None
-                            break
+                        content = chat_completion(
+                            settings,
+                            [{"role": "user", "content": batch_instruction}],
+                            model=model,
+                            timeout=int(settings.llm_timeout),
+                            min_timeout=0,
+                            temperature=0,
+                            max_tokens=900,
+                            thinking_fallback=True,
+                            response_format=_GROUP_LLM_SCHEMA,
+                        )
+                        parsed = parse_json(content)
+                        raw_batch = parsed.get("groups") if isinstance(parsed, dict) else parsed
+                        if not isinstance(raw_batch, list):
+                            raise ValueError("LLM 返回缺少 groups")
+                        merged.extend(raw_batch)
+                        last_error = None
+                        break
                     except Exception as exc:
                         last_error = exc
                 if last_error is not None:

@@ -1481,11 +1481,11 @@ document.getElementById('wx-save').onclick=function(){var boxes=document.querySe
     +'<fieldset class="preference-list local-preferences"><legend>界面动效</legend><label class="preference"><input id="pref-motion-enabled" type="checkbox"><span><strong>轻微动效</strong><small id="pref-motion-note"></small></span></label></fieldset>'
     +'<fieldset id="pref-accent" class="theme-choice-list"><legend>强调色</legend>'
     +'<div class="accent-swatches" role="radiogroup" aria-label="强调色">'
-    +'<button type="button" class="accent-swatch" role="radio" aria-checked="true" data-accent="#5C6B44" data-accent-soft="#E4E8DA" aria-label="鼠尾草" title="鼠尾草" style="background:#5C6B44"></button>'
-    +'<button type="button" class="accent-swatch" role="radio" aria-checked="false" data-accent="#8B5E74" data-accent-soft="#EFE1E7" aria-label="梅紫" title="梅紫" style="background:#8B5E74"></button>'
-    +'<button type="button" class="accent-swatch" role="radio" aria-checked="false" data-accent="#B0713F" data-accent-soft="#F3E4D6" aria-label="赭橙" title="赭橙" style="background:#B0713F"></button>'
-    +'<button type="button" class="accent-swatch" role="radio" aria-checked="false" data-accent="#5E7B8B" data-accent-soft="#DFE7EB" aria-label="黛蓝" title="黛蓝" style="background:#5E7B8B"></button>'
-    +'<button type="button" class="accent-swatch" role="radio" aria-checked="false" data-accent="#6E6A5E" data-accent-soft="#E6E4DD" aria-label="石墨" title="石墨" style="background:#6E6A5E"></button>'
+    +'<button type="button" class="accent-swatch" role="radio" aria-checked="true" data-accent="#5C6B44" aria-label="鼠尾草" title="鼠尾草" style="background:#5C6B44"></button>'
+    +'<button type="button" class="accent-swatch" role="radio" aria-checked="false" data-accent="#8B5E74" aria-label="梅紫" title="梅紫" style="background:#8B5E74"></button>'
+    +'<button type="button" class="accent-swatch" role="radio" aria-checked="false" data-accent="#B0713F" aria-label="赭橙" title="赭橙" style="background:#B0713F"></button>'
+    +'<button type="button" class="accent-swatch" role="radio" aria-checked="false" data-accent="#5E7B8B" aria-label="黛蓝" title="黛蓝" style="background:#5E7B8B"></button>'
+    +'<button type="button" class="accent-swatch" role="radio" aria-checked="false" data-accent="#6E6A5E" aria-label="石墨" title="石墨" style="background:#6E6A5E"></button>'
     +'</div><p class="setting-note">用在主按钮、选中态与焦点环。</p></fieldset>'
     +'<fieldset id="pref-notice-tint" class="theme-choice-list"><legend>通知颜色</legend>'
     +'<div class="accent-swatches" role="radiogroup" aria-label="通知颜色">'
@@ -1894,10 +1894,24 @@ document.getElementById('wx-save').onclick=function(){var boxes=document.querySe
     ];
     // 端口这一行只在这台后端真的报出来时才加：老后端 / 取不到就整行不出现，不留「未知」。
     if (portRow) rows.unshift(portRow);
+    // AI 判定同理：只有后端报了原因才加这一行，原始报错进 title，没报就整行不出现。
+    // 插在「截止提醒」后面（端口那行是 unshift 到最前，不影响这里的相对位置）。
+    var verdictError = String(data.verdict_error || '');
+    if (verdictError) {
+      rows.splice(3, 0, ['AI 判定', '这次没让模型判，按关键词处理了', verdictError, 'verdict-error', 'warn']);
+    }
+    // AI 抽事件同理：后端报了原因才加这一行。下标跟着「AI 判定」走——那行在就排它后面，
+    // 不在就自己占第 3 位（端口那行是 unshift 到最前，不影响这里的相对位置）。
+    var eventsError = String(data.events_error || '');
+    if (eventsError) {
+      rows.splice(verdictError ? 4 : 3, 0,
+        ['AI 抽事件', '时间地点还是规则找的，模型这次没帮上', eventsError, 'events-error', 'warn']);
+    }
     var rowValue = {};
     rows.forEach(function (row) {
       var kv = el('div', 'kv');
       if (row[3]) kv.dataset.row = row[3];
+      if (row[4]) kv.dataset.state = row[4];
       kv.appendChild(el('span', '', row[0]));
       var valueSpan = el('span', '', row[1]);
       if (row[2]) valueSpan.title = row[2];

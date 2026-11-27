@@ -34,9 +34,9 @@ NapCat 是基于 NTQQ 的协议端。官方安装说明的顺序是"安装对应
 ## 3. 自动安装
 
 > **最省事的装法：把本文链接直接丢给你的 AI Agent。**
-> 把 `https://github.com/ExpertKT/notice-hub/blob/main/docs/wiki/guides/napcat-setup.md` 发给 Claude Code、DSH、Codex 之类的编码 Agent，说一句「按这篇装 NapCat」。它会下载 `NapCat.Shell.zip`（程序钉死在 v4.18.42，不查「最新版本」，并核对内置的 SHA-256）、解压到群务台的数据目录、并把引擎路径填好。你只需要在它提示扫码那一步拿出手机。
+> 把 `https://github.com/ExpertKT/notice-hub/blob/main/docs/wiki/guides/napcat-setup.md` 发给 Claude Code、DSH、Codex 之类的编码 Agent，说一句「按这篇装 NapCat」。它会优先用随程序附带的 `vendor\NapCat.Shell.zip`（不联网），随包缺失或指纹不符时才下载 `NapCat.Shell.zip`（程序钉死在 v4.18.42，不查「最新版本」，并核对内置的 SHA-256）、解压到群务台的数据目录、并把引擎路径填好。你只需要在它提示扫码那一步拿出手机。
 
-如果页面检测不到 NapCat，点击接入区的「自动下载并安装 NapCat」。程序从这个留档地址下载 `NapCat.Shell.zip`（完整 Shell 包，不是约 1 MB 的 OneKey 安装桩），先核对 SHA-256 再解压到项目数据目录下的 `<数据目录>\napcat`，不会修改电脑上自己的 QQ。安装完成后即可回到页面点击「启动 NapCat 并登录」。不想继续使用时删除该 `napcat` 文件夹即可卸载；也可以继续按下文手工安装，二者互为替代方案。
+如果页面检测不到 NapCat，点击接入区的「一键接入」（没装引擎时，引导里把它写作「下载安装并启动」）。程序先用随程序附带的 `vendor\NapCat.Shell.zip`——这一步不联网——核对内置的 SHA-256（第 1 节那条），通过后解压到项目数据目录下的 `<数据目录>\napcat`；只有这份随包文件缺失或被改动、指纹对不上时，才退回从第 1 节那个留档地址下载 `NapCat.Shell.zip`（完整 Shell 包，不是约 1 MB 的 OneKey 安装桩）。这两种走法都不修改电脑上自己的 QQ。安装完成后即可回到页面点击「启动 NapCat 并登录」。不想继续使用时删除该 `napcat` 文件夹即可卸载；也可以继续按下文手工安装，二者互为替代方案。
 
 **已经自己装过 NapCat 的**：程序在这些位置找引擎——`%APPDATA%`、`%LOCALAPPDATA%`、`%ProgramFiles%`、`%ProgramFiles(x86)%` 这四个目录本身、以及它们下面的 `napcat` 和 `NapCat*` 包，`.env` 里的 `QQ_DIGEST_NAPCAT_DIR`，`QQ_DIGEST_DATA_DIR\napcat`，再加上注册表里记录的 QQ 安装目录及其下的 `NapCat.*` 包（`noticehub/qq/napcat_admin.py:253` 的 `find_roots()`）。**没有**硬编码 `F:\NapCat` 或 `F:\napcat-dl`；装在别处的（例如解压在桌面）不会被自动发现。两种接法任选：
 

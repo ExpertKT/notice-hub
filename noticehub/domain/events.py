@@ -20,11 +20,13 @@ def merge_extracted_event(
     deadlines: list[dt.datetime] = []
     for event in events:
         confidence = str(event.get("confidence") or "low")
-        if confidence_rank.get(confidence, 0) < confidence_rank["medium"]:
-            continue
-        if confidence_rank.get(confidence, 0) > confidence_rank.get(best_level, -1):
+        rank = confidence_rank.get(confidence, 0)
+        if rank > confidence_rank.get(best_level, -1):
             best_level = confidence
-        deadline = parse_iso(event.get("when_start"))
+        # 只有地点、没有时间的消息：地点照留，时间不能写；事项（what）非空时保留进摘要
+        # （LC-03 口径A：模糊时间收进来记事项，不进倒计时）。
+        place_only = rank < confidence_rank["medium"]
+        deadline = None if place_only else parse_iso(event.get("when_start"))
         if isinstance(deadline, dt.datetime):
             deadlines.append(deadline)
         what = str(event.get("what") or "").strip()

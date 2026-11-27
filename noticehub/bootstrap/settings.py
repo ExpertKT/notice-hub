@@ -137,6 +137,8 @@ def build_settings(
         llm_backend=env_value(source, "LLM_BACKEND", "auto").strip().lower() or "auto",
         codebuddy_cli=env_value(source, "CODEBUDDY_CLI").strip(),
         llm_enabled=parse_bool(env_value(source, "LLM", "1"), True),
+        llm_events_enabled=parse_bool(env_value(source, "LLM_EVENTS", "1"), True),
+        llm_events_repair_enabled=parse_bool(env_value(source, "LLM_EVENTS_REPAIR", "1"), True),
         include_raw=parse_bool(env_value(source, "INCLUDE_RAW", "0"), False),
         llm_max_retries=max(0, parse_int(env_value(source, "LLM_MAX_RETRIES", "2"), 2)),
         llm_retry_backoff=max(

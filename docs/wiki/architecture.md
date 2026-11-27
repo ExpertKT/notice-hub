@@ -25,18 +25,17 @@ noticehub/
   domain/                  纯逻辑：时间、消息与事件模型、规则、资格判断（不碰 IO）
   application/             用例编排：收消息、附件、排期、任务、日历、订阅
   ports/                   接口定义：时钟、通知器（domain/application 只依赖它）
-  infrastructure/          实现：SQLite 存储、时钟与通知的具体实现
+  infrastructure/sqlite/   SQLite 存储实现（同层还有时钟、通知的实现）
   adapters/qq/onebot.py    QQ 的 OneBot 协议适配
-  webapp.py                HTTP 服务与全部网页接口
-  routes.py                路由表
-  service.py               一轮 tick 的编排（收消息 → 判断 → 落库 → 推送 → 提醒）
-  store.py 等              兼容再导出层（实现已分居各层，保留旧导入名）
-  web_static/              页面模板、样式脚本、图标与 PWA 清单
-  push.py / receiver.py    推送通道、收消息入口
-  updater.py               自动更新
-  wechat_receiver.py       微信
-  dingtalk_receiver.py     钉钉
-  chaoxing_receiver.py     学习通
+  receivers/               收消息入口：OneBot 上报、微信、钉钉、学习通
+  ingest/                  归纳摘要、事件要素抽取
+  delivery/                一轮 tick 的编排（service.py）与推送通道（push.py）
+  web/                     HTTP 服务、路由表、设置接口、页面与静态文件
+  qq/                      NapCat 管理、QQ 消息与群处理、群分类建议
+  remote/                  托管切换、公网入口（Tailscale Funnel / Cloudflare 快速通道）
+  floatball/               浮球：极简页、Edge App 宿主、窗口样式与绘制
+  update/                  自动更新
+  platform/                配置读取、配置体检、时间工具
 tests/                     单元与浏览器测试
 tools/                     发布、构建与诊断脚本
 packaging/                 PyInstaller 打包配置和构建脚本
@@ -48,24 +47,24 @@ windows/                   Windows 计划任务和自启脚本
 docs/                      用户文档、产品截图与开发过程资料
 ```
 
-分层意图很简单：`domain` 不依赖任何外部东西，`application` 只编排，`infrastructure` 才碰磁盘和网络。所以核心判断逻辑可以在没有网络、没有数据库的情况下跑测试。顶层的 `store.py`、`timeutil.py` 这类薄壳是重写过程留下的兼容再导出，不是设计意图。
+分层意图很简单：`domain` 不依赖任何外部东西，`application` 只编排，`infrastructure` 才碰磁盘和网络。所以核心判断逻辑可以在没有网络、没有数据库的情况下跑测试。`noticehub/` 根目录现在只剩 `__init__.py`：重写期留下的 `store.py`、`timeutil.py` 这类兼容再导出薄壳已经清掉，实现都在各自子包里（`timeutil` 在 `noticehub/platform/timeutil.py`）。
 
 ## `noticehub/` 里的分层
 
 | 模块 | 职责 |
 | --- | --- |
-| `receiver.py` | 接收 NapCat 的 OneBot v11 HTTP 上报，落库 |
-| `store.py` | SQLite：消息、待办、去重、完整性检查与恢复 |
-| `summarizer.py` | 把一批消息归纳成待办、截止时间、推送文本；模型失败回退本地规则 |
-| `service.py` | 调度、合并窗口、补采、重试、生命周期 |
-| `push.py` | 推送通道与失败回退 |
-| `webapp.py` | 网页与 HTTP 接口：待办台、月历、收件箱、设置、更新 |
-| `napcat_admin.py` | NapCat 探测、安装、启停、写配置、登录二维码 |
-| `hosting.py` | 托管切换（关 QQ / 起 NapCat / 还原）与状态持久化 |
-| `config.py` / `bootstrap/settings.py` | 读 `.env` 与环境变量，新旧前缀兼容 |
-| `config_audit.py` | 把「实际生效的值 + 它从哪来」汇成表，设置页的「配置体检」用它 |
+| `noticehub/receivers/receiver.py` | 接收 NapCat 的 OneBot v11 HTTP 上报，落库 |
+| `noticehub/infrastructure/sqlite/store.py` | SQLite：消息、待办、去重、完整性检查与恢复 |
+| `noticehub/ingest/summarizer.py` | 把一批消息归纳成待办、截止时间、推送文本；候选筛选先看模型的 notice/suspect/noise 判定（判定以收件箱同一套为准），没有判定才退回规则；模型失败一律回退本地规则 |
+| `noticehub/delivery/service.py` | 调度、合并窗口、补采、重试、生命周期 |
+| `noticehub/delivery/push.py` | 推送通道与失败回退 |
+| `noticehub/web/webapp.py` | 网页与 HTTP 接口：待办台、月历、收件箱、设置、更新 |
+| `noticehub/qq/napcat_admin.py` | NapCat 探测、安装、启停、写配置、登录二维码 |
+| `noticehub/remote/hosting.py` | 托管切换（关 QQ / 起 NapCat / 还原）与状态持久化 |
+| `noticehub/platform/config.py` / `noticehub/bootstrap/settings.py` | 读 `.env` 与环境变量，新旧前缀兼容 |
+| `noticehub/platform/config_audit.py` | 把「实际生效的值 + 它从哪来」汇成表，设置页的「配置体检」用它 |
 
-网页相关的接口按功能拆过一轮：路由表、设置接口、更新接口各自独立，`webapp.py` 从 4403 行降到 3697 行，行为不变。
+网页相关的接口按功能拆过一轮：路由表（`noticehub/web/routes.py`）、设置接口（`noticehub/web/settings_api.py`）、更新接口各自独立成文件，`webapp.py` 只留分派、页面注入和还没搬走的 handler，行为不变。
 
 ## 进程与端口
 
@@ -101,7 +100,7 @@ docs/                      用户文档、产品截图与开发过程资料
 1. NapCat 把群消息 POST 到 `8765`。
 2. `receiver` 落库；不在 `NOTICEHUB_GROUPS` 白名单的群直接丢。
 3. `service` 按合并窗口把消息攒批，交给 `summarizer`。
-4. `summarizer` 产出待办（标题、截止时间、置信度），拿不准的先进「候选」。
+4. `summarizer` 产出待办（标题、截止时间、置信度），拿不准的先进「候选」。时间和地点先由规则从原文里抽，规则一条都没抽到时才用模型再读一遍（设置里可关，`NOTICEHUB_LLM_EVENTS`）；模型失败就按规则结果继续，不影响这一条出摘要。
 5. `push` 按通道发出去，失败走回退。
 6. `webapp` 的 `/api/tasks` 和 `/calendar.ics` 把结果给网页和手机。
 
@@ -119,14 +118,14 @@ Linux 只能检查和下载，安装要手动。macOS 暂未适配（安装脚�
 
 - 访问令牌换 HttpOnly 会话 Cookie，地址栏不留明文 token，也不写 localStorage。
 - 连续的失败鉴权会被限速；HTTP 请求 30 秒超时、并发连接上限 64。
-- NapCat 安装包解压前校验指纹，首次要人工确认一次实算值。
+- NapCat 安装包解压前校验指纹，首次要人工确认一次实算值。随包携带的 `vendor\NapCat.Shell.zip` 走同一条校验链，内置身份不豁免任何一步。
 - 日志与「配置体检」都不回显 token、key、Cookie 原文。
 
 改代码的规矩见仓库根的 `AGENTS.md`；改动要落进 [更新日志](changelog.md)。
 
 ## 历史架构地图（beta.12 基线）
 
-以下保留原盘点的基线、事实与建议，不作为当前实现的验收结论。
+以下保留原盘点的基线、事实与建议，不作为当前实现的验收结论。**这一整段里的文件名与行号都是 beta.12 基线的，不是当前行号**；要核现在的落点用这四个坐标：`_authorized` 在 `noticehub/web/webapp.py:1884`，`_confirmed_host_action` 在 `noticehub/web/webapp.py:1985`，`PAGE_HTML` 在 `noticehub/web/webapp.py:1309`，自动整理规则关闭后的回执判定（「未开启 / 已关闭」）在 `noticehub/web/webapp.py:1828`。
 
 # 架构地图（beta.12 基线）
 
@@ -134,6 +133,8 @@ Linux 只能检查和下载，安装要手动。macOS 暂未适配（安装脚�
 
 盘点方式：只读读代码 + 路由分派语句逐条抽取，未运行、未改任何代码。
 基线：`qq_live_digest/webapp.py` **3606 行**（2026-10-28 复核；路由与 settings/updates 域已拆到 `routes.py` / `settings_api.py` / `updates_api.py`），包内 Python 合计 **1,048,161 字节 / 40 个模块**，前端 `page.html` 2611 行 + 4 个拆出脚本 1512 行。
+
+当前实测对照（2026-11-25 按工作区算）：`noticehub/web/webapp.py` **5118 行**，`page.html` **5738 行**，`noticehub/web/web_static/js/` 下 **6 个脚本合计 3913 行**，`noticehub/` 下 **94 个 py 模块**；路由 `GET_ROUTES` 62 条 + `POST_ROUTES` 42 条，另有 GET / POST 前后缀表各 1 条（`noticehub/web/routes.py:13` / `:78` / `:125` / `:129`）。
 
 ## 0. 一句话结论
 
@@ -209,7 +210,7 @@ POST：`/api/onboarding/accept`、`/api/pair/start`
 | GET | `/api/napcat/doctor` | T | NapCat 诊断结论 | `doctor` |
 | GET | `/api/napcat/groups` | T | 读 QQ 群列表 | `_napcat("get_group_list")` |
 | GET | `/api/napcat/qrcode` | T | 登录二维码 PNG | `napcat_admin` |
-| POST | `/api/napcat/install` | T | 下载安装 NapCat | `napcat_admin` |
+| POST | `/api/napcat/install` | T | 安装 NapCat（优先用随包安装包，不联网；2026-11-25 按现状更新，本表其余行仍为 beta.12 基线） | `napcat_admin` |
 | POST | `/api/napcat/launch` | T | 启动引擎 | `napcat_admin` |
 | POST | `/api/napcat/restart` | T | 重启引擎（停旧起新） | `napcat_admin` |
 | POST | `/api/napcat/autosetup` | T | 一键接入（装 + 启 + 等登录） | `napcat_admin` |
@@ -251,7 +252,7 @@ POST：`/api/onboarding/accept`、`/api/pair/start`
 |---|---|---|---|---|
 | GET | `/api/settings` | T | 设置页全量状态（推送、LLM、平台、统计） | `_push_setting_state` / `_llm_setting_state` |
 | POST | `/api/settings` | T | 保存设置（295 行，全文件最长的单个分支） | `settings` + `store` |
-| POST | `/api/settings/test-llm` | T | 试连 LLM | `llm_json` / provider |
+| POST | `/api/settings/test-llm` | T | 试连 LLM | `attachments.chat_completion` |
 | POST | `/api/settings/test-push` | T | 发一条测试推送 | `push` |
 | GET | `/api/backup` | T | 下载 SQLite 数据库 | `store` |
 
@@ -266,7 +267,7 @@ POST：`/api/onboarding/accept`、`/api/pair/start`
 | POST | `/api/lab/rules` | T | 存规则 | `lab.save_rules` → `rules.py` |
 | POST | `/api/lab/rules/test` | T | 试跑一条消息 | `lab.test_rules` → `rules.py` |
 
-> `lab.py` 是唯一门面：路由只依赖它，它用 `importlib` 惰性 import 真实模块，任何异常收成 `{"ok": false}`。检索与抽日程没有开关；`rules` 三个入口单独判 `Settings.lab_rules`（`config.py:387`，默认 `True`），关掉回 403「自动整理规则已关闭」（`webapp.py:1828` 的「未开启 / 已关闭」判定）。待回清单（`replies.py` 与 `/api/lab/replies*`）在 1.1.0 整条删除。
+> `lab.py` 是唯一门面：路由只依赖它，它用 `importlib` 惰性 import 真实模块，任何异常收成 `{"ok": false}`。检索与抽日程没有开关；`rules` 三个入口单独判 `Settings.lab_rules`（`noticehub/platform/config.py:389`，默认 `True`），关掉回 403「自动整理规则已关闭」（`noticehub/web/webapp.py:1828` 的「未开启 / 已关闭」判定）。待回清单（`replies.py` 与 `/api/lab/replies*`）在 1.1.0 整条删除。
 
 ### 1.6 系统 / 静态 / 页面
 
@@ -346,7 +347,7 @@ launcher.py ──> { floatball_host }
 | `receiver.py` | OneBot v11 事件接收（NapCat 等兜底方案） | `service`, `catchup` |
 | `catchup.py` | NapCat/OneBot 历史消息补采 | `service`（可选） |
 | `bot.py` | 官方 QQ 机器人常驻客户端（qq-botpy + GROUP_MESSAGE_CREATE 补丁） | `service` |
-| `attachments.py` | 群文件/群图下载、解析、AI 摘要，再当普通消息进摘要流水线（46 KB） | `receiver`, `catchup`, `service`, `webapp` |
+| `attachments.py` | 群文件/群图下载、解析、AI 摘要，再当普通消息进摘要流水线（46 KB）；内含 `chat_completion()`——带重试与错误分类的模型调用入口，事件要素抽取与设置页试连也走它 | `receiver`, `catchup`, `service`, `webapp`, `event_extract`, `settings_api` |
 | `wechat_receiver.py` | 微信本地库只读读取器（WeChat 4.1.x / SQLCipher v4，58 KB） | `service`, `webapp` |
 | `dingtalk_receiver.py` | 钉钉 V3 本地库只读读取器 | `wechat_receiver`, `service`, `webapp` |
 | `chaoxing_receiver.py` | 学习通只读客户端与响应探测 | `service`, `webapp`, `messages` |
@@ -362,7 +363,7 @@ launcher.py ──> { floatball_host }
 | `push.py` | 推送通道：QQ 机器人私聊优先、HTTP 兜底，全部写 `deliveries` 去重 | `service`, `webapp` |
 | `inbox.py` | 消息三分类（通知/疑似/噪声）与转待办 | `webapp`（可选） |
 | `group_suggest.py` | 用 LLM 建议订阅哪些群，失败退启发式 | `inbox`, `webapp`（可选） |
-| `event_extract.py` | 事件结构化提取（常开，无开关） | 仅 `lab` 动态加载 |
+| `event_extract.py` | 事件结构化提取（规则先抽，抽不到才问模型；设置页可关） | `service`、`lab`（2026-11-25 按现状更新，本表其余行仍为 beta.12 基线） |
 | `rules.py` | 规则引擎纯函数内核（默认开，设置页「自动整理规则」卡可关） | 仅 `lab` 动态加载 |
 | `search.py` | 群消息全文检索（常开，无开关） | 仅 `lab` 动态加载 |
 | `announce.py` | 公告通道 fetch/parse/active，绝不抛异常 | `updater`, `webapp` |
@@ -370,7 +371,7 @@ launcher.py ──> { floatball_host }
 | `doctor.py` | 一键诊断包（`python main.py doctor --bundle`） | `main.py`, `webapp` |
 | `selfcheck.py` | 自检面板的纯函数判定 | `webapp` |
 | `llm_json.py` | LLM 返回 JSON 的容错解析（0.9 KB） | `inbox`, `group_suggest` |
-| `retry.py` | 外部调用重试：只重试可恢复错误 | `attachments`, `summarizer` |
+| `retry.py` | 外部调用重试：只重试可恢复错误（HTTP 状态码先于 OSError 判定，401 不当网络抖动） | `attachments`, `summarizer`, `qq_digest` |
 | `ttl_cache.py` | 进程内 TTL 缓存 | `host_actions`, `wechat_receiver` |
 
 ### 2.3 存储 / 基础
@@ -407,7 +408,7 @@ launcher.py ──> { floatball_host }
 1. **`webapp.py` 是「路由 + 服务 + 模板」三合一**。`_Handler` 只占一小半，其余约 200 个模块级函数在做本属 service 层的活（更新检查、局域网探测、防火墙状态机、首启状态机、推送/LLM 设置解析）。`POST /api/settings` 单个分支 295 行。
 2. **`service.py → webapp.TaskWebServer` 的反向依赖**：调度器为了起 HTTP 线程而依赖 HTTP 模块（`service.py:26`），页面层与调度层没有分界。
 3. **四个平台各写一套 `status`/`groups`/`scan`**：`webapp.py:3310-3405` 是钉钉/微信/学习通三段近乎同构的 handler，前端也是三张独立卡片（`settings.js:297/316/332`）。加第五个平台要动 4 处（route、payload、js 卡片、文案常量）。
-4. **浮球只剩一份实现**：`floatball_page`（网页）+ `floatball_host`（Edge App 宿主）。tkinter 版 `floatball_window.py` 已删除（它当年的发版后门、DPI 错位、定时器叠加都是审查点名的问题）；`launcher.py:37` 现在是 `FLOATBALL_ENABLED = True`。
+4. **浮球只剩一份实现**：`floatball_page`（网页）+ `floatball_host`（Edge App 宿主）。tkinter 版 `floatball_window.py` 已删除（它当年的发版后门、DPI 错位、定时器叠加都是审查点名的问题）。浮球现在默认关闭，由 `.env` 的 `NOTICEHUB_FLOATBALL_ENABLED` 控制（`noticehub/platform/config.py:385` 的 `floatball_enabled: bool = False`），`packaging/launcher.py:37-38` 就是这条默认，看门狗每 2 秒比一次 `.env` 的 mtime（`packaging/launcher.py:1620` 起的 `_sync_floatball_setting`）。
 5. **`wechat_receiver → dingtalk_receiver`**：语义上是「复用本地库读取实现」，但耦合写成平台依赖；两个接收器各自 32 KB / 58 KB，共享部分没有独立模块。
 6. **更新清单的「生产端」与「消费端」路径脱节（已实测 404，见 §1.7）**：`update_sources.manifest_url()` 一直拼仓库根，发布实际写到 `release/`，`beta.11` 及更早因此从未拉到过 Gitee 清单。双路径兜底已在工作区落地（`MANIFEST_PATHS`）；缺的是发布流程里的自动校验——否则下次挪文件同样静默复发。这是典型的「接口边界没人守」。
 
@@ -457,7 +458,7 @@ masthead                 页头（通道徽章注入点）
 ### 3.3 视觉引导改进建议（按性价比排序）
 
 1. **接入状态收口到一张卡**（成本中 / 收益最大；建议实施版本：beta.13）。现在同一个「接好了没」散在 6 处：`#status`（登录）、`#napcat-engine`（文件在不在）、`#qrbox`（二维码）、`#journey-steps`（还差几步）、`#rail-health-list`（自检行）、wizard 的平台勾选。右栏 `#connect` 应变成「一台设备一行」的总状态卡：QQ / 微信 / 钉钉 / 学习通 各一行 + 一个状态点 + 一个「去处理」；`#rail-health` 退回成诊断细节（折叠）。
-2. **按钮从 7 个收到 1 主 1 次**（成本小 / 收益大；建议实施版本：beta.13）。`#connect` 现在同屏有：自动下载并安装、保存并重载、一键接入、启动并登录、刷新二维码、重启引擎、启动 NapCat 并获取二维码。建议按状态只露一个主按钮（未装→安装；装了没启→启动并登录；等扫码→刷新二维码；在线→无），其余进 `<details>`。现在「一键接入」和「启动并登录」对用户不可区分，`title` 里才解释。
+2. **按钮从 7 个收到 1 主 1 次**（成本小 / 收益大；建议实施版本：beta.13）。`#connect` 现在同屏有：自动下载并安装、保存并重载、一键接入、启动并登录、刷新二维码、重启引擎、启动 NapCat 并获取二维码。建议按状态只露一个主按钮（未装→安装；装了没启→启动并登录；等扫码→刷新二维码；在线→无），其余进 `<details>`。现在「一键接入」和「启动并登录」对用户不可区分，`title` 里才解释。（2026-11-25 补：#install-napcat「自动下载并安装 NapCat」后来并入 #auto-setup「一键接入」，现在接入区只有 6 个按钮。）
 3. **文案去重**（成本极小 / 收益立竿见影；建议实施版本：beta.13）。`page.html:702` 的 `login-note` 与 `703` 的「账号与设备说明」几乎逐句重复（独立资料目录 / 不改动日常 QQ / 同一 QQ 号不能两处登录 / 建议小号）。留一处。
 4. **移动端把「接入/自检」移出首屏**（成本中 / 收益大）。390px 下 `.side-rail` 折到主列之后，用户要先滚过待办+日历才看到接入卡；而接入是首启必做的事。建议窄屏下 `#connect` 提到 tab 之后、日历之前，`#rail-health` 移进设置页。
 5. **平台条（pill）直达**（成本中 / 收益中）。设置页四张平台卡埋在 tab-settings 深处，用户不知道微信/钉钉/学习通在哪配。顶部加一条平台状态条（灰=未配 / 绿=已连），点击直达对应卡。
@@ -502,8 +503,8 @@ masthead                 页头（通道徽章注入点）
 ## 附：盘点时顺带发现（不在本单范围，仅记录）
 
 - **免鉴权信息面**：`/api/onboarding/status` 与 `/api/community/counts` 在局域网内无需 token 即可读（首启向导需要，属有意设计；但 `onboarding/status` 会暴露「这台机器装到哪一步」，可考虑只在本机回环放行）。
-- **浮球只在 Windows 上验证过**：`launcher.py:37` 现在是 `FLOATBALL_ENABLED = True`，宿主靠 Edge `--app` 开 `/floatball`。打包产物里是 Python 3.14，起 Edge 时 Chromium 的 AppContainer 层在这个环境下建不出渲染进程（窗口在、页面空白），所以 `floatball_host.start()` 固定带 `--disable-features=RendererAppContainer`；Linux / macOS 上没有对应实现，`/floatball` 路由仍对外服务。
-- **摘要辅助只剩一个开关**：检索与抽日程常开，`rules` 默认开（`config.py:387` 的 `lab_rules = True`，`NOTICEHUB_LAB_RULES` 默认 `1`），设置里只留「提醒与订阅 → 自动整理规则」卡顶部那一个开关；界面上不再出现「实验室」这个词。
+- **浮球只在 Windows 上验证过**：浮球默认关闭（`noticehub/platform/config.py:385` 的 `floatball_enabled = False`，`.env` 的 `NOTICEHUB_FLOATBALL_ENABLED` 可开，见 `packaging/launcher.py:37-38`），宿主靠 Edge `--app` 开 `/floatball`。打包产物里是 Python 3.14，起 Edge 时 Chromium 的 AppContainer 层在这个环境下建不出渲染进程（窗口在、页面空白），所以 `floatball_host.start()` 固定带 `--disable-features=RendererAppContainer`；Linux / macOS 上没有对应实现，`/floatball` 路由仍对外服务。
+- **摘要辅助只剩一个开关**：检索与抽日程常开，`rules` 默认开（`noticehub/platform/config.py:389` 的 `lab_rules = True`，`NOTICEHUB_LAB_RULES` 默认 `1`），设置里只留「提醒与订阅 → 自动整理规则」卡顶部那一个开关；界面上不再出现「实验室」这个词。
 
 
 ## 九、开发与验收

@@ -6,10 +6,12 @@
 
 from __future__ import annotations
 
+import io
 import json
 import sys
 import tempfile
 import unittest
+import urllib.error
 import zipfile
 from pathlib import Path
 from unittest import mock
@@ -625,6 +627,63 @@ class ConfigTest(unittest.TestCase):
 
 
 class AiPayloadTest(unittest.TestCase):
+    SCHEMA = {"type": "json_schema", "json_schema": {"name": "t", "strict": True, "schema": {"type": "object"}}}
+
+    def _http_error(self, code, body=b'{"error":"x"}') -> urllib.error.HTTPError:
+        return urllib.error.HTTPError("http://llm", code, "stub", None, io.BytesIO(body))
+
+    def test_schema_400_retries_once_without_response_format(self) -> None:
+        """不认 json_schema 的后端会被摘字段重发一次，用户仍然能拿到正文。"""
+        seen: list[bool] = []
+        reply = mock.MagicMock()
+        reply.__enter__.return_value = reply
+        reply.read.return_value = b'{"choices":[{"message":{"content":"ok"}}]}'
+
+        def fake_urlopen(request, timeout=0):
+            body = json.loads(request.data.decode("utf-8"))
+            seen.append("response_format" in body)
+            if "response_format" in body:
+                raise self._http_error(400)
+            return reply
+
+        settings = Settings(dashscope_api_key="key")
+        with mock.patch.object(att.urllib.request, "urlopen", side_effect=fake_urlopen):
+            result = att.chat_completion(settings, [user_turn()], response_format=self.SCHEMA)
+
+        self.assertEqual("ok", result)
+        self.assertEqual([True, False], seen, "第二次请求体里不能再有 response_format")
+
+    def test_schema_401_is_not_retried_without_response_format(self) -> None:
+        """401 是钥匙问题，不是「不认这个参数」，不许靠摘字段掩盖。"""
+        calls: list[dict] = []
+
+        def fake_urlopen(request, timeout=0):
+            calls.append(json.loads(request.data.decode("utf-8")))
+            raise self._http_error(401, b'{"error":"unauthorized"}')
+
+        settings = Settings(dashscope_api_key="key")
+        with mock.patch.object(att.urllib.request, "urlopen", side_effect=fake_urlopen):
+            with self.assertRaises(att.AttachmentError):
+                att.chat_completion(settings, [user_turn()], response_format=self.SCHEMA)
+
+        self.assertEqual(1, len(calls), "401 只能发一次请求")
+
+    def test_400_without_schema_still_sends_a_single_request(self) -> None:
+        """不带 response_format 的调用（测试连接、视觉、文档）行为不变：400 就发一次。"""
+        calls: list[dict] = []
+
+        def fake_urlopen(request, timeout=0):
+            calls.append(json.loads(request.data.decode("utf-8")))
+            raise self._http_error(400)
+
+        settings = Settings(dashscope_api_key="key")
+        with mock.patch.object(att.urllib.request, "urlopen", side_effect=fake_urlopen):
+            with self.assertRaises(att.AttachmentError):
+                att.chat_completion(settings, [user_turn()])
+
+        self.assertEqual(1, len(calls))
+        self.assertNotIn("response_format", calls[0])
+
     def test_qwen3_vision_disables_thinking(self) -> None:
         captured: dict = {}
 
@@ -642,6 +701,136 @@ class AiPayloadTest(unittest.TestCase):
 
         self.assertEqual("ok", result)
         self.assertFalse(captured["payload"]["enable_thinking"])
+
+    def test_other_models_also_ask_for_no_reasoning(self) -> None:
+        """非 qwen3 的名字也要带 reasoning_effort，否则推理模型 content 会是空串。"""
+        captured: dict = {}
+
+        reply = mock.MagicMock()
+        reply.__enter__.return_value = reply
+        reply.read.return_value = b'{"choices":[{"message":{"content":"ok"}}]}'
+
+        def fake_urlopen(request, timeout=0):
+            captured["payload"] = json.loads(request.data.decode("utf-8"))
+            return reply
+
+        settings = Settings(dashscope_api_key="key")
+        with mock.patch.object(att.urllib.request, "urlopen", side_effect=fake_urlopen):
+            result = att.chat_completion(settings, [user_turn()], model="gpt-4o-mini")
+
+        self.assertEqual("ok", result)
+        self.assertEqual("none", captured["payload"]["reasoning_effort"])
+        self.assertNotIn("enable_thinking", captured["payload"])
+
+    def test_missing_key_sends_no_authorization_header(self) -> None:
+        """本机 Ollama 不需要 key：没有 key 也要照发，只是不带 Authorization。"""
+        captured: dict = {}
+
+        reply = mock.MagicMock()
+        reply.__enter__.return_value = reply
+        reply.read.return_value = b'{"choices":[{"message":{"content":"ok"}}]}'
+
+        def fake_urlopen(request, timeout=0):
+            captured["headers"] = {key.lower(): value for key, value in request.headers.items()}
+            return reply
+
+        settings = Settings(dashscope_api_key="")
+        with mock.patch.object(att.urllib.request, "urlopen", side_effect=fake_urlopen):
+            result = att.chat_completion(settings, [user_turn()], model="qwen3.5:9b")
+
+        self.assertEqual("ok", result)
+        self.assertNotIn("authorization", captured["headers"])
+
+    def test_thinking_fallback_reads_reasoning_content(self) -> None:
+        """推理模型把正文写在 thinking 里时，开了兜底就要取到，不开就仍是空串。"""
+
+        def fake_urlopen(request, timeout=0):
+            reply = mock.MagicMock()
+            reply.__enter__.return_value = reply
+            reply.read.return_value = json.dumps(
+                {"choices": [{"message": {"content": "", "thinking": "已连通"}}]}
+            ).encode("utf-8")
+            return reply
+
+        settings = Settings(dashscope_api_key="key")
+        with mock.patch.object(att.urllib.request, "urlopen", side_effect=fake_urlopen):
+            self.assertEqual(
+                "已连通", att.chat_completion(settings, [user_turn()], thinking_fallback=True)
+            )
+            self.assertEqual("", att.chat_completion(settings, [user_turn()]))
+
+    def test_max_tokens_none_omits_the_field(self) -> None:
+        captured: dict = {}
+
+        reply = mock.MagicMock()
+        reply.__enter__.return_value = reply
+        reply.read.return_value = b'{"choices":[{"message":{"content":"ok"}}]}'
+
+        def fake_urlopen(request, timeout=0):
+            captured["payload"] = json.loads(request.data.decode("utf-8"))
+            return reply
+
+        settings = Settings(dashscope_api_key="key")
+        with mock.patch.object(att.urllib.request, "urlopen", side_effect=fake_urlopen):
+            att.chat_completion(settings, [user_turn()], max_tokens=None)
+
+        self.assertNotIn("max_tokens", captured["payload"])
+
+    def test_min_timeout_zero_keeps_the_callers_timeout(self) -> None:
+        """调用方自己管超时时不能被 15 秒下限抬走，默认仍按下限兜底。"""
+        timeouts: list[int] = []
+
+        def fake_urlopen(request, timeout=0):
+            timeouts.append(timeout)
+            reply = mock.MagicMock()
+            reply.__enter__.return_value = reply
+            reply.read.return_value = b'{"choices":[{"message":{"content":"ok"}}]}'
+            return reply
+
+        settings = Settings(dashscope_api_key="key")
+        with mock.patch.object(att.urllib.request, "urlopen", side_effect=fake_urlopen):
+            att.chat_completion(settings, [user_turn()], timeout=7, min_timeout=0)
+            att.chat_completion(settings, [user_turn()], timeout=7)
+
+        self.assertEqual([7, 15], timeouts)
+
+    def test_document_summary_falls_back_to_thinking(self) -> None:
+        """本机推理模型把摘要写在 thinking 里时，文档摘要不能变成空串。"""
+
+        def fake_urlopen(request, timeout=0):
+            reply = mock.MagicMock()
+            reply.__enter__.return_value = reply
+            reply.read.return_value = json.dumps(
+                {
+                    "choices": [
+                        {"message": {"content": "", "thinking": '{"summary": "文件要点：下周三交"}'}}
+                    ]
+                }
+            ).encode("utf-8")
+            return reply
+
+        settings = Settings(dashscope_api_key="key")
+        with mock.patch.object(att.urllib.request, "urlopen", side_effect=fake_urlopen):
+            got = att.summarize_document("正文……", settings, "通知.pdf")
+
+        self.assertIn("文件要点：下周三交", got)
+
+    def test_image_text_falls_back_to_thinking(self) -> None:
+        """视觉模型同理：content 空、正文在 thinking 里，也要取到文字。"""
+
+        def fake_urlopen(request, timeout=0):
+            reply = mock.MagicMock()
+            reply.__enter__.return_value = reply
+            reply.read.return_value = json.dumps(
+                {"choices": [{"message": {"content": "", "thinking": "周五交表"}}]}
+            ).encode("utf-8")
+            return reply
+
+        settings = Settings(dashscope_api_key="key")
+        with mock.patch.object(att.urllib.request, "urlopen", side_effect=fake_urlopen):
+            got = att.image_bytes_text(b"\x89PNG\r\n\x1a\n", ".png", settings)
+
+        self.assertEqual("周五交表", got)
 
 
 def user_turn() -> dict:

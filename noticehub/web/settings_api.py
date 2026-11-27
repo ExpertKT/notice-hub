@@ -154,11 +154,31 @@ def _llm_setting_state(settings: Settings) -> dict[str, Any]:
         "key_set": bool(key),
         "key_masked": _mask_push_secret(key) if key else "",
         "timeout": int(settings.llm_timeout or 60),
+        "events_enabled": bool(getattr(settings, "llm_events_enabled", True)),
+        "events_repair_enabled": bool(getattr(settings, "llm_events_repair_enabled", True)),
     }
 
 
 def _llm_setting_updates(payload: dict[str, Any], settings: Settings) -> tuple[dict[str, str], dict[str, Any]]:
     """校验设置页提交的 AI 接入配置，返回 (.env 更新, 写回内存的字段)。"""
+    if "llm_events_enabled" in payload and set(payload) == {"llm_events_enabled"}:
+        # 单独一个开关：不牵动服务商与密钥，勾一下就存。
+        events_enabled = payload["llm_events_enabled"]
+        if type(events_enabled) is not bool:
+            raise ValueError("llm_events_enabled 必须是布尔值")
+        return (
+            {"NOTICEHUB_LLM_EVENTS": "1" if events_enabled else "0"},
+            {"llm_events_enabled": events_enabled},
+        )
+    if "llm_events_repair_enabled" in payload and set(payload) == {"llm_events_repair_enabled"}:
+        # 同上：只管「事件条目自动修复」这一个开关，不牵动服务商与密钥。
+        repair_enabled = payload["llm_events_repair_enabled"]
+        if type(repair_enabled) is not bool:
+            raise ValueError("llm_events_repair_enabled 必须是布尔值")
+        return (
+            {"NOTICEHUB_LLM_EVENTS_REPAIR": "1" if repair_enabled else "0"},
+            {"llm_events_repair_enabled": repair_enabled},
+        )
     provider_id = str(payload.get("llm_provider") or "").strip()
     provider = _webapp_module()._llm_provider(provider_id)
     if provider is None:
@@ -230,7 +250,11 @@ class SettingsPostMixin:
                 [{"role": "user", "content": "只回复三个字：已连通"}],
                 model=model,
                 timeout=min(30, max(10, int(settings.llm_timeout or 60))),
-                max_tokens=16,
+                # 16 个 token 不够推理模型走完思考，content 会回空串（见
+                # attachments.chat_completion 顶部注释），用户看到的就是「回了「」」。
+                max_tokens=256,
+                # 推理模型有时把正文写在 thinking 里、content 回空串，与其它调用点一致取兜底。
+                thinking_fallback=True,
             )
         except Exception as error:  # noqa: BLE001 - 任何失败都原样翻译给页面
             self._json(200, {
@@ -240,10 +264,20 @@ class SettingsPostMixin:
                 "endpoint": str(settings.dashscope_endpoint or ""),
             })
             return
+        reply_text = " ".join(str(reply or "").split())[:120]
+        if not reply_text:
+            # 连上了但没吐正文：这不算成功，否则页面只显示「回了「」」，等于报假成功。
+            self._json(200, {
+                "ok": False,
+                "error": "模型连上了但没回内容：换个模型，或者把超时调大再试一次。",
+                "model": model,
+                "endpoint": str(settings.dashscope_endpoint or ""),
+            })
+            return
         self._json(200, {
             "ok": True,
             "model": model,
-            "reply": " ".join(str(reply or "").split())[:120],
+            "reply": reply_text,
             "seconds": round((dt.datetime.now() - started).total_seconds(), 1),
         })
         return
@@ -278,7 +312,7 @@ class SettingsPostMixin:
         catchup_keys = {key for key in ("catchup_enabled", "catchup_hours") if key in payload}
         host_keys = {"quit_qq", "restore_qq", "quit_restore_qq", "auto_on_start", "autostart", "floatball_enabled"}.intersection(payload)
         push_keys = set(_PUSH_SETTING_ENV_KEYS).intersection(payload)
-        llm_keys = {"llm_provider", "llm_api_key", "llm_model", "llm_endpoint"}.intersection(payload)
+        llm_keys = {"llm_provider", "llm_api_key", "llm_model", "llm_endpoint", "llm_events_enabled", "llm_events_repair_enabled"}.intersection(payload)
         chaoxing_keys = {"chaoxing_enabled", "chaoxing_cookie", "chaoxing_group_whitelist", "chaoxing_clear_cookie"}.intersection(payload)
         dingtalk_keys = {"dingtalk_enabled", "dingtalk_group_whitelist"}.intersection(payload)
         wechat_keys = {"wechat_enabled", "wechat_group_whitelist", "wechat_group_aliases", "wechat_scan_interval_seconds", "wechat_key", "wechat_dir"}.intersection(payload)

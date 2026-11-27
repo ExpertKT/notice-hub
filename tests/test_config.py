@@ -162,6 +162,26 @@ class ConfigTest(unittest.TestCase):
             "new",
         )
 
+    def test_llm_events_switch_comes_from_the_environment(self) -> None:
+        # 默认开；关掉只走规则。新名优先，旧名 QQ_DIGEST_* 仍兼容。
+        self.assertTrue(Settings.from_env(env={}).llm_events_enabled)
+        self.assertFalse(
+            Settings.from_env(env={"NOTICEHUB_LLM_EVENTS": "0"}).llm_events_enabled
+        )
+        self.assertFalse(
+            Settings.from_env(env={"QQ_DIGEST_LLM_EVENTS": "0"}).llm_events_enabled
+        )
+
+    def test_llm_events_repair_switch_comes_from_the_environment(self) -> None:
+        # 默认开；关掉就回到单发+丢弃。新名优先，旧名 QQ_DIGEST_* 仍兼容。
+        self.assertTrue(Settings.from_env(env={}).llm_events_repair_enabled)
+        self.assertFalse(
+            Settings.from_env(env={"NOTICEHUB_LLM_EVENTS_REPAIR": "0"}).llm_events_repair_enabled
+        )
+        self.assertFalse(
+            Settings.from_env(env={"QQ_DIGEST_LLM_EVENTS_REPAIR": "0"}).llm_events_repair_enabled
+        )
+
     def test_vision_active_requires_a_vision_capable_endpoint(self) -> None:
         # 只有端点自带视觉模型才算开了读图；默认模型挂在别的厂商上就是没开。
         self.assertTrue(Settings.from_env(env={"DASHSCOPE_API_KEY": "k"}).vision_active)

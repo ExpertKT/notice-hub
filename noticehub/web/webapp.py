@@ -2530,7 +2530,7 @@ class _Handler(SettingsPostMixin, BaseHTTPRequestHandler):
             _onboarding_set("blocked", action, message)
             return 200, {"ok": True, "state": "blocked", "blocked": True, "action": action, "message": message}
         running_messages = {
-            "install_napcat": "正在下载并安装 QQ 引擎",
+            "install_napcat": "正在装 QQ 引擎（用随程序附带的安装包）",
             "install_tailscale": "正在下载/安装 Tailscale",
             "open_funnel": "正在开通公网入口",
             "allow_firewall": "已把放行请求交给托盘",
@@ -2549,7 +2549,7 @@ class _Handler(SettingsPostMixin, BaseHTTPRequestHandler):
             }
         if action == "install_napcat":
             threading.Thread(target=_run_onboarding_napcat, args=(settings,), name="onboarding-napcat", daemon=True).start()
-            return 200, {"ok": True, "state": "running", "action": action, "message": "正在下载并安装 QQ 引擎，进度显示在页面上"}
+            return 200, {"ok": True, "state": "running", "action": action, "message": "正在装 QQ 引擎（用随程序附带的安装包），进度显示在页面上"}
         if action in {"install_tailscale", "open_funnel"}:
             started = _funnel_setup(settings.web_port).start()
             _onboarding_set("running", action, str(started.get("message") or "已开始下载/安装 Tailscale"))
@@ -4793,7 +4793,14 @@ class _BoundedThreadingHTTPServer(ThreadingHTTPServer):
 
 # /api/meta 里两类字段：数组原样给，文本缺省给空串。键名是前端契约，不能改。
 _META_ARRAY_KEYS = ("groups", "channels", "insights")
-_META_TEXT_KEYS = ("reminders", "started_at", "push_budget", "quiet_hours")
+_META_TEXT_KEYS = (
+    "reminders",
+    "started_at",
+    "push_budget",
+    "quiet_hours",
+    "verdict_error",
+    "events_error",
+)
 
 
 def _query_int(raw_path: str, name: str, *, fallback: int, lowest: int, highest: int) -> int:

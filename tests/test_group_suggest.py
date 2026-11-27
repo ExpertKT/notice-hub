@@ -55,6 +55,42 @@ class GroupSuggestTest(unittest.TestCase):
             result = suggest(settings, GROUPS)
         self.assertEqual(result["source"], "llm"); self.assertEqual(result["counts"]["course"], 1)
 
+    def test_local_model_request_carries_the_group_schema(self):
+        """本机/自建模型这次也要按 schema 输出：形状与 _llm 的解析、校验一致。"""
+        class Response:
+            def __enter__(self): return self
+            def __exit__(self, *args): pass
+            def read(self): return json.dumps({"choices": [{"message": {"content": json.dumps({"groups": [{"group_id":"1","category":"course","reason":"课程"},{"group_id":"2","category":"market","reason":"交易"}]})}}]}).encode()
+        settings = Settings(llm_enabled=True, llm_backend="openai", llm_timeout=1)
+        seen = {}
+        def fake(request, timeout):
+            body = json.loads(request.data)
+            if "messages" in body: seen["body"] = body
+            return Response()
+        with mock.patch("urllib.request.urlopen", fake):
+            result = suggest(settings, GROUPS)
+        self.assertEqual(result["source"], "llm")
+        schema = seen["body"]["response_format"]["json_schema"]
+        self.assertTrue(schema["strict"])
+        item = schema["schema"]["properties"]["groups"]["items"]
+        self.assertEqual({"group_id", "category", "reason"}, set(item["properties"]))
+        self.assertEqual(["course", "activity", "market", "chat", "other"], item["properties"]["category"]["enum"])
+        self.assertEqual(["group_id", "category", "reason"], item["required"])
+        self.assertEqual(["groups"], schema["schema"]["required"])
+
+    def test_prose_reply_falls_back_to_keywords(self):
+        """模型不认 schema、回散文时退关键词分类，绝不把异常抛给群列表调用方。"""
+        class Response:
+            def __enter__(self): return self
+            def __exit__(self, *args): pass
+            def read(self): return json.dumps({"choices": [{"message": {"content": "一个是课程群，一个是二手交易群。"}}]}).encode()
+        settings = Settings(llm_enabled=True, llm_backend="openai", llm_timeout=1)
+        with mock.patch("urllib.request.urlopen", return_value=Response()):
+            result = suggest(settings, GROUPS)
+        self.assertEqual(result["source"], "heuristic")
+        self.assertTrue(result["error"])
+        self.assertEqual(["course", "market"], [item["category"] for item in result["groups"]])
+
     def test_llm_ready_follows_enabled_switch_only(self):
         """两个入口只问总开关，后端是否需要 key 由调用结果说话，不在这里替用户判断。"""
         class Stub:

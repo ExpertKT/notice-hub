@@ -671,7 +671,8 @@ class DashboardMotionTest(unittest.TestCase):
             "--line:rgba(58,58,40,.16)",
             "--line-strong:rgba(58,58,40,.30)",
             "--teal:#5C6B44",
-            "--teal-soft:rgba(123,139,94,.14)",
+            # 洗色不再是写死的浅色实色：由 --teal 与纸面按 14% 混合派生，换强调色/切主题都跟着走。
+            "--teal-soft:color-mix(in srgb,var(--teal) 14%,var(--paper))",
             "--red-soft:#F7E4DC",
             "--amber-soft:#F6ECD2",
         ):
@@ -915,7 +916,8 @@ class DashboardThemeTest(unittest.TestCase):
             "--accent:#97A878",
             "--accent-strong:#A9BA8A",
             "--teal:#A9BA8A",
-            "--teal-soft:rgba(151,168,120,.16)",
+            # 洗色由 --teal 与纸面按 16% 混合派生（暗色比亮色重一档），不再写死浅色实色。
+            "--teal-soft:color-mix(in srgb,var(--teal) 16%,var(--paper))",
             "--red:#C97A62",
             "--red-soft:#3A2620",
             "--amber:#C9A55C",
@@ -934,11 +936,11 @@ class DashboardThemeTest(unittest.TestCase):
 
         self.assertLess(line_alpha("--line"), line_alpha("--line-strong"))
         # 实算背书：正文 / 次要文字 ≥4.5:1（含柔光抬亮后的最坏底色；
-        # --teal-soft 叠在 #23231B 上合成为 #38382A，按这个合成值算）。
+        # --teal-soft 现在是 color-mix(#A9BA8A 16%, #23231B)，合成值就是 #383B2D）。
         for surface in ("#23231B", "#2B2B21", "#242419"):
             self.assertGreaterEqual(self._contrast("#C3BCA4", surface), 4.5, surface)
             self.assertGreaterEqual(self._contrast("#EDE6D2", surface), 4.5, surface)
-        for chip in ("#38382A", "#3A2620", "#3A3320"):
+        for chip in ("#383B2D", "#3A2620", "#3A3320"):
             self.assertGreaterEqual(self._contrast("#C3BCA4", chip), 4.5, chip)
 
     def test_dark_glow_alpha_stays_below_the_ceiling(self) -> None:
@@ -1180,7 +1182,7 @@ class DashboardThemeTest(unittest.TestCase):
         render_start = PAGE_SOURCE.index("function render(data)")
         render_end = PAGE_SOURCE.index("function syncTasks()", render_start)
         renderer = PAGE_SOURCE[render_start:render_end]
-        self.assertRegex(renderer, r"var blocks = \[todayBlock,\s*calendarPanel,\s*overdueBlock")
+        self.assertRegex(renderer, r"var blocks = \[todayBlock,\s*calendarPanel,\s*weekBlock,\s*candidateBlock,\s*laterBlock,\s*overdueBlock,\s*doneBlock\]")
         self.assertIn("section('已过期', overdue, {className: 'overdue', collapsed: true})", renderer)
         # 版心：一条 --measure 管桌面；待办页签不再分「主列 + 侧栏」，月历跟在主视图下面。
         base_css = css.split("@media(max-width:1100px)", 1)[0]
@@ -1341,7 +1343,9 @@ class DashboardThemeTest(unittest.TestCase):
         # 有数据时仍然必须走上面那两条定高断言，不能被这个例外带跑。
         # 空态/暂停不再靠 CSS 增高兜底：CSS 里没有按状态写死的增高规则，定高全在 JS 里算。
         self.assertNotIn(".upcoming-carousel.is-empty", css)
-        self.assertIn("root.classList.toggle('is-empty', !group);", slide)
+        # is-empty 是个从来没有样式的死类名，已随空态那条 upcoming-more 一起删掉：
+        # 空态的高度由 syncUpcomingMinHeight 清锁负责，不再往 root 上挂状态类。
+        self.assertNotIn("is-empty", slide)
         # 换内容延后到 UPCOMING_SWITCH_MS；关动效时同帧直接落内容，不空等一个已不存在的过渡。
         self.assertIn("var UPCOMING_SWITCH_MS = 220;", PAGE_SOURCE)
         self.assertIn("if (!animate || motionIsPaused()) { paint(); refreshUpcomingRotation(); return; }", slide)
@@ -1606,6 +1610,13 @@ class DashboardThemeTest(unittest.TestCase):
         self.assertIn("setupRows.map(function(row){return row.name;}).join('、')", PAGE_SOURCE)
         self.assertIn("title:'还有 '+setupRows.length+' 项没配好'", PAGE_SOURCE)
         self.assertIn("暂不可用（开发中）", PAGE_SOURCE)
+        # 弹层标题不吃设置页那条小字眉标样式（.panel-heading h2 = --fs-3 13px，比正文还小）。
+        css = PAGE_HTML.rsplit("<style>", 1)[1].split("</style>", 1)[0]
+        overlay_title = _css_rule(css, ".platform-setup-card .panel-heading h2")
+        self.assertIn("font-size:var(--fs-5)", overlay_title)
+        self.assertIn("color:var(--ink)", overlay_title)
+        # 每一步都要有引导语；第 4 步自带长说明，那一行让位给它，不叠两段。
+        self.assertIn("if(intro){intro.hidden=step===4;intro.textContent=copy[1];}", PAGE_SOURCE)
 
     def test_dashboard_notices_and_layout_regressions(self) -> None:
         # 公告横幅已并进右上角悬浮通知：公告弹窗只让位给首装向导、升级引导页与欢迎框，不再等页头横幅。
@@ -2006,7 +2017,67 @@ class DashboardThemeTest(unittest.TestCase):
         self.assertIn("renderUpcomingSlide(animate === true)", PAGE_SOURCE)
         self.assertIn("applyUpcomingGroups(true)", PAGE_SOURCE)
         # 一件到期的都没有时卡片留在原地，否则整块连按钮一起消失，用户切不回「正在进行」
-        self.assertIn("最近没有到期的事项", PAGE_SOURCE)
+        self.assertIn("最近无到期的事项", PAGE_SOURCE)
+        self.assertNotIn("最近没有到期的事项", PAGE_SOURCE)
+
+    def test_upcoming_empty_state_keeps_the_card_without_a_second_line(self) -> None:
+        """空态只留标题与计数：不再补一条 upcoming-more 小字，也不挂没有样式的 is-empty。"""
+        start = PAGE_SOURCE.index("function renderUpcomingSlide(animate)")
+        end = PAGE_SOURCE.index("function renderUpcoming(data", start)
+        slide = PAGE_SOURCE[start:end]
+        empty_start = slide.index("if (!group) {")
+        # 空态分支缩进 4 空格，收在 "\n    }"；用 2 空格会把后面 now 模式那段一起圈进来。
+        empty_end = slide.index("\n    }", empty_start)
+        empty_branch = slide[empty_start:empty_end]
+        # 标题直说「无」，不是含糊的「最近到期的事项」。
+        self.assertIn("return '最近无到期的事项';", PAGE_SOURCE)
+        # 空态分支里不许再 append 任何 li：那条小字与标题重复，还把卡片撑高一行。
+        self.assertNotIn("appendChild", empty_branch)
+        self.assertNotIn("upcoming-more", empty_branch)
+        self.assertNotIn("is-empty", empty_branch)
+        # 但卡片必须留在原地、翻页按钮收起，否则用户切不回「正在进行」。
+        self.assertIn("document.getElementById('upcoming-prev').hidden = true;", empty_branch)
+        self.assertIn("document.getElementById('upcoming-next').hidden = true;", empty_branch)
+        self.assertIn("root.hidden = false;", empty_branch)
+        # 逾期件数仍由计数行承担，不能因为删了小字就丢掉这个事实。
+        self.assertIn("upcomingOverdueCount + ' 件已逾期'", PAGE_SOURCE)
+
+    def test_accent_wash_is_derived_from_teal_not_a_hardcoded_light_color(self) -> None:
+        """五档强调色只写 --teal；洗色由 CSS 派生，深浅主题各自合成，不再共用一个浅色实色。"""
+        css = self._current_stylesheet()
+        light = self._rule(css, ":root{")
+        dark = self._rule(css, "html[data-theme=dark]{")
+        for tokens, ratio in ((light, "14%"), (dark, "16%")):
+            self.assertIn("--teal-soft:color-mix(in srgb,var(--teal) %s,var(--paper))" % ratio, tokens)
+        # 基底必须是纸面：叠 transparent 会在深色纸面上合成出比纸更亮的浅块，hover 看着是一片白。
+        self.assertNotIn("--teal-soft:color-mix(in srgb,var(--teal) 14%,transparent)", css)
+        self.assertNotIn("--teal-soft:color-mix(in srgb,var(--teal) 16%,transparent)", css)
+        # 旧实现把浅色洗色写成实色（如 #E4E8DA），暗色下与 --ink 只有 1.00:1，hover 像文字消失。
+        self.assertNotIn("--teal-soft:#", css)
+        self.assertNotIn("--teal-soft:rgba(", css)
+        # JS 侧：预设与持久化都只带强调色本身，洗色不再由 JS 记一份。
+        self.assertNotIn("data-accent-soft", PAGE_SOURCE)
+        self.assertNotIn("setProperty('--teal-soft'", PAGE_SOURCE)
+        self.assertIn("document.documentElement.style.setProperty('--teal', accent);", PAGE_SOURCE)
+        self.assertIn("localStorage.setItem('nh_accent', JSON.stringify({a: accent}))", PAGE_SOURCE)
+        # 旧数据里的 {s} 字段读得到但不生效：只按 a 匹配预设，不碰洗色。
+        self.assertIn("if (saved && saved.a) {", PAGE_SOURCE)
+        # 实算背书：五档强调色 × 亮暗最坏纸面，正文与次要文字都要 ≥4.5:1。
+        def wash(accent: str, alpha: float, surface: str) -> str:
+            fg = [int(accent.lstrip("#")[i:i + 2], 16) for i in (0, 2, 4)]
+            bg = [int(surface.lstrip("#")[i:i + 2], 16) for i in (0, 2, 4)]
+            return "#%02X%02X%02X" % tuple(round(fg[i] * alpha + bg[i] * (1 - alpha)) for i in range(3))
+
+        for accent in ("#5C6B44", "#8B5E74", "#B0713F", "#5E7B8B", "#6E6A5E"):
+            # 洗色以 --paper 为基底合成，但会画在各种纸面上：暗色最坏面是抬亮后的卡片底
+            # --paper-raise，亮色最坏面是下沉底 --paper-sink。按这两个面算才是下限。
+            for alpha, surface, ink, dim in (
+                (0.16, "#2B2B21", "#EDE6D2", "#B9B29A"),
+                (0.14, "#EDE5D2", "#3A3A28", "#5A5744"),
+            ):
+                chip = wash(accent, alpha, surface)
+                self.assertGreaterEqual(self._contrast(ink, chip), 4.5, (accent, chip))
+                self.assertGreaterEqual(self._contrast(dim, chip), 4.5, (accent, chip))
 
     def test_calendar_shows_time_caps_three_events_and_opens_a_day_panel(self) -> None:
         css = self._current_stylesheet()
@@ -2154,7 +2225,7 @@ class DashboardThemeTest(unittest.TestCase):
         self.assertIn("mark.classList.add('is-spinning')", PAGE_SOURCE)
         self.assertIn("localStorage.removeItem('qq_digest_journey_hidden')", PAGE_SOURCE)
         self.assertIn('class="connect-hint"', PAGE_SOURCE)
-        self.assertIn('title="第一次用点这个：下载安装 NapCat、启动引擎并显示登录二维码"', PAGE_SOURCE)
+        self.assertIn('title="第一次用点这个：用随程序附带的安装包装好 NapCat、启动引擎并显示登录二维码"', PAGE_SOURCE)
         self.assertIn('title="只启动引擎并确认登录状态；不会退出电脑版 QQ"', PAGE_SOURCE)
         self.assertIn('title="二维码过期或看不清时重新获取一张"', PAGE_SOURCE)
         self.assertIn(".connect-hint,.star-note{margin:var(--space-2) 0 0;color:var(--faint);font-size:var(--fs-2)}", self._current_stylesheet())
@@ -2431,6 +2502,23 @@ class TaskApiTest(unittest.TestCase):
             patcher = mock.patch(target, return_value=value)
             patcher.start()
             self.addCleanup(patcher.stop)
+
+    def test_meta_surfaces_the_verdict_error_so_the_page_can_explain(self) -> None:
+        """模型没参与判定时，/api/meta 要把它说清；没有这串时给空串，前端不用改分支。"""
+        self.assertEqual(self._get("/api/meta", "secret")["verdict_error"], "")
+        # meta_provider 是 start() 时拷到 HTTPServer 上的，改 TaskWebServer 上那份不生效。
+        self.server.server.meta_provider = lambda: {"verdict_error": "HTTP Error 401: Unauthorized"}
+        meta = self._get("/api/meta", "secret")
+        self.assertEqual(meta["verdict_error"], "HTTP Error 401: Unauthorized")
+        self.assertIn("groups", meta)
+
+    def test_meta_surfaces_the_events_error_so_the_page_can_explain(self) -> None:
+        """模型抽事件没答成时，/api/meta 也要能读到原因，别把「模型没答」当「没有事件」。"""
+        self.assertEqual(self._get("/api/meta", "secret")["events_error"], "")
+        self.server.server.meta_provider = lambda: {"events_error": "模型抽事件失败：模型超时"}
+        meta = self._get("/api/meta", "secret")
+        self.assertEqual(meta["events_error"], "模型抽事件失败：模型超时")
+        self.assertIn("verdict_error", meta)
 
     def test_split_frontend_script_is_served_without_token(self) -> None:
         # 页面用 <script src="js/announce.js"> 取脚本，浏览器不会带 X-Token，所以这条路必须免鉴权；
@@ -5468,8 +5556,8 @@ class TaskApiTest(unittest.TestCase):
         self.assertIn("refreshUpdate(false);", PAGE_SOURCE)
         self.assertIn("pending", PAGE_SOURCE)
         self.assertIn('id="update-banner"', PAGE_SOURCE)
-        # 「点这里更新」要滚到更新卡片：它走全站通用 helper scrollTargetIntoView（矮目标 center：
-        # 卡片高约 452px，落点保持实测过的 208/231 档；超高目标才顶边对齐，判据在 helper 的 harness 用例里）。
+        # 「点这里更新」要滚到更新卡片：它走全站通用 helper scrollTargetIntoView（一律顶边对齐 +
+        # scroll-margin-top=页头底边+8，矮卡也一样；分宽度判据在 helper 的 harness 用例里）。
         banner_open = PAGE_SOURCE.split("open.addEventListener('click'", 1)[1].split("});", 1)[0]
         self.assertIn("showSettingsTab()", banner_open)
         self.assertIn("scrollTargetIntoView(card, 'smooth')", banner_open)
@@ -7813,6 +7901,142 @@ class TaskApiTest(unittest.TestCase):
         self.assertEqual(status, 400)
         self.assertEqual(env_path.read_text(encoding="utf-8"), "KEEP=yes\n")
 
+    def test_llm_events_enabled_round_trips_and_rejects_non_bool(self) -> None:
+        env_path = Path(self.tmp.name) / ".env"
+        env_path.write_text("KEEP=yes\n", encoding="utf-8")
+        self.server.settings.env_file = env_path
+        # 读接口必须带上这一项，默认打开
+        meta = self._get("/api/meta", "secret")
+        self.assertIs(meta["llm"]["events_enabled"], True)
+        # 关掉：真落盘 + 热生效 + 下一次读回来还是关的
+        off = self._post("/api/settings", {"llm_events_enabled": False})
+        self.assertTrue(off["ok"])
+        self.assertIs(off["llm"]["events_enabled"], False)
+        self.assertFalse(self.settings.llm_events_enabled)
+        text = env_path.read_text(encoding="utf-8")
+        self.assertIn("NOTICEHUB_LLM_EVENTS=0", text)
+        self.assertIn("KEEP=yes", text)
+        self.assertIs(self._get("/api/meta", "secret")["llm"]["events_enabled"], False)
+        # 再打开
+        on = self._post("/api/settings", {"llm_events_enabled": True})
+        self.assertTrue(on["ok"])
+        self.assertIs(on["llm"]["events_enabled"], True)
+        self.assertTrue(self.settings.llm_events_enabled)
+        self.assertIn("NOTICEHUB_LLM_EVENTS=1", env_path.read_text(encoding="utf-8"))
+        self.assertIs(self._get("/api/meta", "secret")["llm"]["events_enabled"], True)
+        # 这个开关不牵动服务商与密钥
+        self.assertEqual(on["llm"]["provider"], meta["llm"]["provider"])
+        self.assertEqual(on["llm"]["enabled"], meta["llm"]["enabled"])
+        # 非法值一律拒收，且不写坏 .env、不动其它 llm 设置
+        before = env_path.read_text(encoding="utf-8")
+        for bad in ("1", 1, 0, None, [], {}, "true"):
+            status, _headers, body = self._raw_request("/api/settings", "POST", {"llm_events_enabled": bad})
+            self.assertEqual(status, 400, bad)
+            self.assertFalse(json.loads(body.decode("utf-8"))["ok"], bad)
+        self.assertEqual(env_path.read_text(encoding="utf-8"), before)
+        self.assertTrue(self.settings.llm_events_enabled)
+        # 不能和推送设置混在同一请求里
+        status, _headers, _body = self._raw_request(
+            "/api/settings", "POST", {"llm_events_enabled": False, "webhook_urls": "https://ok.example/hook"}
+        )
+        self.assertEqual(status, 400)
+        self.assertEqual(env_path.read_text(encoding="utf-8"), before)
+
+    def test_llm_events_repair_toggle_round_trips_and_rejects_non_bool(self) -> None:
+        # 「事件条目自动修复」开关：默认开、关掉真落盘、热生效、读回来还是关的。
+        # 老键名 QQ_DIGEST_LLM_EVENTS_REPAIR 也在时，写新名要把它原地改名，不能留两行各说各话。
+        env_path = Path(self.tmp.name) / ".env"
+        env_path.write_text("KEEP=yes\nQQ_DIGEST_LLM_EVENTS_REPAIR=1\n", encoding="utf-8")
+        self.server.settings.env_file = env_path
+        meta = self._get("/api/meta", "secret")
+        self.assertIs(meta["llm"]["events_repair_enabled"], True)
+        off = self._post("/api/settings", {"llm_events_repair_enabled": False})
+        self.assertTrue(off["ok"])
+        self.assertIs(off["llm"]["events_repair_enabled"], False)
+        # 落盘 + 热生效：event_extract 读的就是这个字段
+        self.assertFalse(self.settings.llm_events_repair_enabled)
+        text = env_path.read_text(encoding="utf-8")
+        self.assertIn("NOTICEHUB_LLM_EVENTS_REPAIR=0", text)
+        self.assertNotIn("QQ_DIGEST_LLM_EVENTS_REPAIR", text)
+        self.assertIn("KEEP=yes", text)
+        self.assertIs(self._get("/api/meta", "secret")["llm"]["events_repair_enabled"], False)
+        on = self._post("/api/settings", {"llm_events_repair_enabled": True})
+        self.assertTrue(on["ok"])
+        self.assertIs(on["llm"]["events_repair_enabled"], True)
+        self.assertTrue(self.settings.llm_events_repair_enabled)
+        self.assertIn("NOTICEHUB_LLM_EVENTS_REPAIR=1", env_path.read_text(encoding="utf-8"))
+        # 这个开关不牵动服务商、密钥与另一个事件开关
+        self.assertEqual(on["llm"]["provider"], meta["llm"]["provider"])
+        self.assertEqual(on["llm"]["enabled"], meta["llm"]["enabled"])
+        self.assertEqual(on["llm"]["events_enabled"], meta["llm"]["events_enabled"])
+        # 非法值一律拒收，且不写坏 .env
+        before = env_path.read_text(encoding="utf-8")
+        for bad in ("1", 1, 0, None, [], {}, "true"):
+            status, _headers, body = self._raw_request(
+                "/api/settings", "POST", {"llm_events_repair_enabled": bad}
+            )
+            self.assertEqual(status, 400, bad)
+            self.assertFalse(json.loads(body.decode("utf-8"))["ok"], bad)
+        self.assertEqual(env_path.read_text(encoding="utf-8"), before)
+        self.assertTrue(self.settings.llm_events_repair_enabled)
+        # 不能和推送设置混在同一请求里
+        status, _headers, _body = self._raw_request(
+            "/api/settings", "POST", {"llm_events_repair_enabled": False, "webhook_urls": "https://ok.example/hook"}
+        )
+        self.assertEqual(status, 400)
+        self.assertEqual(env_path.read_text(encoding="utf-8"), before)
+
+    def test_events_repair_toggle_mounts_next_to_the_events_switch(self) -> None:
+        # 两个开关在同一段脚本里、同一个 AI 分组里挂出来，各存各的键，不能共用一个 id 或一个 payload 名。
+        start = PAGE_HTML.index("var TOGGLE_ID = 'llm-events-enabled';")
+        body = PAGE_HTML[start:PAGE_HTML.index("</script>", start)]
+        self.assertIn("id: 'llm-events-repair-enabled',", body)
+        self.assertIn("field: 'llm_events_repair_enabled',", body)
+        self.assertIn("state: 'events_repair_enabled',", body)
+        self.assertIn("事件条目自动修复", body)
+        self.assertIn("再问一次只修那几条", body)
+        # 两行都插在 AI 组保存按钮之前，顺序是「抽事件要素」在上
+        self.assertLess(body.index("模型抽事件要素"), body.index("事件条目自动修复"))
+
+    def test_llm_events_toggle_mounts_inside_the_ai_group(self) -> None:
+        # 同一个托管面板里有三组 .settings-rows，开关必须落在 AI 那一组、保存按钮之前。
+        start = PAGE_HTML.index("var TOGGLE_ID = 'llm-events-enabled';")
+        body = PAGE_HTML[start:PAGE_HTML.index("</script>", start)]
+        self.assertIn("title.nextElementSibling", body)
+        self.assertIn("classList.contains('settings-group-title')", body)
+        self.assertNotIn("parentNode.querySelector('.settings-rows')", body)
+        # 状态文案必须挂在开关自己那一行，不能进按钮行：那里已有「不用 AI」的说明段，
+        # 1280 宽下两个 <p> 并排会读成「现在没有用 AI…已打开」。
+        self.assertIn("row.appendChild(note)", body)
+        self.assertNotIn("actions.appendChild(note)", body)
+
+    def test_field_note_takes_a_whole_line_so_the_switch_never_moves(self) -> None:
+        # 行为①：说明段落必须独占整行（note.top >= checkbox.bottom）。它不占满一行时，
+        # :616 的 margin-left:auto 会把剩余空间全吃掉，note 只能挤在胶囊右侧同一行。
+        css = PAGE_HTML.rsplit("<style>", 1)[1].split("</style>", 1)[0]
+        note_rule = _css_rule(css, ".field>.setting-note{")
+        self.assertIn("flex:1 1 100%", note_rule)
+        # 光有 flex-basis:100% 不够：.field .setting-note 那条的 max-width:46ch（实测 297px）
+        # 会把假设主尺寸夹回去，note 仍塞得进第一行剩余空间。必须显式解开这个上限。
+        self.assertIn("max-width:none", note_rule)
+        # 这条规则必须排在 .field .setting-note 之后：两条特异性相同（都是 0,2,0），
+        # 靠源码顺序决胜；挪到前面就会被那条的 max-width:46ch 一类声明盖住基准。
+        self.assertLess(css.index(".field .setting-note,.field>.desc{"),
+                        css.index(".field>.setting-note{"))
+        # 行为②：on/off 两态胶囊 x 与 width 完全相同 —— 位移只能来自布局，而 checked
+        # 只换 background-*（圆钮滑动）。所以 :checked 不许带任何盒模型声明。
+        checked_rule = _css_rule(css, "input[type=checkbox]:checked{")
+        for prop in ("margin", "padding", "width", "min-width", "max-width", "height",
+                     "min-height", "max-height", "flex", "position", "left", "right",
+                     "transform", "translate"):
+            self.assertNotRegex(checked_rule, r"(?:^|;)\s*%s\s*:" % re.escape(prop),
+                                ":checked 带了 %s，开关会随文案长短跳位置" % prop)
+        # 基准规则本身钉死原样：定宽 42 + flex:none + margin-left:auto，一个字符都不许改。
+        self.assertIn(".field>input[type=checkbox]{width:42px;min-width:42px;max-width:42px;flex:none;margin-left:auto}", css)
+        # 容器必须允许换行，否则 flex-basis:100% 也落不到下一行。
+        self.assertIn("flex-wrap:wrap", _css_rule(css, ".field{"))
+        # 真实几何由 nh-tmp\evt45-probe.py 逐宽度×明暗×on/off 量（八张 PNG + report.json）。
+
     def test_settings_test_endpoints_answer_in_plain_language(self) -> None:
         env_path = Path(self.tmp.name) / ".env"
         env_path.write_text("KEEP=yes\n", encoding="utf-8")
@@ -7831,6 +8055,73 @@ class TaskApiTest(unittest.TestCase):
         self.assertNotIn("sk-", json.dumps(llm))
         # 测试接口不写 .env
         self.assertEqual(env_path.read_text(encoding="utf-8"), "KEEP=yes\n")
+
+    def test_settings_test_llm_reports_a_non_empty_reply(self) -> None:
+        # 推理模型会把 max_tokens 全花在思考上：只给 16 个 token 时 content 回空串，
+        # 页面就显示成「回了「」」。这里锁住两件事——给模型留够 token，正文原样回页面。
+        calls: list[dict] = []
+
+        def fake_chat_completion(settings, messages, **kwargs):
+            calls.append({"messages": messages, **kwargs})
+            return "已连通"
+
+        with mock.patch(
+            "noticehub.ingest.attachments.chat_completion", side_effect=fake_chat_completion
+        ):
+            llm = self._post("/api/settings/test-llm", {})
+
+        self.assertTrue(llm["ok"])
+        self.assertEqual(llm["reply"], "已连通")
+        self.assertGreaterEqual(llm["seconds"], 0.0)
+        self.assertEqual(len(calls), 1)
+        self.assertGreaterEqual(calls[0]["max_tokens"], 256)
+        self.assertTrue(calls[0]["thinking_fallback"])
+        self.assertEqual(
+            calls[0]["messages"], [{"role": "user", "content": "只回复三个字：已连通"}]
+        )
+
+    def _stub_llm_endpoint(self, message: dict):
+        # 只截模型那一跳：测试客户端自己也走 urllib.request.urlopen，别的 URL 必须原样放行。
+        real_urlopen = urllib.request.urlopen
+        settings = self.server.settings
+        self.addCleanup(setattr, settings, "dashscope_endpoint", settings.dashscope_endpoint)
+        self.addCleanup(setattr, settings, "dashscope_model", settings.dashscope_model)
+        settings.dashscope_endpoint = "http://127.0.0.1:9/v1/chat/completions"
+        settings.dashscope_model = "qwen3.5:9b"
+
+        def fake_urlopen(request, timeout=0):
+            url = str(getattr(request, "full_url", "") or "")
+            if not url.endswith("/v1/chat/completions"):
+                return real_urlopen(request, timeout=timeout)
+            reply = mock.MagicMock()
+            reply.__enter__.return_value = reply
+            reply.read.return_value = json.dumps({"choices": [{"message": message}]}).encode("utf-8")
+            return reply
+
+        return mock.patch(
+            "noticehub.ingest.attachments.urllib.request.urlopen", side_effect=fake_urlopen
+        )
+
+    def test_settings_test_llm_uses_the_thinking_text_when_content_is_empty(self) -> None:
+        # 推理模型把正文写在 thinking 里、content 回空串：兜底要取到正文，页面照样报成功。
+        with self._stub_llm_endpoint({"content": "", "thinking": "已连通"}):
+            llm = self._post("/api/settings/test-llm", {})
+
+        self.assertTrue(llm["ok"])
+        self.assertEqual(llm["reply"], "已连通")
+        self.assertNotIn("error", llm)
+
+    def test_settings_test_llm_does_not_report_success_without_any_text(self) -> None:
+        # content 与 thinking 都空 = 连上了但没做成：必须报失败并给一句人话，不许 ok=True。
+        with self._stub_llm_endpoint({"content": "", "thinking": ""}):
+            llm = self._post("/api/settings/test-llm", {})
+
+        self.assertFalse(llm["ok"])
+        self.assertTrue(str(llm["error"]).strip())
+        self.assertNotIn("reply", llm)
+        self.assertNotIn("seconds", llm)
+        self.assertNotIn("token", llm["error"].lower())
+        self.assertNotIn("temperature", llm["error"].lower())
 
     def test_inbox_ui_has_four_tabs_accessible_workflow_and_no_external_assets(self) -> None:
         html = urllib.request.urlopen(urllib.request.Request(self.base + "/?token=secret", headers={"X-Token": "secret"}), timeout=5).read().decode("utf-8")
@@ -8348,7 +8639,10 @@ function makeEnv(ids, options) {
   const fakeSetTimeout = options.fastTimers
     ? function (fn) { fastGuard += 1; if (fastGuard > 200000) throw new Error('fast timers 触发防护上限'); fn(); return fastGuard; }
     : setTimeout;
-  const window = { setTimeout: fakeSetTimeout, clearTimeout, setInterval, clearInterval, location: { reload() {} } };
+  // scrollTargetIntoView 用 window.matchMedia('(max-width:760px)') 分宽窄屏：假环境不注入就是
+  // TypeError。默认按桌面（matches:false），要验窄屏的场景自己传 options.narrow=true。
+  const matchMedia = function (query) { return { matches: !!options.narrow, media: query }; };
+  const window = { setTimeout: fakeSetTimeout, clearTimeout, setInterval, clearInterval, matchMedia, location: { reload() {} } };
   const store = options.storage || {};
   const localStorage = {
     getItem(key) { return Object.prototype.hasOwnProperty.call(store, key) ? store[key] : null; },
@@ -9274,7 +9568,7 @@ function scenarioColdStartGuide() {
   mod.pointToConnect();
   const box = env.elements['qrbox'];
   const panel = env.elements['connect'];
-  checks.push(['引导点击后滚到二维码块', !!box.scrollOptions && box.scrollOptions.block === 'center']);
+  checks.push(['引导点击后滚到二维码块（顶边对齐）', !!box.scrollOptions && box.scrollOptions.block === 'start']);
   checks.push(['滚动同时高亮 QQ 接入卡片', panel.classList.contains('is-spotlight')]);
 
   mod.freezeMotion(true);
@@ -9307,9 +9601,11 @@ function extractWizardModule(env, options) {
     + "var wizardSearch = " + JSON.stringify(options.search || '') + ";\n"
     + "function show(step) { s1.hidden = step !== 1; s2.hidden = step !== 2; s4.hidden = step !== 4; s3.hidden = step !== 3; }\n"
     + "function refreshBanner() {}\n"
+    + "var updateGuideCalls = [];\n"
+    + "function maybeOpenUpdateGuide() { updateGuideCalls.push(1); }\n"
     + "var location = { search: wizardSearch };\n";
   const factory = new Function('document', 'window', 'localStorage',
-    prelude + parts + '\nreturn {openWizard: openWizard, closeWizard: closeWizard};');
+    prelude + parts + '\nreturn {openWizard: openWizard, closeWizard: closeWizard, updateGuideCalls: updateGuideCalls};');
   return factory(env.document, env.window, env.localStorage);
 }
 
@@ -9332,6 +9628,8 @@ function scenarioOnboardingWizardMutex() {
   mod.closeWizard();
   checks.push(['关掉向导后欢迎框仍在（首装就能看到风险提示）', onboarding.hidden === false]);
   checks.push(['关向导记下「看过」，不再每次都弹', store['nh_setup_wizard_seen'] === '1']);
+  // 首装用户走完向导就该看到升级引导页：加载时它被向导挡着没弹（版本键也没写），关向导时必须补叫一次。
+  checks.push(['关向导后补叫一次升级引导页', mod.updateGuideCalls.length === 1]);
 
   // nowiz=1（截图/自查专用）时向导不出现，但也绝不能顺手改欢迎框的显隐。
   const env2 = makeEnv(['platform-setup-wizard', 'platform-setup-step-1', 'platform-setup-step-2', 'platform-setup-step-3', 'platform-setup-step-4', 'onboarding'], { storage: {}, search: '?nowiz=1' });
@@ -9502,6 +9800,8 @@ function scenarioUpdateGuideMutex() {
   checks.push(['关掉引导页后叫 journey 补画', closeSrc.includes('fetchHostingStatus()')]);
   const closeWizardSrc = extractFunction(page, 'closeWizard');
   checks.push(['关掉首装向导后也叫 journey 补画', closeWizardSrc.includes('fetchHostingStatus()')]);
+  // 首装用户走完向导就该看到升级引导页：加载时它被向导挡着没弹（版本键也没写），关向导时必须补叫一次。
+  checks.push(['关向导后补叫一次升级引导页', closeWizardSrc.includes('maybeOpenUpdateGuide()')]);
 
   // 公告侧：引导页可见时公告弹窗让位；函数末尾不把 modal 永久压住（公告只延后不丢弃）。
   const render = extractFunction(page, 'renderAnnounceModal');
@@ -9648,7 +9948,9 @@ function scenarioWizardScroll() {
       querySelector(sel) { return sel === '.masthead-row' ? header : null; },
       getElementById(id) { return options.getElementById ? options.getElementById(id) : (id === 'mock-target' ? target : null); },
     };
-    const win = { requestAnimationFrame: raf, innerHeight: options.vh || 200 };
+    // 窄屏（<=760px）浮岛是底部标签栏，拿它的 bottom 当顶部留白会把目标推出屏幕，所以 gap=0。
+    const win = { requestAnimationFrame: raf, innerHeight: options.vh || 200,
+      matchMedia(query) { return { matches: !!options.narrow, media: query }; } };
     const parts = ['var requestAnimationFrame = window.requestAnimationFrame;\n'];
     if (options.wizard) {
       parts.push('var setupTargets = {qq: "mock-target"};\nfunction closeWizard() {}\n');
@@ -9665,12 +9967,13 @@ function scenarioWizardScroll() {
   }
   const checks = [];
   {
-    // A：普通高度目标（< 视口）稳定后 center，且不重复滚
+    // A：普通高度目标（< 视口）稳定后也顶边对齐——center 会把标题推到视口中间，用户找不到卡片头。
     const t = buildTarget();
     const run = buildModule(t);
     run.mod.settle('mock-target');
     run.pump(10, [0, 0, 0, 150, 150, 150, 150, 150, 150, 150]);
-    checks.push(['稳定后滚一次且用 center', t.scrolls.length === 1 && t.scrolls[0].block === 'center']);
+    checks.push(['稳定后滚一次且用 start', t.scrolls.length === 1 && t.scrolls[0].block === 'start']);
+    checks.push(['矮目标同样补 scroll-margin-top=页头+8', t.style.scrollMarginTop === '84px']);
     checks.push(['滚后不动就不校正', t.scrolls.length === 1]);
     checks.push(['滚后 focus 关掉自动拽滚动', t.focuses.length === 1 && t.focuses[0].preventScroll === true]);
     checks.push(['滚后打 tabindex=-1', t.tabindexSet]);
@@ -9692,7 +9995,7 @@ function scenarioWizardScroll() {
     run.mod.settle('mock-target');
     run.pump(16, [0, 0, 0, 150, 150, 150, 150, 150, 360, 360, 360, 360, 400, 400, 400, 400]);
     checks.push(['版面再变只校正一次', t.scrolls.length === 2]);
-    checks.push(['两次都用 center', t.scrolls.length === 2 && t.scrolls[1].block === 'center']);
+    checks.push(['两次都用 start', t.scrolls.length === 2 && t.scrolls[1].block === 'start']);
   }
   {
     // D：目标一直不在 DOM，4s 帧上限后自动停，不滚也不死循环
@@ -9729,31 +10032,37 @@ function scenarioWizardScroll() {
     run.mod.open('qq');
     run.pump(10, [0, 0, 0, 300, 300, 300, 300, 300, 300, 300]);
     checks.push(['入口切了设置 tab，没切去任务 tab', tabClicked && !wrongTabClicked]);
-    checks.push(['入口滚到了目标一次（center）', t.scrolls.length === 1 && t.scrolls[0].block === 'center']);
+    checks.push(['入口滚到了目标一次（start）', t.scrolls.length === 1 && t.scrolls[0].block === 'start']);
   }
   {
-    // F：共用 helper scrollTargetIntoView 自身的分挡：矮目标 center（保持历史落点），
-    // 超高目标 start + scroll-margin-top=页头底边+8；behavior 原样透传、不传就不加这个键。
-    function stubModule(headerBottom, vh) {
+    // F：共用 helper scrollTargetIntoView 自身：不再按高度分挡，矮卡与超高卡一律 start +
+    // scroll-margin-top=页头底边+8；窄屏（<=760px）浮岛是底部标签栏，不留顶部空带（gap=0）。
+    // behavior 原样透传、不传就不加这个键。
+    function stubModule(headerBottom, vh, narrow) {
       const head = { getBoundingClientRect() { return { top: 0, bottom: headerBottom, height: headerBottom }; } };
       const doc = { querySelector(sel) { return sel === '.masthead-row' ? head : null; } };
       const factory = new Function(
         'document', 'window',
         extractFunction(page, 'scrollTargetIntoView') + '\nreturn scrollTargetIntoView;'
       );
-      return factory(doc, { innerHeight: vh });
+      return factory(doc, { innerHeight: vh, matchMedia(query) { return { matches: !!narrow, media: query }; } });
     }
     const shortCard = buildTarget();
     shortCard._h = 452; // 更新卡片的实测高度量级
     const shortOpts = stubModule(76, 1000)(shortCard, 'smooth');
-    checks.push(['矮目标 helper 给 center', shortOpts === 'center' && shortCard.scrolls[0].block === 'center']);
-    checks.push(['矮目标不给 margin、behavior 透传 smooth', !shortCard.style.scrollMarginTop && shortCard.scrolls[0].behavior === 'smooth']);
+    checks.push(['矮目标 helper 也给 start', shortOpts === 'start' && shortCard.scrolls[0].block === 'start']);
+    checks.push(['矮目标 margin=页头底边+8、behavior 透传 smooth', shortCard.style.scrollMarginTop === '84px' && shortCard.scrolls[0].behavior === 'smooth']);
     const tallCard = buildTarget();
     tallCard._h = 3027; // 8767 实测的 #connect
     const tallOpts = stubModule(76, 1000)(tallCard);
     checks.push(['超高目标 helper 给 start', tallOpts === 'start' && tallCard.scrolls[0].block === 'start']);
     checks.push(['超高目标 margin=页头底边+8', tallCard.style.scrollMarginTop === '84px']);
     checks.push(['不传 behavior 就不加该键（保持浏览器默认）', !('behavior' in tallCard.scrolls[0])]);
+    const narrowCard = buildTarget();
+    narrowCard._h = 452;
+    const narrowOpts = stubModule(844, 844, true)(narrowCard, 'smooth');
+    checks.push(['窄屏仍顶边对齐', narrowOpts === 'start' && narrowCard.scrolls[0].block === 'start']);
+    checks.push(['窄屏不留顶部空带（底栏在下方，留白会把目标推出屏幕）', narrowCard.style.scrollMarginTop === '0px']);
   }
   const failed = checks.filter(function (row) { return !row[1]; });
   return {
@@ -10040,7 +10349,139 @@ function scenarioUpdateBannerPercentFollowsPolling() {
   });
 }
 
+// 运行信息里的「AI 判定」行（行为级）：只有后端报了 verdict_error 才出现这一行，
+// 原始报错进 title、row 标记写 dataset.row、需留意状态写 dataset.state；
+// 位置紧跟「截止提醒」之后；空串/缺字段时整行不出现，不留「未知」「无」。
+function renderRuntimeRowsFor(meta) {
+  const env = makeTrackingEnv(['channel-badge-slot']);
+  const root = env.document.createElement('div');
+  const start = page.indexOf("    var runtimeBox = el('section', 'surface hosting-settings');");
+  const end = page.indexOf('\n    // 微信 / 学习通的状态统一从 /api/overview 拿', start);
+  if (start < 0 || end < 0) throw new Error('找不到运行信息区段');
+  const src = extractFunction(page, 'el') + '\n' + extractFunction(page, 'formatServiceStartedAt')
+    + '\n' + page.slice(start, end);
+  const factory = new Function('data', 'document', 'root', src + '\nreturn runtimeBox;');
+  const box = factory(Object.assign({ stats: { total: 0, open: 0 } }, meta), env.document, root);
+  return box.children.filter(function (node) { return node.className === 'kv'; }).map(function (kv) {
+    const label = kv.children[0] || {};
+    const value = kv.children[1] || {};
+    return { row: kv.dataset.row || '', state: kv.dataset.state || '', label: String(label.textContent || ''), text: String(value.textContent || ''), title: String(value.title || '') };
+  });
+}
+
+function scenarioVerdictErrorRow() {
+  const problems = [];
+  const reason = 'HTTP Error 401: Unauthorized';
+  const find = function (rows) {
+    return rows.filter(function (row) { return row.row === 'verdict-error'; });
+  };
+  const all = renderRuntimeRowsFor({ verdict_error: reason });
+  const shown = find(all);
+  if (shown.length !== 1) problems.push('有原因时该恰好一行 verdict-error，实际 ' + shown.length);
+  else {
+    if (shown[0].label !== 'AI 判定') problems.push('行标题不是「AI 判定」：' + shown[0].label);
+    if (shown[0].text !== '这次没让模型判，按关键词处理了') problems.push('行文案不对：' + shown[0].text);
+    if (shown[0].title !== reason) problems.push('原始报错没进 title：' + shown[0].title);
+    if (shown[0].state !== 'warn') problems.push('这一行没标成需要留意：' + shown[0].state);
+    const at = all.indexOf(shown[0]);
+    if (at < 1 || all[at - 1].label !== '截止提醒') problems.push('这一行没紧跟在「截止提醒」后面：前一行是 ' + (all[at - 1] || {}).label);
+  }
+  // 警示配色（行为级）：warn 不能只是个空标记——page.html 里必须真有一条把值文字染成
+  // --warn 的规则，且亮暗两套主题各自解析出的颜色不同。桩 DOM 没有布局引擎，所以按现有
+  // 做法从样式表里取规则与令牌值来比对，不新造框架。
+  const css = page.slice(page.lastIndexOf('<style>') + 7, page.lastIndexOf('</style>'));
+  const warnRule = /\.kv\[data-state=warn\] span:last-child\{([^}]*)\}/.exec(css);
+  if (!warnRule) problems.push('page.html 里没有 .kv[data-state=warn] 的值文字配色规则，warn 是个空标记');
+  else {
+    if (!/(^|;)color:var\(--warn\)(;|$)/.test(warnRule[1])) problems.push('这条规则没把值文字设成 var(--warn)：' + warnRule[1]);
+    if (/background|border|font-size|line-height/.test(warnRule[1])) problems.push('这条规则动了底色/边框/字号行高，整行会跳位：' + warnRule[1]);
+    const tokenOf = function (header) {
+      const at = css.indexOf(header);
+      if (at < 0) return '';
+      const body = css.slice(at + header.length, css.indexOf('}', at));
+      const hit = /--warn:\s*([^;}]+)/.exec(body);
+      return hit ? hit[1].trim() : '';
+    };
+    const light = tokenOf(':root{');
+    const dark = tokenOf('html[data-theme=dark]{');
+    if (!light || !dark) problems.push('取不到主题的 --warn：亮=' + light + ' 暗=' + dark);
+    else if (light === dark) problems.push('亮暗两套主题的 --warn 同值，暗色下看不出区别：' + light);
+    else if (shown.length === 1 && shown[0].state !== 'warn') problems.push('有原因的行没落到这条配色规则上：state=' + shown[0].state);
+  }
+  // 空串 / undefined / null：整行不出现，也不许退化成「未知」「无」。
+  [{ verdict_error: '' }, {}, { verdict_error: null }].forEach(function (meta, index) {
+    const rows = renderRuntimeRowsFor(meta);
+    if (find(rows).length) problems.push('第 ' + index + ' 种空值仍建了 verdict-error 行');
+    if (rows.some(function (row) { return row.label === 'AI 判定'; })) problems.push('第 ' + index + ' 种空值仍出现「AI 判定」行');
+  });
+  return {
+    pass: problems.length === 0,
+    detail: problems.join('; ') || '有原因才出一行「AI 判定」（报错进 title、状态 warn、紧跟截止提醒），空串/缺字段/null 三种都不建行',
+  };
+}
+
+// 运行信息里的「AI 抽事件」行（行为级）：只有后端报了 events_error 才出现，原始报错进 title、
+// dataset.row=events-error、dataset.state=warn；位置紧跟「AI 判定」（那行不在时自己占第 3 位），
+// 两行都在时顺序稳定、已有行不被挤走；空串/缺字段/null 三种整行不出现。
+function scenarioEventsErrorRow() {
+  const problems = [];
+  const reason = 'HTTP Error 429: Too Many Requests';
+  const verdictReason = 'HTTP Error 401: Unauthorized';
+  const find = function (rows, key) {
+    return rows.filter(function (row) { return row.row === key; });
+  };
+  const labelsOf = function (rows) { return rows.map(function (row) { return row.label; }).join('|'); };
+
+  // 只有 events_error：这一行自己落在「截止提醒」之后（第 3 位）。
+  const only = renderRuntimeRowsFor({ events_error: reason });
+  const shown = find(only, 'events-error');
+  if (shown.length !== 1) problems.push('有原因时该恰好一行 events-error，实际 ' + shown.length);
+  else {
+    if (shown[0].label !== 'AI 抽事件') problems.push('行标题不是「AI 抽事件」：' + shown[0].label);
+    if (shown[0].text !== '时间地点还是规则找的，模型这次没帮上') problems.push('行文案不对：' + shown[0].text);
+    if (shown[0].title !== reason) problems.push('原始报错没进 title：' + shown[0].title);
+    if (shown[0].state !== 'warn') problems.push('这一行没标成需要留意：' + shown[0].state);
+    const at = only.indexOf(shown[0]);
+    if (at < 1 || only[at - 1].label !== '截止提醒') problems.push('没有 AI 判定时这一行该紧跟「截止提醒」：前一行是 ' + (only[at - 1] || {}).label);
+    if (find(only, 'verdict-error').length) problems.push('只报 events_error 却建了 verdict-error 行');
+  }
+
+  // 两个都有：AI 判定在前、AI 抽事件在后，且都紧跟「截止提醒」。
+  const both = renderRuntimeRowsFor({ verdict_error: verdictReason, events_error: reason });
+  const vAt = both.findIndex(function (row) { return row.row === 'verdict-error'; });
+  const eAt = both.findIndex(function (row) { return row.row === 'events-error'; });
+  if (vAt < 0 || eAt < 0) problems.push('两个都报时缺行：verdict=' + vAt + ' events=' + eAt);
+  else {
+    if (eAt !== vAt + 1) problems.push('两行顺序不对（AI 判定应在前、紧邻）：verdict=' + vAt + ' events=' + eAt);
+    if (both[vAt - 1].label !== '截止提醒') problems.push('AI 判定没紧跟「截止提醒」：前一行是 ' + both[vAt - 1].label);
+    if (both[eAt].title !== reason) problems.push('两个都报时 events 的 title 串了：' + both[eAt].title);
+    if (both[vAt].title !== verdictReason) problems.push('两个都报时 verdict 的 title 串了：' + both[vAt].title);
+    if (both[eAt + 1].label !== '推送预算') problems.push('新行把后面的行挤走了：后一行是 ' + (both[eAt + 1] || {}).label);
+  }
+
+  // 只有 verdict_error：不许凭空多出 AI 抽事件行，已有行的相对顺序不变。
+  const verdictOnly = renderRuntimeRowsFor({ verdict_error: verdictReason });
+  if (find(verdictOnly, 'events-error').length) problems.push('只报 verdict_error 却建了 events-error 行');
+  if (labelsOf(verdictOnly) !== labelsOf(renderRuntimeRowsFor({})).replace('截止提醒|', '截止提醒|AI 判定|')) {
+    problems.push('加了 AI 判定后其余行顺序变了：' + labelsOf(verdictOnly));
+  }
+
+  // 空串 / undefined / null：整行不出现，也不许退化成「未知」「无」。
+  [{ events_error: '' }, {}, { events_error: null }].forEach(function (meta, index) {
+    const rows = renderRuntimeRowsFor(meta);
+    if (find(rows, 'events-error').length) problems.push('第 ' + index + ' 种空值仍建了 events-error 行');
+    if (rows.some(function (row) { return row.label === 'AI 抽事件'; })) problems.push('第 ' + index + ' 种空值仍出现「AI 抽事件」行');
+    if (labelsOf(rows) !== labelsOf(renderRuntimeRowsFor({}))) problems.push('第 ' + index + ' 种空值改变了其余行：' + labelsOf(rows));
+  });
+  return {
+    pass: problems.length === 0,
+    detail: problems.join('; ') || '有原因才出一行「AI 抽事件」（报错进 title、状态 warn、排在 AI 判定之后），空串/缺字段/null 三种都不建行、其余行不动',
+  };
+}
+
 const scenarios = [
+  ['verdict_error_row', scenarioVerdictErrorRow],
+  ['events_error_row', scenarioEventsErrorRow],
   ['onboarding_wizard_mutex', scenarioOnboardingWizardMutex],
   ['api_timeout', scenarioApiTimeout],
   ['api_cancel', scenarioApiCancel],
@@ -10211,6 +10652,28 @@ chain.then(function () {
         拉到最后返回 done 后切成「已下好」，且定时器真的停掉（不再发请求）。"""
         self._assert_scenario("update_banner_percent_follows_polling")
 
+    def test_run_info_verdict_error_row_only_when_backend_reports_it(self) -> None:
+        """运行信息「AI 判定」行（行为级）：后端报了 verdict_error 才建这一行，原始报错进 title、
+        row 标记为 verdict-error、状态标 warn、位置紧跟「截止提醒」之后；
+        空串 / 缺字段 / null 三种都整行不出现，不留「未知」「无」。"""
+        start = PAGE_SCRIPT.find("'运行信息'")
+        self.assertGreaterEqual(start, 0)
+        block = PAGE_SCRIPT[start:start + 2500]
+        self.assertIn("data.verdict_error", block)
+        self.assertIn("'verdict-error'", block)
+        self._assert_scenario("verdict_error_row")
+
+    def test_run_info_events_error_row_only_when_backend_reports_it(self) -> None:
+        """运行信息「AI 抽事件」行（行为级）：后端报了 events_error 才建这一行，原始报错进 title、
+        row 标记为 events-error、状态标 warn、排在「AI 判定」之后（那行不在时自己紧跟「截止提醒」）；
+        空串 / 缺字段 / null 三种都整行不出现，其余行的顺序不受影响。"""
+        start = PAGE_SCRIPT.find("'运行信息'")
+        self.assertGreaterEqual(start, 0)
+        block = PAGE_SCRIPT[start:start + 2500]
+        self.assertIn("data.events_error", block)
+        self.assertIn("'events-error'", block)
+        self._assert_scenario("events_error_row")
+
     def test_curl_paste_extracts_cookie_from_three_variants(self) -> None:
         """三种 cURL 变体（单引号 -H / 双引号 -H / --header）抽出同一份 Cookie。"""
         self._assert_scenario("curl_variants_extract_same_cookie")
@@ -10255,9 +10718,9 @@ chain.then(function () {
         self._assert_scenario("napcat_dir_save_keeps_typed_path")
 
     def test_wizard_scroll_fixed(self) -> None:
-        """「去配置」不能赌固定 150ms：等稳定才滚、版面再变校正一次、超高目标顶部落页头下。"""
+        """「去配置」不能赌固定 150ms：等稳定才滚、版面再变校正一次、目标顶边一律落页头下（窄屏不留空带）。"""
         self._assert_scenario("wizard_target_scroll")
-        # 四个旧 `block:'center'` 直调点全部收编到共用 helper（超高目标的判据集中在那里）。
+        # 四个旧 `block:'center'` 直调点全部收编到共用 helper（分宽度判据集中在那里）。
         self.assertIn("if (focused) setTimeout(function () { scrollTargetIntoView(focused); }, 40);", PAGE_SOURCE)
         self.assertIn("scrollTargetIntoView(target, motionPreferencePaused ? 'auto' : 'smooth');", PAGE_SOURCE)
         self.assertIn("scrollTargetIntoView(target, frozen ? 'auto' : 'smooth');", PAGE_SOURCE)

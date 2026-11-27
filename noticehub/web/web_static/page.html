@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="theme-color" content="#EDE7D6">
-<script>try{var t=localStorage.getItem('nh_theme');var auto=(t===null||t===''||t==='auto');var dark=t==='dark'||(auto&&window.matchMedia&&window.matchMedia('(prefers-color-scheme:dark)').matches);document.documentElement.dataset.theme=dark?'dark':'light';var m=document.querySelector('meta[name="theme-color"]');if(m)m.setAttribute('content',dark?'#23231B':'#EDE7D6');var a=localStorage.getItem('nh_accent');if(a){var pa=JSON.parse(a);if(pa&&pa.a){document.documentElement.style.setProperty('--teal',pa.a);document.documentElement.style.setProperty('--teal-soft',pa.s||pa.a);}}var n=localStorage.getItem('nh_notice_tint');if(n){document.documentElement.style.setProperty('--notice-tint',n);}var fw=localStorage.getItem('nh_feed_width');document.documentElement.dataset.feedWidth=(fw==='narrow'||fw==='wide'||fw==='full')?fw:'standard';var fs=localStorage.getItem('nh_font_scale');document.documentElement.dataset.fontScale=(fs==='large'||fs==='xlarge')?fs:'default';}catch(e){document.documentElement.dataset.theme='light';}</script>
+<script>try{var t=localStorage.getItem('nh_theme');var auto=(t===null||t===''||t==='auto');var dark=t==='dark'||(auto&&window.matchMedia&&window.matchMedia('(prefers-color-scheme:dark)').matches);document.documentElement.dataset.theme=dark?'dark':'light';var m=document.querySelector('meta[name="theme-color"]');if(m)m.setAttribute('content',dark?'#23231B':'#EDE7D6');var a=localStorage.getItem('nh_accent');if(a){var pa=JSON.parse(a);if(pa&&pa.a){document.documentElement.style.setProperty('--teal',pa.a);}}var n=localStorage.getItem('nh_notice_tint');if(n){document.documentElement.style.setProperty('--notice-tint',n);}var fw=localStorage.getItem('nh_feed_width');document.documentElement.dataset.feedWidth=(fw==='narrow'||fw==='wide'||fw==='full')?fw:'standard';var fs=localStorage.getItem('nh_font_scale');document.documentElement.dataset.fontScale=(fs==='large'||fs==='xlarge')?fs:'default';}catch(e){document.documentElement.dataset.theme='light';}</script>
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <link rel="manifest" href="/manifest.webmanifest">
 <link rel="icon" href="data:image/svg+xml,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%20viewBox='0%200%20512%20512'%3E%3Ccircle%20cx='230.4'%20cy='281.6'%20r='204.8'%20fill='%23173b34'/%3E%3Ccircle%20cx='399.36'%20cy='107.52'%20r='107.52'%20fill='%23FFFFFF'/%3E%3Ccircle%20cx='399.36'%20cy='107.52'%20r='76.8'%20fill='%2312695b'/%3E%3Cpath%20d='M112.64%20307.2%20L184.32%20378.88%20L276.48%20235.52'%20fill='none'%20stroke='%23FFFFFF'%20stroke-width='66.56'%20stroke-linecap='round'%20stroke-linejoin='round'/%3E%3C/svg%3E" type="image/svg+xml">
@@ -30,7 +30,10 @@
   /* 强调色两级 + 状态三色：取值与原型 --accent/--accent-strong/--state-* 一一对应。
      --teal / --teal-soft 是历史别名（JS 与自定义强调色仍写这两个），语义等同 accent-strong / accent-wash。 */
   --accent:#7B8B5E;--accent-strong:#5C6B44;
-  --teal:#5C6B44;--teal-soft:rgba(123,139,94,.14);
+  /* 洗色只由 --teal 派生（14%），换强调色、切深浅主题都由 CSS 自己跟着走。
+     基底必须是纸面而不是 transparent：叠透明会在深色纸面上合成出比纸更亮的浅块，
+     hover 看着就是一片白。以前这里写死 rgba 实色、设置页还往 localStorage 存一份浅色实值，同样是这个毛病。 */
+  --teal:#5C6B44;--teal-soft:color-mix(in srgb,var(--teal) 14%,var(--paper));
   --red:#B0503A;--red-soft:#F7E4DC;--amber:#9A7B2E;--amber-soft:#F6ECD2;
   --ok:#5C6B44;--warn:#9A7B2E;--bad:#B0503A;
   --on-accent:#F6F2E7;--sheen:rgba(255,255,255,.62);
@@ -95,7 +98,7 @@ html[data-theme=dark]{
   --ink:#EDE6D2;--text:#EDE6D2;--muted:#C3BCA4;--dim:#B9B29A;--faint:rgba(237,230,210,.58);
   --brand-ink:#EDE6D2;--brand-cut:#23231B;
   --accent:#97A878;--accent-strong:#A9BA8A;
-  --teal:#A9BA8A;--teal-soft:rgba(151,168,120,.16);
+  --teal:#A9BA8A;--teal-soft:color-mix(in srgb,var(--teal) 16%,var(--paper));
   --red:#C97A62;--red-soft:#3A2620;--amber:#C9A55C;--amber-soft:#3A3320;
   --ok:#A9BA8A;--warn:#C9A55C;--bad:#C97A62;
   --on-accent:#20201A;--sheen:rgba(255,255,255,.07);
@@ -161,8 +164,9 @@ summary::-webkit-details-marker{display:none}
    只有 max-width 兜住窄窗口。给宽度就会撑成横贯版心的宽带——那是上一版的错。 */
 .top-shell{display:contents}
 @media(min-width:761px){
-  body{padding-top:var(--space-4)}
-  .top-shell .masthead-row{position:relative;top:auto;left:auto;transform:none;width:max-content;margin-inline:auto}
+  /* 桌面也吸顶：原来这里是 position:relative + body padding-top:16，浮岛跟着内容一起滚走，
+     收件箱滚到列表中部时它已在视口外（实测 20 帧只有第 1 帧还在）。改成 sticky 后所有宽度都常驻。 */
+  .top-shell .masthead-row{position:sticky;top:var(--space-4);left:auto;transform:none;width:max-content;margin-inline:auto}
 }
 .masthead-row{
   position:fixed;top:var(--space-4);left:50%;transform:translateX(-50%);
@@ -174,6 +178,11 @@ summary::-webkit-details-marker{display:none}
   -webkit-backdrop-filter:saturate(180%) blur(20px);backdrop-filter:saturate(180%) blur(20px);
   box-shadow:inset 0 1px 0 var(--sheen),0 1px 3px rgba(40,40,28,.06);
   transition:box-shadow 200ms var(--ease-in);
+}
+/* 毛玻璃不生效时（老内核 / 关掉合成加速）82% 半透明底会让正文透上来，看着像浮岛没画出来。
+   这里给一层不透明兜底：支持 backdrop-filter 的浏览器仍走上面的毛玻璃，观感不变。 */
+@supports not ((backdrop-filter:blur(1px)) or (-webkit-backdrop-filter:blur(1px))){
+  .masthead-row{background:var(--paper-raise)}
 }
 .masthead-row:hover,.masthead-row:focus-within{box-shadow:inset 0 1px 0 var(--sheen),0 4px 18px rgba(40,40,28,.10)}
 html[data-theme=dark] .masthead-row{box-shadow:inset 0 1px 0 var(--sheen),0 1px 3px rgba(0,0,0,.35)}
@@ -391,17 +400,18 @@ body[data-tab]:not([data-tab=tasks]) .bento{display:none}
 .pinned-resize::before{content:"";position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);width:32px;height:4px;border-radius:var(--r-full);background:var(--sand)}
 .pinned-resize:focus-visible::before{background:var(--teal)}
 .rail-stats{display:flex;gap:var(--space-4);align-items:baseline}
-.rail-stat{display:flex;flex-direction:column}
+.rail-stat{display:flex;flex-direction:column;align-items:center}
 .rail-stat strong{font-family:var(--font-serif);font-size:var(--fs-7);line-height:1;font-variant-numeric:tabular-nums}
 .rail-stat span{color:var(--faint);font-size:var(--fs-3);margin-top:var(--space-1)}
-/* 柱状图容器 72px：柱高按 max=68px 算（JS 里 *68），容器必须比它高，否则全被裁掉
-   （实测容器 34px 时 7 根柱 fillH 全为 0，图上什么都不显示）。 */
-.rail-bars{display:flex;align-items:flex-end;gap:var(--space-1);height:72px;margin-top:var(--space-3)}
+/* 每列是「柱顶数字 + 柱（JS 里 *56）+ 星期一字」三样竖排，实测两行字合计约 38px：
+   容器 72px 时 56+38=94 装不下，最高的柱被 flex 压矮（实测 50px 而非 56px，七根柱的比值跟着失真）。
+   容器给到 96px，柱身同时 flex:none 不参与收缩，柱高才是 JS 算出来的那个数。 */
+.rail-bars{display:flex;align-items:flex-end;gap:var(--space-1);height:96px;margin-top:var(--space-3)}
 .rail-bar{
   flex:1;display:flex;flex-direction:column;justify-content:flex-end;align-items:center;height:100%;
   background:transparent;border:0;border-radius:0;overflow:visible;
 }
-.rail-bar-fill{width:100%;min-height:3px;background:var(--sand);opacity:.6;border:0;border-radius:var(--r-1) var(--r-1) 0 0;transition:height 320ms var(--ease-out)}
+.rail-bar-fill{flex:none;width:100%;min-height:3px;background:var(--sand);opacity:.6;border:0;border-radius:var(--r-1) var(--r-1) 0 0;transition:height 320ms var(--ease-out)}
 .rail-bar.is-today .rail-bar-fill{background:var(--teal);opacity:1}
 /* 柱顶数字：>0 才渲染（JS 控制），11px 不抢眼 */
 .rail-bar-value{display:block;margin-bottom:2px;color:var(--faint);font-size:var(--fs-2);line-height:1;text-align:center}
@@ -605,6 +615,11 @@ details.section[open]>summary::after{transform:rotate(90deg)}
 /* 开关不按输入框定宽：胶囊固定 42×24，靠右。 */
 .field>input[type=checkbox]{width:42px;min-width:42px;max-width:42px;flex:none;margin-left:auto}
 .field>textarea{width:100%;min-height:72px;flex:1 1 100%;resize:vertical}
+/* field 里的说明段落独占整行，口径同上面的 textarea：不占满一行时它会被 :616 的
+   margin-left:auto 挤到胶囊右侧同行，胶囊 x 就随文案长短在 on/off 之间来回跳。
+   max-width:none 是必须的：上面 .field .setting-note 那条给了 46ch（实测 297px），
+   flex-basis:100% 被它夹回去后 note 仍塞得进第一行剩余空间，换不了行。 */
+.field>.setting-note{flex:1 1 100%;max-width:none}
 .field>input:hover,.field>select:hover,.field>textarea:hover{border-color:var(--faint)}
 .field>input:focus,.field>select:focus,.field>textarea:focus{border-color:var(--teal);box-shadow:0 0 0 3px var(--teal-soft);outline:none}
 .field>.btn,.field>a.btn{margin:0;flex:none}
@@ -620,6 +635,9 @@ details.section[open]>summary::after{transform:rotate(90deg)}
 .kv{display:flex;align-items:baseline;justify-content:space-between;gap:var(--space-3);padding:var(--space-2) 0;border-bottom:1px dashed var(--line);font-size:var(--fs-3)}
 .kv span:first-child{color:var(--dim)}
 .kv span:last-child{color:var(--text);text-align:right}
+/* 需要留意的行（如「AI 判定」这次没让模型判）：只把值文字换成警示色，标题列仍是 --dim，
+   不加底色/边框、不动字号行高，整行不跳位。亮暗两套主题的 --warn 各自取值。 */
+.kv[data-state=warn] span:last-child{color:var(--warn)}
 .preference-list{display:grid;gap:0;margin:var(--space-3) 0 0;padding:0;border:1px solid var(--line);border-radius:var(--r-2);background:var(--paper)}
 .preference-list legend{padding:0 var(--space-2);color:var(--faint);font-size:var(--fs-2);letter-spacing:.1em}
 .preference{display:flex;flex-wrap:wrap;align-items:center;gap:var(--space-3);min-height:44px;margin:0;padding:var(--space-2) var(--space-3);border:0;border-bottom:1px dashed var(--line);border-radius:0;background:transparent;cursor:pointer}
@@ -799,6 +817,10 @@ input[type=checkbox]:disabled{opacity:.42;cursor:not-allowed}
 .inbox-counts,.inbox-kinds,.feed-width{display:flex;flex-wrap:wrap;gap:var(--space-2);margin:0 0 var(--space-4)}
 /* 档位条跟正文同一列：不然 1280 下它贴在页面最左边、正文居中，看着像没对齐 */
 .feed-width{max-width:var(--feed-measure);margin-left:auto;margin-right:auto}
+/* 收件箱的类型筛选条吸顶：滚到列表深处还能换筛选。top 让开常驻浮岛（--island-pad），
+   底色用卡片自己的 --paper-raise，否则消息会从胶囊缝里透上来。只给 .inbox-kinds，
+   .feed-width / .inbox-counts 保持原样，不动最近推送的版式。 */
+.inbox-kinds{position:sticky;top:calc(var(--island-pad) + var(--space-3));z-index:calc(var(--z-sticky) - 1);padding:var(--space-2) 0;background:var(--paper-raise)}
 .inbox-counts[hidden]{display:none}
 .inbox-counts button,.inbox-kinds button,.feed-width button{
   display:inline-flex;align-items:center;min-height:28px;padding:0 var(--space-4);
@@ -1096,6 +1118,9 @@ html[data-theme=dark] .settings-subnav button:hover{background:var(--paper-sink)
 .announce-modal-body{margin-top:var(--space-3);color:var(--dim);font-size:var(--fs-3)}
 .announce-modal-actions{display:flex;flex-wrap:wrap;align-items:center;gap:var(--space-2);margin-top:var(--space-4)}
 .announce-modal-count{margin-left:auto;color:var(--faint);font-size:var(--fs-2)}
+/* 弹层标题不吃设置页那条小字标签样式（.panel-heading h2 = 13px，比正文还小）：
+   与公告弹窗标题同档 --fs-5(16px)，用正文字色，读起来是标题不是眉标。 */
+.platform-setup-card .panel-heading h2{font-size:var(--fs-5);letter-spacing:normal;color:var(--ink)}
 .platform-setup-actions{display:flex;flex-wrap:wrap;gap:var(--space-2);margin-top:var(--space-4)}
 .platform-setup-step[hidden]{display:none}
 .platform-setup-list{margin:var(--space-3) 0 0;padding-left:var(--space-5);font-size:var(--fs-3)}
@@ -1518,36 +1543,8 @@ html[data-theme=dark] .btn.primary:hover:not(:disabled){background:var(--ink);co
 html[data-theme=dark] #status,html[data-theme=dark] .hosting-warning,html[data-theme=dark] .chaoxing-expired-banner{color:var(--warn)}
 html[data-theme=dark] .action-feedback[data-state=error]{color:var(--bad)}
 /* ── 深色下的 hover / 选中底 ───────────────────────────────────────
-   teal-soft 在深色纸面上合成出 #38382A：与 --teal(#A9BA8A) 只有 1.2:1、
-   与 --ink 也只是勉强到 3:1。凡是「浅绿底 + 绿/亮字」的组合在深色下都会糊掉，
-   统一换成中性提亮底（--paper-sink）。浅色不动，teal-soft 在纸底上是对的。 */
-html[data-theme=dark] .brand:hover,
-html[data-theme=dark] .tabs button:hover,
-html[data-theme=dark] .announce-bell:hover,
-html[data-theme=dark] .announce-bell[aria-expanded=true],
-html[data-theme=dark] .host-state:hover,
-html[data-theme=dark] .upcoming-mode-btn:hover,
-html[data-theme=dark] .mini-btn:hover,
-html[data-theme=dark] .preference:hover,
-html[data-theme=dark] .calendar-day:hover,
-html[data-theme=dark] .calendar-day.today,
-html[data-theme=dark] .history-groups label:hover,
-html[data-theme=dark] .group-row:hover,
-html[data-theme=dark] .inbox-counts button:hover,
-html[data-theme=dark] .settings-subnav button:hover,
-html[data-theme=dark] .notice-open:hover,
-html[data-theme=dark] .notice-close:hover,
-html[data-theme=dark] .notice-modal-close:hover,
-html[data-theme=dark] .btn:not(:disabled):hover,
-html[data-theme=dark] .btn.plain:not(:disabled):hover,
-html[data-theme=dark] .btn.ghost:not(:disabled):hover
-{background:var(--paper-sink);color:var(--ink)}
-/* 按下态（紧急/置顶切换）：底色改中性，字色保持强调绿 —— 现在 5.6:1 */
-html[data-theme=dark] .urgent-toggle[aria-pressed=true],
-html[data-theme=dark] .pin-toggle[aria-pressed=true]{background:var(--paper-sink);color:var(--teal-strong,var(--teal))}
-/* 托盘离线态/选中态用实色，别叠 wash */
-html[data-theme=dark] .journey-step[data-state=done],
-html[data-theme=dark] .journey-step[data-state=current]{background:var(--paper-sink)}
+   teal-soft 现在以纸面为基底合成（见 :35/:100），深色下是比纸略亮的中性绿灰，
+   与 --ink 有足够对比，不再需要逐个选择器改底色。 */
 
 /* ── 19. 响应式：桌面优先 ────────────────────────────────────────── */
 @media(max-width:1100px){
@@ -1681,9 +1678,40 @@ html[data-theme=dark] .journey-step[data-state=current]{background:var(--paper-s
 :root:not([data-font-scale=default]) .btn-small{min-height:calc(24px * var(--ui-scale))}
 
 <!--CHANNEL_LOGO-->
+/* 开场遮罩：与 agent 版同一套（nh-intro-*），标记就是页头 #brand-mark 的字形。
+   pointer-events:none —— 脚本没跑起来它也只是一层罩子，不会把人关在外面。
+   时间轴共 1750ms：标记 0→420ms 淡入并 0.86→1.00 · 对勾 320→1000ms 收线
+   · 右上小圆 620→900ms 弹到位 · 停到 1400ms · 1400→1750ms 整层淡出。 */
+.nh-intro{position:fixed;inset:0;z-index:9999;display:grid;place-items:center;
+  background:var(--paper);pointer-events:none;
+  animation:nh-intro-out 350ms cubic-bezier(.4,0,.6,1) 1400ms forwards}
+.nh-intro-logo{width:104px;height:104px;display:block;opacity:0;
+  animation:nh-intro-logo 420ms cubic-bezier(.16,1,.3,1) 0ms both}
+.nh-intro-tick{stroke-dasharray:300;stroke-dashoffset:300;
+  animation:nh-intro-tick 680ms cubic-bezier(.65,0,.35,1) 320ms forwards}
+.nh-intro-dot{opacity:0;transform:scale(.4);transform-origin:399.36px 107.52px;
+  animation:nh-intro-dot 280ms cubic-bezier(.34,1.56,.64,1) 620ms forwards}
+@keyframes nh-intro-out{to{opacity:0}}
+@keyframes nh-intro-logo{from{opacity:0;transform:scale(.86)}to{opacity:1;transform:none}}
+@keyframes nh-intro-tick{to{stroke-dashoffset:0}}
+@keyframes nh-intro-dot{to{opacity:1;transform:none}}
+/* 关动效：不画线、直接给完整字形，淡出交给脚本里那次 120ms 的交叉（WAAPI 绕开全局 animation:none）。 */
+html[data-motion=paused] .nh-intro,html[data-motion=paused] .nh-intro-logo,
+html[data-motion=paused] .nh-intro-tick{animation:none!important}
+html[data-motion=paused] .nh-intro{opacity:1}
+html[data-motion=paused] .nh-intro-logo{opacity:1}
+html[data-motion=paused] .nh-intro-tick{stroke-dashoffset:0}
+html[data-motion=paused] .nh-intro-dot{animation:none!important;opacity:1;transform:none}
+@media (prefers-reduced-motion:reduce){
+  .nh-intro,.nh-intro-logo,.nh-intro-tick,.nh-intro-dot{animation:none!important}
+  .nh-intro-logo{opacity:1}
+  .nh-intro-tick{stroke-dashoffset:0}
+  .nh-intro-dot{opacity:1;transform:none}
+}
 </style>
 </head>
 <body>
+<div class="nh-intro" id="nh-intro" aria-hidden="true"><svg class="nh-intro-logo" viewBox="0 0 512 512"><circle cx="230.4" cy="281.6" r="204.8" fill="var(--brand-ink,#3A3A28)"/><circle cx="399.36" cy="107.52" r="107.52" fill="var(--brand-cut,#F4EFE3)"/><circle class="nh-intro-dot" cx="399.36" cy="107.52" r="76.8" fill="var(--brand-accent,#7B8B5E)"/><path class="nh-intro-tick" d="M112.64 307.2 L184.32 378.88 L276.48 235.52" pathLength="300" fill="none" stroke="var(--brand-cut,#F4EFE3)" stroke-width="66.56" stroke-linecap="round" stroke-linejoin="round"/></svg></div>
 <div id="token-hint" class="token-hint" role="alert" hidden></div>
 <section id="platform-setup-wizard" class="platform-setup-wizard" role="dialog" aria-modal="true" aria-labelledby="platform-setup-title" hidden>
   <div class="platform-setup-card surface">
@@ -1933,7 +1961,7 @@ html[data-theme=dark] .journey-step[data-state=current]{background:var(--paper-s
             <div class="panel-heading"><h2 id="connect-title">QQ 接入</h2></div>
             <div class="status-slot"><div id="status" role="status" aria-live="polite">正在检查 QQ 登录状态…</div><p class="status-slot-fit" aria-hidden="true">NapCat 的接口端口（127.0.0.1:3001）在监听，但接口调用失败：这是配置问题，不是没登录，继续扫码解决不了。请核对连接密码是否和 NapCat 里填的一致，以及 3001 端口是否被别的程序占用（换端口或关掉占用它的程序），改完点「重启引擎」。</p></div>
             <div id="install-box"><p id="napcat-engine" role="status">正在检查 NapCat 引擎…</p><p>NapCat 会安装到独立数据目录，不会动你平时使用的电脑版 QQ；移除该目录即可卸载。</p><div class="agent-hint" role="note"><p class="agent-hint-lead">建议让 agent 来装</p><p class="agent-hint-note">把这一段发给它，或者让它直接接手这台电脑 · <a href="https://github.com/ExpertKT/notice-hub" target="_blank" rel="noopener noreferrer">项目地址</a> · <button class="agent-hint-open" type="button" aria-haspopup="dialog">什么是 agent？</button></p></div><details id="napcat-dir-details"><summary>已经自己装过 NapCat？</summary><label class="field"><input id="napcat-dir" type="text" autocomplete="off" placeholder="NapCat 安装目录"></label><button id="napcat-dir-save" class="btn" type="button">保存并重载</button><p id="napcat-dir-result" role="status"></p><p class="connect-hint">目录保存后要重启群务台生效；高级方式：在 .env 写 QQ_DIGEST_NAPCAT_DIR=&lt;目录&gt; 后重启。</p></details><p id="install-result" role="status"></p></div>
-            <div class="connect-actions"><div class="connect-actions-primary"><button id="auto-setup" class="btn ghost" type="button" hidden title="第一次用点这个：下载安装 NapCat、启动引擎并显示登录二维码">一键接入</button><button id="go" class="btn primary" type="button" hidden aria-label="启动 NapCat 并登录" title="只启动引擎并确认登录状态；不会退出电脑版 QQ">启动并登录</button><button id="napcat-connect" class="btn primary" type="button" hidden title="手动起的 NapCat 在跑、群务台连不上它的接口时点这个：按 3001 → 3000 → NapCat 自己配置里的端口逐个试，连上就把地址记下来">帮我连上它</button></div><div class="connect-actions-secondary"><button id="refresh-qr" class="btn" type="button" hidden title="二维码过期或看不清时重新获取一张">刷新二维码</button><button id="restart-napcat" class="btn" type="button" hidden title="引擎卡住、二维码一直不变时点这个：停掉本安装的 NapCat 再启动一次，需要用手机重新扫码">重启引擎</button></div></div>
+            <div class="connect-actions"><div class="connect-actions-primary"><button id="auto-setup" class="btn ghost" type="button" hidden title="第一次用点这个：用随程序附带的安装包装好 NapCat、启动引擎并显示登录二维码">一键接入</button><button id="go" class="btn primary" type="button" hidden aria-label="启动 NapCat 并登录" title="只启动引擎并确认登录状态；不会退出电脑版 QQ">启动并登录</button><button id="napcat-connect" class="btn primary" type="button" hidden title="手动起的 NapCat 在跑、群务台连不上它的接口时点这个：按 3001 → 3000 → NapCat 自己配置里的端口逐个试，连上就把地址记下来">帮我连上它</button></div><div class="connect-actions-secondary"><button id="refresh-qr" class="btn" type="button" hidden title="二维码过期或看不清时重新获取一张">刷新二维码</button><button id="restart-napcat" class="btn" type="button" hidden title="引擎卡住、二维码一直不变时点这个：停掉本安装的 NapCat 再启动一次，需要用手机重新扫码">重启引擎</button></div></div>
             <p id="qq-next-step" class="setting-note" role="status" hidden></p>
             <div id="napcat-connect-help" class="setting-note" role="status" hidden></div>
             <details id="qq-qr-details" open><summary>登录二维码</summary><div id="qrbox"><p id="qr-note">启动 NapCat 后，这里会显示登录二维码。</p><img id="qr" alt="QQ 登录二维码" hidden></div></details>
@@ -1982,16 +2010,19 @@ html[data-theme=dark] .journey-step[data-state=current]{background:var(--paper-s
 </main>
 
 <script>
-// 全站统一的「滚到卡片」判据，guide.js / settings.js / 页面各处共用：
-// 矮目标居中（与历史行为一致）；比视口还高的目标用顶边对齐——center 会把整块大目标居中，
-// 顶边埋进 sticky 页头（8767 实测 #connect 3027px 高，center 落点 connectTop=-1034、页头底边 76）。
-// 顶边对齐时给 scroll-margin-top=页头底边+8，正好落在页头正下方。
+// 全站统一的「滚到卡片」判据，guide.js / settings.js / 页面各处共用：一律顶边对齐。
+// center 会把目标标题推到视口中间甚至页头上方（8767 实测 #connect 3027px 高，center 落点
+// connectTop=-1034、页头底边 76），矮卡也一样找不到标题，所以不再按高度分挡。
+// scroll-margin-top=页头底边+8，正好落在页头正下方；窄屏浮岛是底部标签栏（bottom:0），
+// 它的 bottom 就是视口底边，拿它当留白会把目标推出屏幕，所以窄屏不留顶部空带。
 function scrollTargetIntoView(target, behavior) {
   var header = document.querySelector('.masthead-row');
-  var headerBottom = header ? header.getBoundingClientRect().bottom : 0;
-  var opts = {block: target.getBoundingClientRect().height >= window.innerHeight ? 'start' : 'center'};
+  var rect = header ? header.getBoundingClientRect() : null;
+  var narrow = window.matchMedia('(max-width:760px)').matches;
+  var gap = rect && !narrow ? Math.round(rect.bottom + 8) : 0;
+  var opts = {block: 'start'};
   if (behavior) opts.behavior = behavior;
-  if (opts.block === 'start') target.style.scrollMarginTop = Math.round(headerBottom + 8) + 'px';
+  target.style.scrollMarginTop = gap + 'px';
   target.scrollIntoView(opts);
   return opts.block;
 }
@@ -2457,7 +2488,8 @@ function setThemePreference(value) {
   var label = next === 'auto' ? '跟随系统' : (next === 'dark' ? '深色' : '浅色');
   if (note) note.textContent = persisted ? ('当前：' + label + '（仅保存在此浏览器）') : '无法保存到此浏览器';
 }
-// 强调色：五档预设写 --teal / --teal-soft，深浅主题共用；--teal 同时是主按钮、选中态与焦点环的颜色。
+// 强调色：五档预设只写 --teal；洗色 --teal-soft 由 CSS 用 color-mix 从 --teal 派生，
+// 所以换强调色、切深浅主题都不需要 JS 再记一份实色（旧数据里的 {s} 字段直接忽略）。
 var NH_ACCENTS = ['#5C6B44', '#8B5E74', '#B0713F', '#5E7B8B', '#6E6A5E'];
 function initAccentPreference() {
   var box = document.getElementById('pref-accent');
@@ -2467,12 +2499,10 @@ function initAccentPreference() {
   var buttons = Array.prototype.slice.call(box.querySelectorAll('.accent-swatch'));
   var apply = function (button, persist) {
     var accent = button.getAttribute('data-accent') || '';
-    var soft = button.getAttribute('data-accent-soft') || accent;
     document.documentElement.style.setProperty('--teal', accent);
-    document.documentElement.style.setProperty('--teal-soft', soft);
     buttons.forEach(function (item) { item.setAttribute('aria-checked', item === button ? 'true' : 'false'); });
     if (!persist) return;
-    try { localStorage.setItem('nh_accent', JSON.stringify({a: accent, s: soft})); } catch (error) {}
+    try { localStorage.setItem('nh_accent', JSON.stringify({a: accent})); } catch (error) {}
   };
   var initial = buttons[0];
   if (saved && saved.a) {
@@ -3364,7 +3394,7 @@ function refreshUpcomingRotation() {
    paint 和 syncUpcomingMinHeight 都要用同一套：锁高时必须真按该组的日期文本量，
    拿上一组留下的文案量出来的高度是错的。 */
 function upcomingDateText(group) {
-  if (!group) return '最近到期的事项';
+  if (!group) return '最近无到期的事项';
   if (group.mode === 'now') return '正在进行的事项';
   var date = new Date(group.date + 'T00:00:00');
   var startOfToday = new Date();
@@ -3394,18 +3424,12 @@ function renderUpcomingSlide(animate) {
     var group = upcomingGroups[upcomingIndex];
     var list = document.getElementById('upcoming-tasks');
     list.textContent = '';
-    // 空态跟着内容收缩：有数据时留在 200px 轨道里（切换动画靠它），一件都没有时不再撑着白框。
-    root.classList.toggle('is-empty', !group);
     if (!group) {
       // 一件到期的都没有时也要留在原地：整块连切换按钮一起隐藏，用户就切不回「正在进行」了。
       document.getElementById('upcoming-date').textContent = upcomingDateText(null);
-      // 今天有件数、但全都已逾期（逾期区是收起的）时，说「0 件 / 最近没有到期的事项」等于跟标题打架：
-      // 这两数来自同一份数据，只是逾期那部分被折叠了。用后端给的 today 分组算好的件数说清去向。
-      var held = upcomingOverdueCount;
+      // 今天有件数、但全都已逾期（逾期区是收起的）时，逾期去向由这一行计数说清（「N 件已逾期」）；
+      // 空态本身不再往列表里塞任何 li，列表就是空的，高度交给外层量高函数清锁。
       document.getElementById('upcoming-count').textContent = upcomingCountText(null);
-      list.appendChild(el('li', 'upcoming-more', held
-        ? ('今天的 ' + held + ' 件都已逾期')
-        : '最近没有到期的事项'));
       document.getElementById('upcoming-prev').hidden = true;
       document.getElementById('upcoming-next').hidden = true;
       root.hidden = false;
@@ -3430,8 +3454,8 @@ function renderUpcomingSlide(animate) {
     }
     document.getElementById('upcoming-date').textContent = upcomingDateText(group);
     document.getElementById('upcoming-count').textContent = upcomingCountText(group, upcomingIndex);
-    group.tasks.slice(0, 3).forEach(function (task) { list.appendChild(upcomingCard(task, task.deadline_text)); });
-    if (group.tasks.length > 3) list.appendChild(el('li', 'upcoming-more', '另有 ' + (group.tasks.length - 3) + ' 件'));
+    // 横滑容器里放「另有 N 件」占位卡是多余的：右滑就能看到全部，卡片直接全排进列表。
+    group.tasks.forEach(function (task) { list.appendChild(upcomingCard(task, task.deadline_text)); });
     document.getElementById('upcoming-prev').hidden = upcomingGroups.length < 2;
     document.getElementById('upcoming-next').hidden = upcomingGroups.length < 2;
     root.hidden = false;
@@ -3522,8 +3546,7 @@ function syncUpcomingMinHeight() {
       if (!group.page.length) list.appendChild(el('li', 'upcoming-more', '现在没有正在进行的日程'));
       else group.page.forEach(function (entry) { list.appendChild(upcomingCard(entry.task, entry.span.hint)); });
     } else {
-      group.tasks.slice(0, 3).forEach(function (task) { list.appendChild(upcomingCard(task, task.deadline_text)); });
-      if (group.tasks.length > 3) list.appendChild(el('li', 'upcoming-more', '另有 ' + (group.tasks.length - 3) + ' 件'));
+      group.tasks.forEach(function (task) { list.appendChild(upcomingCard(task, task.deadline_text)); });
     }
     tallest = Math.max(tallest, list.getBoundingClientRect().height);
     if (dateLine) tallestDate = Math.max(tallestDate, dateLine.getBoundingClientRect().height);
@@ -3637,7 +3660,8 @@ function render(data) {
   var laterBlock = section('以后', data.later || []);
   var doneBlock = section('已完成', data.done || [], {className: 'done', collapsed: true});
   var taskBlocks = [todayBlock, weekBlock, candidateBlock, laterBlock, doneBlock].filter(Boolean);
-  var blocks = [todayBlock, calendarPanel, overdueBlock, weekBlock, candidateBlock, laterBlock, doneBlock].filter(Boolean);
+  // 已过期放在全部待办之后、已完成之前（用户要求），序号不变，只是顺序换到末尾那一档。
+  var blocks = [todayBlock, calendarPanel, weekBlock, candidateBlock, laterBlock, overdueBlock, doneBlock].filter(Boolean);
   var root = document.getElementById('tab-tasks');
   // FLIP：重建前先按「文档坐标」记住每张卡片的原位，重建后把被挤动的卡片动画过去，
   // 否则它们是瞬间跳位（用户报的「勾选后下面的待办挤上来没有过渡」）。
@@ -3704,6 +3728,26 @@ function syncTasks() {
     if (window.syncCalendarTasks) window.syncCalendarTasks(data);
     return data;
   });
+}
+
+// 转成待办后把用户带到那张卡上。没填截止时间的任务落在页面最底部的「以后」档，
+// 只弹一句「已同步」时用户还停在收件箱、又看不到卡，会以为没成功（视频里就是这么报的）。
+// 返回卡片所在分档的标题（今天/本周/以后…），提示文案用它说明落在哪一档。
+function revealTaskCard(taskId) {
+  var tabButton = document.getElementById('tab-tasks-button');
+  if (tabButton && !tabButton.classList.contains('active')) tabButton.click();
+  var card = document.getElementById('task-' + taskId);
+  if (!card) return '';
+  var block = card.closest ? card.closest('.section') : null;
+  var title = block ? block.querySelector('.section-title') : null;
+  // 重放一次进入动画，当「就是这张新卡」的落点提示；is-new 平时只在首次渲染时加一次。
+  card.classList.remove('is-new');
+  void card.offsetWidth;
+  card.classList.add('is-new');
+  // 用 instant：html 上写了 scroll-behavior:smooth，「以后」档在页面最底部，从收件箱过去要滑三千多像素，
+  // 等它滑完高亮（240ms）早结束了，用户看到的还是一张普通卡。直接落位，动画才落在新卡上。
+  scrollTargetIntoView(card, 'instant');
+  return title ? title.textContent.trim() : '';
 }
 
 function refreshChaoxingExpiredBanner() {
@@ -4506,7 +4550,10 @@ function renderInboxItem(item) {
       item.task_id = result.task_id;
       promote.textContent = '已转待办';
       promote.setAttribute('aria-label', '已转成待办');
-      syncTasks().then(function () { showFeedback('通知已转成待办并同步到待办页', 'success'); }, function (error) { showFeedback('已转成待办，但待办页刷新失败：' + error.message, 'error', loadTasks); });
+      syncTasks().then(function () {
+        var lane = revealTaskCard(result.task_id);
+        showFeedback(lane ? '通知已转成待办，放在「' + lane + '」' : '通知已转成待办，已同步到待办页', 'success');
+      }, function (error) { showFeedback('已转成待办，但待办页刷新失败：' + error.message, 'error', loadTasks); });
       loadInbox(false);
     }).catch(function (error) {
       promote.disabled = false;
@@ -4638,7 +4685,10 @@ function renderEventPanel(item, events, content) {
         if (!result || !result.ok) throw new Error((result && result.error) || '待办没建成');
         item.task_id = result.task_id;
         add.textContent = '已加进待办';
-        syncTasks().then(function () { showFeedback('已加进待办：' + title, 'success'); }, function () {});
+        syncTasks().then(function () {
+          var lane = revealTaskCard(result.task_id);
+          showFeedback('已加进待办' + (lane ? '，放在「' + lane + '」' : '') + '：' + title, 'success');
+        }, function () {});
       }).catch(function (error) {
         add.disabled = false;
         add.textContent = '重试';
@@ -5269,21 +5319,21 @@ function show(step){
   var copy=WIZ_COPY[step]||WIZ_COPY[1];
   var title=document.getElementById('platform-setup-title'),intro=document.getElementById('platform-setup-intro');
   if(title)title.textContent=copy[0];
-  if(intro){intro.hidden=step!==1;intro.textContent=copy[1];}
+  if(intro){intro.hidden=step===4;intro.textContent=copy[1];}
   if(step!==4)pubTunnelStop(wizardTunnel);else pubTunnelSync(wizardTunnel);
 }
 // 首屏不再自动弹欢迎框（用户要求「不要弹窗」）：入口在右栏「关于与支持」的「使用须知」，点了才开。
 // 所以向导与欢迎框之间不需要再互斥：一个开着另一个本来就不会自己出来。
 function openWizard(step){if(!w)return;if(new URLSearchParams(location.search).get('nowiz')==='1')return;var noticeModal=document.getElementById('announce-modal');if(noticeModal)noticeModal.hidden=true;w.hidden=false;show(step||1);}
-function closeWizard(){if(!w)return;pubTunnelStop(wizardTunnel);w.hidden=true;localStorage.setItem(WKEY,'1');refreshBanner();if(typeof fetchHostingStatus==='function'){try{fetchHostingStatus();}catch(error){}}}
+function closeWizard(){if(!w)return;pubTunnelStop(wizardTunnel);w.hidden=true;localStorage.setItem(WKEY,'1');refreshBanner();if(typeof fetchHostingStatus==='function'){try{fetchHostingStatus();}catch(error){}}maybeOpenUpdateGuide();}
 function selectedKeys(){return Object.keys(chosen).filter(function(k){return chosen[k];});}
 var setupTargets={qq:'connect',wechat:'wechat-settings-card',dingtalk:'dingtalk-settings-card',chaoxing:'chaoxing-settings-card',push:'push-settings',llm:'llm-settings'};
 // 「去配置」的落点不能赌固定 150ms：目标卡片是异步拉数据后才填内容的，滚完之后高度还在变
 // （8767 实测 #connect 在 1000→2500ms 间从 3027 涨到 3047，落点被推走 20px）。
 // 改成：目标出现且有高度、连续两帧高度不变才滚；滚完后版面再变，校正一次。
-// 比视口还高的目标用 block:'start'（先给 scroll-margin-top=页头高+8）——center 会把整块
-// 大目标居中，顶边埋进 sticky 页头（实测 connectTop=-1034、页头底边 76）。
-// 判据在共用 helper scrollTargetIntoView（矮 center / 超高 start+margin），这里只补 tabindex 与 focus。
+// 一律 block:'start' + scroll-margin-top=页头底边+8——center 会把整块目标居中，顶边埋进
+// sticky 页头（实测 connectTop=-1034、页头底边 76），矮卡也一样把标题推到视口中间。
+// 判据在共用 helper scrollTargetIntoView（一律 start + scroll-margin-top，窄屏 gap=0），这里只补 tabindex 与 focus。
 function scrollWizardTarget(target){
   scrollTargetIntoView(target, 'smooth');
   target.setAttribute('tabindex','-1');
@@ -5572,5 +5622,160 @@ maybeOpenUpdateGuide();
     </div>
   </div>
 </div>
+<script>
+/* 开场遮罩的下场：animationend 到了就摘节点，setTimeout 兜底（后台标签页动画会被挂起，
+   只挂 animationend 的话切回来会看到一层罩子）。关动效时补一次 120ms 的交叉——
+   全局规则把 CSS 动画全关了，WAAPI 不受它影响。 */
+(function () {
+  var el = document.getElementById('nh-intro');
+  if (!el) return;
+  var gone = false;
+  function lift() {
+    if (gone) return;
+    gone = true;
+    if (el.parentNode) el.parentNode.removeChild(el);
+  }
+  var paused = document.documentElement.getAttribute('data-motion') === 'paused' ||
+    (window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
+  if (paused) {
+    if (el.animate) el.animate([{ opacity: 1 }, { opacity: 0 }], { duration: 120, easing: 'linear' })
+      .addEventListener('finish', lift);
+    window.setTimeout(lift, 120 + 150);
+    return;
+  }
+  el.addEventListener('animationend', function (e) {
+    if (e.target === el && e.animationName === 'nh-intro-out') lift();
+  });
+  window.setTimeout(lift, 1400 + 350 + 150);
+})();
+</script>
+<script>
+/* 「模型抽事件要素」「事件条目自动修复」两个开关同在这一组：LLM 卡的 DOM 由 settings.js 用 innerHTML 建，
+   还会整块重建，所以这里等它出现再往同一组里补行，勾一下就存（和设置页那个开关同款）。
+   样式全部复用同组现成的 .field / .settings-row-actions，没有新增 CSS。 */
+(function () {
+  var TOGGLE_ID = 'llm-events-enabled';
+  var TOGGLES = [
+    {
+      id: TOGGLE_ID,
+      state: 'events_enabled',
+      field: 'llm_events_enabled',
+      label: '模型抽事件要素',
+      hint: '规则没认出时间地点时，交给模型再读一遍；关掉就只用规则。',
+      on: '已打开',
+      off: '已关闭，只用规则'
+    },
+    {
+      id: 'llm-events-repair-enabled',
+      state: 'events_repair_enabled',
+      field: 'llm_events_repair_enabled',
+      label: '事件条目自动修复',
+      hint: '模型返回的事件里有不合规条目时，再问一次只修那几条；关掉就直接丢弃不合规条目。',
+      on: '已打开',
+      off: '已关闭，不合规条目直接丢弃'
+    }
+  ];
+  var saved = {};
+
+  function noteId(toggle) { return toggle.id + '-result'; }
+
+  function aiRows() {
+    var title = document.getElementById('llm-settings');
+    if (!title) return null;
+    // 同一个面板里有三组 .settings-rows（自动化选项 / 历史回溯 / AI），
+    // querySelector 会拿到第一组，必须从标题往后找到属于 AI 的那一组。
+    for (var sib = title.nextElementSibling; sib; sib = sib.nextElementSibling) {
+      if (sib.classList.contains('settings-group-title')) break;
+      if (sib.classList.contains('settings-rows')) return sib;
+    }
+    return null;
+  }
+
+  function setNote(toggle, text) {
+    var note = document.getElementById(noteId(toggle));
+    if (note) note.textContent = text;
+  }
+
+  function mountOne(toggle) {
+    if (document.getElementById(toggle.id)) return;
+    var rows = aiRows();
+    if (!rows) return;
+    var row = document.createElement('label');
+    row.className = 'field';
+    row.innerHTML = '<span>' + toggle.label + '<small>' + toggle.hint + '</small></span>' +
+      '<input id="' + toggle.id + '" type="checkbox">';
+    var actions = rows.querySelector('.settings-row-actions');
+    rows.insertBefore(row, actions || null);
+    var note = document.createElement('p');
+    note.id = noteId(toggle);
+    note.className = 'setting-note';
+    note.setAttribute('role', 'status');
+    note.setAttribute('aria-live', 'polite');
+    // 状态文案挂进开关自己这一行：塞进 .settings-row-actions 会和「不用 AI」那段说明并排，
+    // 1280 宽下读成「现在没有用 AI…已打开」。.field 本身 flex-wrap:wrap，note 自然落到下一行。
+    row.appendChild(note);
+    var input = document.getElementById(toggle.id);
+    input.checked = saved[toggle.id] !== false;
+    input.addEventListener('change', function () { save(toggle, input); });
+  }
+
+  function mount() {
+    for (var i = 0; i < TOGGLES.length; i++) mountOne(TOGGLES[i]);
+  }
+
+  function load() {
+    api('/api/meta').then(function (data) {
+      var state = data && data.llm;
+      if (!state) return;
+      for (var i = 0; i < TOGGLES.length; i++) {
+        var toggle = TOGGLES[i];
+        if (typeof state[toggle.state] !== 'boolean') continue;
+        saved[toggle.id] = state[toggle.state];
+        var input = document.getElementById(toggle.id);
+        if (input && !input.disabled) input.checked = saved[toggle.id];
+        setNote(toggle, saved[toggle.id] ? toggle.on : toggle.off);
+      }
+    }).catch(function () {});
+  }
+
+  function save(toggle, input) {
+    var wanted = input.checked;
+    var body = {};
+    body[toggle.field] = wanted;
+    input.disabled = true;
+    setNote(toggle, '正在保存…');
+    api('/api/settings', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify(body)
+    }).then(function (result) {
+      if (!result.ok) throw new Error(result.error || '服务端未保存设置');
+      saved[toggle.id] = wanted;
+      setNote(toggle, wanted ? toggle.on : toggle.off);
+      showFeedback(toggle.label + (wanted ? '已打开' : '已关闭'), 'success');
+    }).catch(function (error) {
+      input.checked = saved[toggle.id] !== false;
+      setNote(toggle, '没存上，已恢复原状态：' + error.message);
+      showFeedback(toggle.label + '没存上：' + error.message, 'error', function () {
+        var again = document.getElementById(toggle.id);
+        if (!again) return;
+        again.checked = !saved[toggle.id];
+        save(toggle, again);
+      });
+    }).then(function () { input.disabled = false; });
+  }
+
+  mount();
+  load();
+  if (window.MutationObserver) {
+    // 面板被重建后开关会一起消失，补回来；自己插的那一下先认出来，免得来回触发。
+    new MutationObserver(function () {
+      for (var i = 0; i < TOGGLES.length; i++) {
+        if (!document.getElementById(TOGGLES[i].id)) { mount(); load(); return; }
+      }
+    }).observe(document.documentElement, {childList: true, subtree: true});
+  }
+})();
+</script>
 </body>
 </html>

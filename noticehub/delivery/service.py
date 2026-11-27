@@ -15,6 +15,7 @@ import html as html_module
 import logging
 import sqlite3
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
@@ -25,10 +26,16 @@ from noticehub.qq.bot import BotRunner
 from noticehub.ingest.catchup import NapCatClient, backfill
 from noticehub.receivers.chaoxing_receiver import ChaoxingReader
 from noticehub.platform.config import Settings, ensure_dirs
+from noticehub.platform import tracing
 from noticehub.receivers.dingtalk_receiver import DingTalkLocalReader
 from noticehub.domain.events import event_level_blocks, merge_extracted_event
 from noticehub.domain.message import MessageEvent
-from noticehub.ingest.event_extract import CONFIDENCE_RANK, extract_events
+from noticehub.ingest.event_extract import (
+    CONFIDENCE_RANK,
+    extract_events,
+    extract_events_llm_status,
+    merge_model_events,
+)
 from noticehub.infrastructure.notify import PushManager
 from noticehub.delivery.push import build_pushers
 from noticehub.receivers.receiver import OneBotReceiver
@@ -58,6 +65,11 @@ WARN_REPEAT_SECONDS = 30 * 60
 CANDIDATE_SCAN_LIMIT = 30
 # 各种文案截断，避免一条消息把日志/推送撑坏。
 TEXT_LIMIT = 60
+# 预取好事件的条目把结果藏在这个键下：回填路径一条消息会合并两次（过滤一次、
+# `_sync_tasks` 再合一次），第二次直接用这份结果，不再问一遍模型。
+PREFETCHED_EVENTS = "_prefetched_events"
+# 预取事件最多开几个线程：本机 Ollama 常驻并发有限，再多人就是在服务端排队。
+EVENT_PREFETCH_WORKERS = 4
 
 
 def _as_int(value: Any, default: int = 0) -> int:
@@ -736,13 +748,122 @@ class DigestService:
     def _sync_tasks(self, digest: Digest) -> list[dict[str, Any]]:
         return schedule.sync_tasks(self, digest)
 
-    def _merge_extracted_event(self, item: dict[str, Any], *, not_before: dt.datetime | None = None) -> str:
-        """把规则抽出来的时间/地点并进条目；返回最高置信度（无事件给空串）。"""
+    def _events_model_available(self) -> bool:
+        """模型兜底是否可用：开关开着、LLM 通道启用、并且真的配了密钥。
+
+        `chat_completion` 没有密钥必然抛错，这里先挡住，免得每条消息刷一条 warning。
+        """
+        settings = self.settings
+        if not bool(getattr(settings, "llm_events_enabled", True)):
+            return False
+        if not bool(getattr(settings, "llm_active", False)):
+            return False
+        return bool(str(getattr(settings, "dashscope_api_key", "") or "").strip())
+
+    def _events_for_text(
+        self, text: str, *, model_budget: float | None = None, model_available: bool | None = None
+    ) -> list[dict[str, Any]]:
+        """抽事件：先走规则（不联网）；规则没抽到、或者只抽到「有地点没时间」的 low 时，
+        模型可用才问一次模型补时间。只算不写，条目由调用方合并。
+
+        ``model_budget`` 是本轮还剩多少秒能花在问模型上（None = 不限）。额度用完就不再发
+        请求，规则结果照用；剩余额度由调用方按 monotonic 截止时间重算，这里不算账。
+        ``model_available`` 给并发路径用：池外先算一次，免得 worker 里各自读设置。
+        """
+        events = extract_events(text, min_level="low")
+        # 规则只抽到「有地点没时间」的 low 时也别急着定稿：这种句子模型往往能补出
+        # 「下周」「当天」这类时间，规则抢答会让待办少一个截止时间。
+        place_only = bool(events) and all(
+            not (event.get("when_start") or event.get("when_end")) for event in events
+        )
+        if not events or place_only:
+            if model_budget is not None and model_budget <= 0:
+                return events
+            if model_available is None:
+                model_available = self._events_model_available()
+            if model_available:
+                modeled, error = extract_events_llm_status(
+                    text, self.settings, model_budget=model_budget
+                )
+                # 模型答没答、答成什么样，记一处给页面看：合法空数组算「模型说没有事件」，
+                # 不记原因；只有真没答上来才留一条解释。
+                self._note_events_error(error)
+                # 问模型只为补字段：规则结果是底座，模型只补充/覆盖它确实给了的字段，
+                # 配不上的模型条目追加，一条都不许丢（含已经抽到的地点）。
+                events = merge_model_events(events, modeled)
+        return events
+
+    def _note_events_error(self, error: str) -> None:
+        """把「模型没答上来」的原因写进 meta；成功（含「模型说没有事件」）时清空。
+
+        历史回填在 worker 线程里并发跑这条路：Store 每次调用各开一条连接（WAL），
+        并发写同一条 meta 本身是安全的；这里仍然兜住异常，因为一条消息的解释不值得
+        拖垮整批回填。
+        """
+        try:
+            self.store.meta_set("llm_events_error", str(error or "")[:400])
+        except Exception:  # noqa: BLE001 —— 记账失败只影响页面解释，不影响抽事件
+            LOGGER.warning("事件失败原因写入失败", exc_info=True)
+
+    def _prefetch_events(
+        self, items: Sequence[dict[str, Any]]
+    ) -> dict[int, list[dict[str, Any]]]:
+        """只把「拿事件」这一步并发跑完，结果挂到条目上并返回 ``{id(item): events}``。
+
+        历史回填一次几百条，串行问模型太慢；并发只限这一步——合并、判门槛、写库仍在
+        调用方按原顺序串行做，所以结果与逐条跑逐字相同。单条抛异常当「没抽到」，
+        不能因为一条消息把整批回填拖垮。
+        """
+        queue = list(items)
+        if not queue:
+            return {}
+        model_available = self._events_model_available()
+        # KS-T5 埋点：worker 线程不继承 ContextVar，提交前在主线程取 parent，
+        # take() 内 bind_parent 显式接上；关闭态 current_run_id() 为 None，零开销。
+        pool_parent = tracing.current_run_id()
+
+        def take(item: dict[str, Any]) -> list[dict[str, Any]]:
+            with tracing.bind_parent(pool_parent):
+                with tracing.span("events.prefetch.item"):
+                    # 取文本也一并纳入兜底：任何一条取不到文本都不该拖垮整批回填。
+                    try:
+                        text = str(getattr(item.get("message"), "text", "") or "")
+                        if not text.strip():
+                            return []
+                        return self._events_for_text(text, model_available=model_available)
+                    except Exception:  # noqa: BLE001 - 单条失败只少这条的时间/地点，回填照走
+                        LOGGER.warning("历史摘要取事件失败，本条按规则结果处理", exc_info=True)
+                        return []
+
+        with tracing.span("events.prefetch", queue_n=len(queue),
+                          workers=min(EVENT_PREFETCH_WORKERS, len(queue))):
+            with ThreadPoolExecutor(max_workers=min(EVENT_PREFETCH_WORKERS, len(queue))) as pool:
+                results = list(pool.map(take, queue))
+        prefetched: dict[int, list[dict[str, Any]]] = {}
+        for item, events in zip(queue, results):
+            item[PREFETCHED_EVENTS] = events
+            prefetched[id(item)] = events
+        return prefetched
+
+    def _merge_extracted_event(
+        self,
+        item: dict[str, Any],
+        *,
+        not_before: dt.datetime | None = None,
+        model_budget: float | None = None,
+    ) -> str:
+        """把抽出来的时间/地点并进条目；返回最高置信度（无事件给空串）。
+
+        预取过的条目（``PREFETCHED_EVENTS``）直接用那份结果，不再问一遍模型；其余情况
+        现场按「规则 → 模型」抽。两路结果都交给同一个合并函数，模型故障不改变原有行为。
+        """
         message = item.get("message")
         text = str(getattr(message, "text", "") or "")
         if not text.strip():
             return ""
-        events = extract_events(text, min_level="medium")
+        events = item.get(PREFETCHED_EVENTS)
+        if events is None:
+            events = self._events_for_text(text, model_budget=model_budget)
         return merge_extracted_event(
             item, events, not_before=not_before, confidence_rank=CONFIDENCE_RANK
         )
@@ -1269,6 +1390,14 @@ class DigestService:
     def _channel_texts(self) -> list[str]:
         return [str(pusher.describe()) for pusher in self.push_manager().pushers]
 
+    def _events_error(self) -> str:
+        """模型抽事件没答成的原因；读不出来按「没有原因」处理，页面不能因此 500。"""
+        try:
+            return self.store.meta_get("llm_events_error", "")
+        except Exception:  # noqa: BLE001
+            self.logger.exception("事件失败原因读取失败")
+            return ""
+
     def _llm_payload(self) -> dict[str, Any]:
         return {
             "enabled": bool(self.settings.llm_enabled),
@@ -1278,6 +1407,11 @@ class DigestService:
             "fallbacks_total": _as_int(self.store.meta_get("llm_fallbacks_total", "0")),
             "last_error": self.last_llm_error,
             "last_error_at": iso(self.last_llm_error_at) if self.last_llm_error_at else "",
+            # 语义判定（notice/suspect/noise）失败的原因：这时候摘要退回规则，
+            # 界面上要说清「模型没参与判定」，别让用户以为通知真的没了。
+            "verdict_error": self.store.meta_get("llm_verdict_error", ""),
+            # 事件要素抽取失败的原因：与判定同理，「模型没答」和「模型说没有事件」要分得开。
+            "events_error": self._events_error(),
         }
 
     def _push_payload(self, now: dt.datetime) -> dict[str, Any]:
@@ -1368,12 +1502,21 @@ class DigestService:
         except Exception:  # noqa: BLE001
             self.logger.exception("纠错统计读取失败")
             insights = []
+        try:
+            # 语义判定失败的原因：界面要说清「模型没参与判定」，别让用户以为通知没了。
+            verdict_error = self.store.meta_get("llm_verdict_error", "")
+        except Exception:  # noqa: BLE001
+            self.logger.exception("判定失败原因读取失败")
+            verdict_error = ""
         return {
             "groups": [self.settings.group_name(str(group)) for group in self.settings.group_whitelist],
             "channels": channels,
             "reminders": self._reminders_summary(),
             "started_at": iso(self.started_at) if self.started_at else "",
             "insights": insights,
+            "verdict_error": verdict_error,
+            # 事件要素抽取失败的原因（见 :meth:`_events_error`，读失败退空串）。
+            "events_error": self._events_error(),
         }
 
 

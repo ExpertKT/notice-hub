@@ -34,6 +34,7 @@ from noticehub.platform.retry import (
     call_with_retries,
     llm_should_retry,
 )
+from noticehub.platform import tracing
 
 LOGGER = logging.getLogger(__name__)
 
@@ -831,52 +832,90 @@ def chat_completion(
     *,
     model: str = "",
     timeout: int = 60,
-    max_tokens: int = 600,
+    max_tokens: int | None = 600,
+    response_format: dict | None = None,
+    temperature: float = 0.1,
+    thinking_fallback: bool = False,
+    min_timeout: int = 15,
 ) -> str:
+    """调一次 OpenAI 兼容的 chat/completions。
+
+    key 可选：本机 Ollama 这类后端不需要 key，没有就干脆不发 Authorization。
+    ``max_tokens=None`` 表示 payload 里不写该字段（有的后端不认）。
+    ``thinking_fallback`` 为真时 content 为空串就退回去取 ``thinking``——
+    推理模型把 token 全花在 reasoning 上时，正文在 thinking 里。
+    ``min_timeout`` 是给 urlopen 的超时下限，调用方传 0 表示尊重自己的 timeout。
+    """
     key = str(getattr(settings, "dashscope_api_key", "") or "")
-    if not key:
-        raise AttachmentError("未配置 DASHSCOPE_API_KEY")
     name = str(model or getattr(settings, "dashscope_model", "") or "")
     endpoint = str(getattr(settings, "dashscope_endpoint", "") or "")
     payload: dict[str, Any] = {
         "model": name,
-        "temperature": 0.1,
-        "max_tokens": int(max_tokens),
+        "temperature": float(temperature),
+        # 有的推理模型（本机 Ollama 的 qwen3.5 等）不认 enable_thinking，
+        # 会把 max_tokens 全花在 reasoning 上、content 返回空串；这一档必须带上。
+        "reasoning_effort": "none",
         "messages": messages,
     }
+    if max_tokens is not None:
+        payload["max_tokens"] = int(max_tokens)
     if name.lower().startswith("qwen3"):
         payload["enable_thinking"] = False
-    budget = max(15, int(timeout))
+    if response_format:
+        payload["response_format"] = response_format
+    budget = max(int(min_timeout), int(timeout))
+    headers = {"Content-Type": "application/json"}
+    if key:
+        headers["Authorization"] = "Bearer %s" % key
 
-    def _attempt() -> str:
+    def _post(body: dict[str, Any]) -> str:
         request = urllib.request.Request(
             endpoint,
-            data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
-            headers={
-                "Authorization": "Bearer %s" % key,
-                "Content-Type": "application/json",
-            },
+            data=json.dumps(body, ensure_ascii=False).encode("utf-8"),
+            headers=dict(headers),
             method="POST",
         )
-        try:
-            with urllib.request.urlopen(request, timeout=budget) as response:
-                raw = response.read().decode("utf-8", errors="replace")
-        except urllib.error.HTTPError as error:
-            detail = error.read().decode("utf-8", errors="replace")[:300]
-            raise LLMRequestError(
-                "大模型 HTTP %s: %s" % (error.code, detail), status=int(error.code)
-            ) from error
-        except (urllib.error.URLError, TimeoutError, OSError) as error:
-            raise LLMRequestError("大模型请求失败：%s" % error) from error
+        # KS-T5 埋点：只包裹 urlopen+read，不改业务逻辑；attempt 由 _attempt 闭包计数。
+        with tracing.span("llm.http", transport="urllib", budget=budget, attempt=attempt_no) as _rid:
+            try:
+                with urllib.request.urlopen(request, timeout=budget) as response:
+                    raw = response.read().decode("utf-8", errors="replace")
+            except urllib.error.HTTPError as error:
+                detail = error.read().decode("utf-8", errors="replace")[:300]
+                raise LLMRequestError(
+                    "大模型 HTTP %s: %s" % (error.code, detail), status=int(error.code)
+                ) from error
+            except (urllib.error.URLError, TimeoutError, OSError) as error:
+                raise LLMRequestError("大模型请求失败：%s" % error) from error
         try:
             body = json.loads(raw)
         except json.JSONDecodeError as error:
             raise LLMResponseError("大模型返回非 JSON：%s" % error) from error
         try:
-            content = body["choices"][0]["message"]["content"]
+            message = body["choices"][0]["message"]
         except (KeyError, IndexError, TypeError) as error:
             raise LLMResponseError("大模型返回格式异常") from error
+        content = message.get("content") if isinstance(message, dict) else None
+        if thinking_fallback and isinstance(message, dict) and not str(content or "").strip():
+            content = message.get("thinking")
         return str(content or "").strip()
+
+    attempt_no = 0
+
+    def _attempt() -> str:
+        nonlocal attempt_no
+        attempt_no += 1
+        try:
+            return _post(payload)
+        except LLMRequestError as error:
+            # 不认 response_format 的老模型/自建端点会把整次请求打回（400/404/422）。
+            # 在同一次尝试里摘掉这个字段再发一次：重试次数不翻倍，其它状态码照原样抛。
+            # 不做这一步，各条调用线会静默降级成规则，而设置页「测试连接」（不带这个
+            # 字段）照样显示已连通——同一个事实两个答案。
+            if "response_format" not in payload or getattr(error, "status", None) not in (400, 404, 422):
+                raise
+            LOGGER.warning("模型不支持 response_format（HTTP %s），去掉后重试一次", error.status)
+            return _post({key: value for key, value in payload.items() if key != "response_format"})
 
     try:
         return call_with_retries(
@@ -940,6 +979,7 @@ def summarize_document(text: str, settings: Any, name: str) -> str:
         model=str(getattr(settings, "dashscope_model", "") or ""),
         timeout=int(getattr(settings, "llm_timeout", 60) or 60),
         max_tokens=2400,
+        thinking_fallback=True,   # 本机推理模型会把正文放进 thinking，别让摘要变成空串
     )
     return _format_document_reply(reply)
 
@@ -972,6 +1012,7 @@ def image_bytes_text(raw: bytes, suffix: str, settings: Any) -> str:
         model=str(getattr(settings, "vision_model", "") or ""),
         timeout=max(15, int(getattr(settings, "http_timeout", 15) or 15) * 5),
         max_tokens=2000,
+        thinking_fallback=True,   # 同上：视觉模型也可能只把正文写进 thinking
     )
 
 

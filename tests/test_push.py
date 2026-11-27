@@ -573,3 +573,62 @@ class ScheduleGroupNameFallbackTest(unittest.TestCase):
         self.assertNotIn("计算机261通知群", digest.body)
         self.assertIn("读取群名失败，推送里先显示群号", "\n".join(logs.output))
 
+
+class ScheduleVerdictTest(unittest.TestCase):
+    """自动摘要在筛选前用模型判定；判定拿不到或失败就退回规则，推送流程不许被带崩。"""
+
+    def setUp(self) -> None:
+        root = Path(tempfile.mkdtemp(prefix="nh-verdict-"))
+        self.addCleanup(shutil.rmtree, root, ignore_errors=True)
+        self.store = Store(root / "push.sqlite3")
+        self.store.insert_message(
+            msg_id="m1",
+            group_id="g1",
+            group_name="学院通知群",
+            content="这个作业到底什么时候交啊？",
+            received_at=NOW - dt.timedelta(minutes=30),
+        )
+        self.settings = Settings(
+            group_whitelist=("g1",),
+            window_minutes=5,
+            llm_enabled=True,
+            llm_backend="ollama",
+        )
+
+    def test_stored_verdict_is_reused_without_asking_the_model_again(self) -> None:
+        self.store.save_mark("m1", "notice", "写了要交作业", "llm")
+        host = FakeScheduleHost(self.store, self.settings)
+        with mock.patch("noticehub.web.inbox.classify_rows") as classify:
+            produced = schedule.tick(NOW, service=host)
+
+        classify.assert_not_called()
+        self.assertEqual([item["msg_id"] for item in produced[0].items], ["m1"])
+        self.assertEqual(produced[0].items[0]["verdict_method"], "llm")
+
+    def test_fresh_verdict_from_this_batch_counts_immediately(self) -> None:
+        host = FakeScheduleHost(self.store, self.settings)
+        fresh = {"m1": {"verdict": "notice", "reason": "问了交作业的事", "method": "llm"}}
+        with mock.patch("noticehub.web.inbox.classify_rows", return_value=fresh):
+            produced = schedule.tick(NOW, service=host)
+
+        self.assertEqual([item["msg_id"] for item in produced[0].items], ["m1"])
+
+    def test_a_broken_classifier_falls_back_to_the_rules(self) -> None:
+        host = FakeScheduleHost(self.store, self.settings)
+        with mock.patch("noticehub.web.inbox.classify_rows", side_effect=RuntimeError("模型挂了")):
+            with self.assertLogs("noticehub.application.schedule", level="WARNING") as logs:
+                produced = schedule.tick(NOW, service=host)
+
+        self.assertIn("LLM 语义判定失败", "\n".join(logs.output))
+        self.assertEqual(produced[0].items, [])
+        self.assertEqual(produced[0].kind, "silent")
+
+    def test_classification_is_skipped_when_the_model_is_off(self) -> None:
+        host = FakeScheduleHost(self.store, self.settings)
+        host.settings = Settings(group_whitelist=("g1",), window_minutes=5, llm_enabled=False)
+        with mock.patch("noticehub.web.inbox.classify_rows") as classify:
+            produced = schedule.tick(NOW, service=host)
+
+        classify.assert_not_called()
+        self.assertEqual(produced[0].items, [])
+

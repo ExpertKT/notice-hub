@@ -709,7 +709,7 @@ class NapcatAdminTests(unittest.TestCase):
             with patch.object(na, "detect_boot", return_value=None), patch.object(na, "find_qq_exe", return_value=qq), patch.object(na, "_ports", return_value=set()):
                 result = na.launch(S())
         self.assertFalse(result["ok"])
-        self.assertIn("自动下载并安装 NapCat", result["error"])
+        self.assertIn("一键接入", result["error"])
         self.assertIn("<数据目录>\\napcat\\", result["error"])
         self.assertNotIn(na.NAPCAT_DOWNLOAD_URL, result["error"])
 
@@ -851,7 +851,7 @@ class NapcatAdminTests(unittest.TestCase):
             payload = self._fake_zip()
             na._LAST_INSTALL_ROOT = None
             qq = self._make_qq_file(td)
-            with patch.dict(na.NAPCAT_KNOWN_SHA256, {na.NAPCAT_VERSION: hashlib.sha256(payload).hexdigest()}, clear=True), patch.dict(os.environ, {"QQ_DIGEST_DATA_DIR": td}, clear=False), patch.object(na, "find_qq_exe", return_value=qq), patch.object(na.urllib.request, "urlopen", return_value=Response(payload)):
+            with patch.dict(na.NAPCAT_KNOWN_SHA256, {na.NAPCAT_VERSION: hashlib.sha256(payload).hexdigest()}, clear=True), patch.object(na, "bundled_package", return_value=None), patch.dict(os.environ, {"QQ_DIGEST_DATA_DIR": td}, clear=False), patch.object(na, "find_qq_exe", return_value=qq), patch.object(na.urllib.request, "urlopen", return_value=Response(payload)):
                 result = na.install(settings)
                 # detect_boot() 必须在这个 patch 作用域里调：它靠 find_qq_exe 找 QQ，
                 # 出了这个块 patch 就撤销，没装 QQ 的机器（CI runner）上会返回 None，
@@ -955,7 +955,9 @@ class NapcatAdminTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             settings = type("Settings", (), {"data_dir": Path(td)})()
             qq = self._make_qq_file(td)
-            with patch.object(na, "_registry_qq_exe", return_value=qq), patch.object(na.urllib.request, "urlopen", side_effect=OSError("offline")):
+            # 仓库根现在真带着 vendor/NapCat.Shell.zip（开发态 bundled_package() 会找到它），
+            # 这条测的是「没有随包文件时的下载失败」，所以把内置包显式钉成没有。
+            with patch.object(na, "bundled_package", return_value=None), patch.object(na, "_registry_qq_exe", return_value=qq), patch.object(na.urllib.request, "urlopen", side_effect=OSError("offline")):
                 result = na.install(settings)
             self.assertFalse(result["ok"])
             self.assertIn("失败", result["error"])
@@ -967,7 +969,7 @@ class NapcatAdminTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             settings = type("Settings", (), {"data_dir": Path(td)})()
             qq = self._make_qq_file(td)
-            with patch.object(na, "_registry_qq_exe", return_value=qq), patch.object(na.urllib.request, "urlopen", return_value=Response(b"<html>not zip</html>")):
+            with patch.object(na, "bundled_package", return_value=None), patch.object(na, "_registry_qq_exe", return_value=qq), patch.object(na.urllib.request, "urlopen", return_value=Response(b"<html>not zip</html>")):
                 result = na.install(settings)
             self.assertFalse(result["ok"])
             self.assertIn("不是有效的压缩包", result["error"])
@@ -981,7 +983,7 @@ class NapcatAdminTests(unittest.TestCase):
             qq = self._make_qq_file(td)
             payload = self._fake_zip(True)
             # 哈希登记上，确保走到路径校验（否则会先被「未登记哈希」挡住）
-            with patch.dict(na.NAPCAT_KNOWN_SHA256, {na.NAPCAT_VERSION: hashlib.sha256(payload).hexdigest()}, clear=True), patch.object(na, "find_qq_exe", return_value=qq), patch.object(na.urllib.request, "urlopen", return_value=Response(payload)):
+            with patch.dict(na.NAPCAT_KNOWN_SHA256, {na.NAPCAT_VERSION: hashlib.sha256(payload).hexdigest()}, clear=True), patch.object(na, "bundled_package", return_value=None), patch.object(na, "find_qq_exe", return_value=qq), patch.object(na.urllib.request, "urlopen", return_value=Response(payload)):
                 result = na.install(settings)
             self.assertFalse(result["ok"])
             self.assertFalse((Path(td).parent / "evil.txt").exists())
@@ -994,11 +996,84 @@ class NapcatAdminTests(unittest.TestCase):
             settings = type("Settings", (), {"data_dir": Path(td)})()
             qq = self._make_qq_file(td)
             payload = self._fake_zip()
-            with patch.dict(na.NAPCAT_KNOWN_SHA256, {na.NAPCAT_VERSION: "0" * 64}, clear=True), patch.object(na, "find_qq_exe", return_value=qq), patch.object(na.urllib.request, "urlopen", return_value=Response(payload)):
+            with patch.dict(na.NAPCAT_KNOWN_SHA256, {na.NAPCAT_VERSION: "0" * 64}, clear=True), patch.object(na, "bundled_package", return_value=None), patch.object(na, "find_qq_exe", return_value=qq), patch.object(na.urllib.request, "urlopen", return_value=Response(payload)):
                 result = na.install(settings)
             self.assertFalse(result["ok"])
             self.assertEqual(result["error"], "安装包校验失败（哈希不符），已丢弃")
             self.assertFalse((Path(td) / "napcat").exists())
+
+    def _bundle(self, td, payload):
+        vendor = Path(td) / "vendor" / "NapCat.Shell.zip"
+        vendor.parent.mkdir(parents=True, exist_ok=True)
+        vendor.write_bytes(payload)
+        return vendor
+
+    def test_install_uses_the_bundled_package_without_touching_the_network(self):
+        """发行包自带安装包：本地复制就装完，一次网络请求都不许发。"""
+        class Response(io.BytesIO):
+            def __enter__(self): return self
+            def __exit__(self, *args): pass
+        with tempfile.TemporaryDirectory() as td:
+            settings = type("Settings", (), {"data_dir": Path(td)})()
+            qq = self._make_qq_file(td)
+            payload = self._fake_zip()
+            vendor = self._bundle(td, payload)
+            steps = []
+            na._LAST_INSTALL_ROOT = None
+            with patch.dict(na.NAPCAT_KNOWN_SHA256, {na.NAPCAT_VERSION: hashlib.sha256(payload).hexdigest()}, clear=True), \
+                 patch.dict(os.environ, {"QQ_DIGEST_DATA_DIR": td, "QQ_DIGEST_NAPCAT_DIR": ""}, clear=False), \
+                 patch.object(na, "find_qq_exe", return_value=qq), \
+                 patch.object(na, "bundled_package", return_value=vendor), \
+                 patch.object(na.urllib.request, "urlopen", return_value=Response(payload)) as fetch:
+                result = na.install(settings, on_step=steps.append)
+            fetch.assert_not_called()
+            self.assertTrue(result["ok"], result)
+            self.assertEqual(result["bytes"], len(payload))
+            self.assertIn("使用随包携带的 NapCat 安装包（不联网）", [step["detail"] for step in steps])
+
+    def test_install_downloads_when_no_bundled_package_ships_along(self):
+        """没有 vendor 包是正常情况：照旧联网下载，行为不变。"""
+        class Response(io.BytesIO):
+            def __enter__(self): return self
+            def __exit__(self, *args): pass
+        with tempfile.TemporaryDirectory() as td:
+            settings = type("Settings", (), {"data_dir": Path(td)})()
+            qq = self._make_qq_file(td)
+            payload = self._fake_zip()
+            na._LAST_INSTALL_ROOT = None
+            with patch.dict(na.NAPCAT_KNOWN_SHA256, {na.NAPCAT_VERSION: hashlib.sha256(payload).hexdigest()}, clear=True), \
+                 patch.dict(os.environ, {"QQ_DIGEST_DATA_DIR": td, "QQ_DIGEST_NAPCAT_DIR": ""}, clear=False), \
+                 patch.object(na, "find_qq_exe", return_value=qq), \
+                 patch.object(na, "bundled_package", return_value=None), \
+                 patch.object(na.urllib.request, "urlopen", return_value=Response(payload)) as fetch:
+                result = na.install(settings)
+            fetch.assert_called_once()
+            self.assertTrue(result["ok"], result)
+
+    def test_install_ignores_a_corrupt_bundled_package_and_downloads_instead(self):
+        """随包文件坏了不能把用户堵死：不用它，退回联网，装完仍然成功。"""
+        class Response(io.BytesIO):
+            def __enter__(self): return self
+            def __exit__(self, *args): pass
+        with tempfile.TemporaryDirectory() as td:
+            settings = type("Settings", (), {"data_dir": Path(td)})()
+            qq = self._make_qq_file(td)
+            payload = self._fake_zip()
+            vendor = self._bundle(td, b"PK\x03\x04" + b"broken-bundle" * 32)
+            steps = []
+            na._LAST_INSTALL_ROOT = None
+            with patch.dict(na.NAPCAT_KNOWN_SHA256, {na.NAPCAT_VERSION: hashlib.sha256(payload).hexdigest()}, clear=True), \
+                 patch.dict(os.environ, {"QQ_DIGEST_DATA_DIR": td, "QQ_DIGEST_NAPCAT_DIR": ""}, clear=False), \
+                 patch.object(na, "find_qq_exe", return_value=qq), \
+                 patch.object(na, "bundled_package", return_value=vendor), \
+                 patch.object(na.urllib.request, "urlopen", return_value=Response(payload)) as fetch, \
+                 self.assertLogs("noticehub.qq.napcat_admin", level="WARNING"):
+                result = na.install(settings, on_step=steps.append)
+            fetch.assert_called_once()
+            self.assertTrue(result["ok"], result)
+            details = [step["detail"] for step in steps]
+            self.assertIn("开始下载官方 NapCat", details)
+            self.assertNotIn("使用随包携带的 NapCat 安装包（不联网）", details)
 
     def _progress_payload(self, extra_bytes: int = 0) -> bytes:
         """带一个（可撑大多 chunk 的）大文件的合法包，用来观察分段下载进度。"""
@@ -1031,7 +1106,7 @@ class NapcatAdminTests(unittest.TestCase):
             qq = self._make_qq_file(td)
             response = Response(payload)
             response.headers = {"Content-Length": str(len(payload))}
-            with patch.dict(na.NAPCAT_KNOWN_SHA256, {na.NAPCAT_VERSION: hashlib.sha256(payload).hexdigest()}, clear=True), patch.object(na, "find_qq_exe", return_value=qq), patch.object(na.urllib.request, "urlopen", return_value=response):
+            with patch.dict(na.NAPCAT_KNOWN_SHA256, {na.NAPCAT_VERSION: hashlib.sha256(payload).hexdigest()}, clear=True), patch.object(na, "bundled_package", return_value=None), patch.object(na, "find_qq_exe", return_value=qq), patch.object(na.urllib.request, "urlopen", return_value=response):
                 result = na.install(settings, on_progress=events.append)
         self.assertTrue(result["ok"], result)
         downloads = [event for event in events if event["stage"] == "download"]
@@ -1061,7 +1136,7 @@ class NapcatAdminTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             settings = type("Settings", (), {"data_dir": Path(td)})()
             qq = self._make_qq_file(td)
-            with patch.dict(na.NAPCAT_KNOWN_SHA256, {na.NAPCAT_VERSION: hashlib.sha256(payload).hexdigest()}, clear=True), patch.object(na, "find_qq_exe", return_value=qq), patch.object(na.urllib.request, "urlopen", return_value=Response(payload)):
+            with patch.dict(na.NAPCAT_KNOWN_SHA256, {na.NAPCAT_VERSION: hashlib.sha256(payload).hexdigest()}, clear=True), patch.object(na, "bundled_package", return_value=None), patch.object(na, "find_qq_exe", return_value=qq), patch.object(na.urllib.request, "urlopen", return_value=Response(payload)):
                 result = na.install(settings, on_progress=events.append)
         self.assertTrue(result["ok"], result)
         downloads = [event for event in events if event["stage"] == "download"]
@@ -1080,7 +1155,7 @@ class NapcatAdminTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             settings = type("Settings", (), {"data_dir": Path(td)})()
             qq = self._make_qq_file(td)
-            with patch.dict(na.NAPCAT_KNOWN_SHA256, {na.NAPCAT_VERSION: hashlib.sha256(payload).hexdigest()}, clear=True), patch.object(na, "find_qq_exe", return_value=qq), patch.object(na.urllib.request, "urlopen", return_value=Response(payload)):
+            with patch.dict(na.NAPCAT_KNOWN_SHA256, {na.NAPCAT_VERSION: hashlib.sha256(payload).hexdigest()}, clear=True), patch.object(na, "bundled_package", return_value=None), patch.object(na, "find_qq_exe", return_value=qq), patch.object(na.urllib.request, "urlopen", return_value=Response(payload)):
                 with zipfile.ZipFile(io.BytesIO(payload)) as probe:
                     expected_entries = len(probe.infolist())
                 result = na.install(settings, on_progress=events.append)
@@ -1106,7 +1181,7 @@ class NapcatAdminTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             settings = type("Settings", (), {"data_dir": Path(td)})()
             qq = self._make_qq_file(td)
-            with patch.dict(na.NAPCAT_KNOWN_SHA256, {na.NAPCAT_VERSION: hashlib.sha256(payload).hexdigest()}, clear=True), patch.object(na, "find_qq_exe", return_value=qq), patch.object(na.urllib.request, "urlopen", return_value=Response(payload)):
+            with patch.dict(na.NAPCAT_KNOWN_SHA256, {na.NAPCAT_VERSION: hashlib.sha256(payload).hexdigest()}, clear=True), patch.object(na, "bundled_package", return_value=None), patch.object(na, "find_qq_exe", return_value=qq), patch.object(na.urllib.request, "urlopen", return_value=Response(payload)):
                 result = na.install(settings, on_progress=boom)
         self.assertTrue(result["ok"], result)
 
@@ -1119,7 +1194,7 @@ class NapcatAdminTests(unittest.TestCase):
             qq = self._make_qq_file(td)
             payload = self._fake_zip()
             # 空表必须表现为「拒绝」，不是「跳过校验」：第一次只把实算指纹交回来，不装。
-            with patch.dict(na.NAPCAT_KNOWN_SHA256, {}, clear=True), patch.object(na, "find_qq_exe", return_value=qq), patch.object(na.urllib.request, "urlopen", side_effect=lambda *a, **k: Response(payload)):
+            with patch.dict(na.NAPCAT_KNOWN_SHA256, {}, clear=True), patch.object(na, "bundled_package", return_value=None), patch.object(na, "find_qq_exe", return_value=qq), patch.object(na.urllib.request, "urlopen", side_effect=lambda *a, **k: Response(payload)):
                 result = na.install(settings)
             self.assertFalse(result["ok"])
             self.assertIn("还没有登记过指纹", result["error"])
@@ -1134,7 +1209,7 @@ class NapcatAdminTests(unittest.TestCase):
             settings = type("Settings", (), {"data_dir": Path(td)})()
             qq = self._make_qq_file(td)
             payload = self._fake_zip()
-            with patch.dict(na.NAPCAT_KNOWN_SHA256, {na.NAPCAT_VERSION: hashlib.sha256(payload).hexdigest()}, clear=True), patch.object(na, "MAX_EXTRACTED_BYTES", 3), patch.object(na, "find_qq_exe", return_value=qq), patch.object(na.urllib.request, "urlopen", return_value=Response(payload)):
+            with patch.dict(na.NAPCAT_KNOWN_SHA256, {na.NAPCAT_VERSION: hashlib.sha256(payload).hexdigest()}, clear=True), patch.object(na, "bundled_package", return_value=None), patch.object(na, "MAX_EXTRACTED_BYTES", 3), patch.object(na, "find_qq_exe", return_value=qq), patch.object(na.urllib.request, "urlopen", return_value=Response(payload)):
                 result = na.install(settings)
             self.assertFalse(result["ok"])
             self.assertIn("上限", result["error"])
@@ -1148,7 +1223,7 @@ class NapcatAdminTests(unittest.TestCase):
             settings = type("Settings", (), {"data_dir": Path(td)})()
             qq = self._make_qq_file(td)
             payload = self._fake_zip()
-            with patch.dict(na.NAPCAT_KNOWN_SHA256, {na.NAPCAT_VERSION: hashlib.sha256(payload).hexdigest()}, clear=True), patch.object(na, "MAX_EXTRACTED_ENTRIES", 2), patch.object(na, "find_qq_exe", return_value=qq), patch.object(na.urllib.request, "urlopen", return_value=Response(payload)):
+            with patch.dict(na.NAPCAT_KNOWN_SHA256, {na.NAPCAT_VERSION: hashlib.sha256(payload).hexdigest()}, clear=True), patch.object(na, "bundled_package", return_value=None), patch.object(na, "MAX_EXTRACTED_ENTRIES", 2), patch.object(na, "find_qq_exe", return_value=qq), patch.object(na.urllib.request, "urlopen", return_value=Response(payload)):
                 result = na.install(settings)
             self.assertFalse(result["ok"])
             self.assertIn("条目过多", result["error"])

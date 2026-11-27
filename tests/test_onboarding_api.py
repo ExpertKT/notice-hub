@@ -131,6 +131,15 @@ class RunActionTests(OnboardingTestBase):
         self.assertEqual(second[1]["state"], "running")
         thread.assert_called_once()
 
+    def test_install_napcat_running_message_does_not_claim_a_download(self) -> None:
+        handler = self.handler(body={"action": "install_napcat", "confirm": True})
+        with mock.patch.object(webapp.threading, "Thread"):
+            first = handler._onboarding_run_payload()
+        self.assertEqual(first[0], 200)
+        payload = first[1]
+        self.assertEqual(payload["message"], "正在装 QQ 引擎（用随程序附带的安装包），进度显示在页面上")
+        self.assertNotIn("下载", payload["message"])
+
     def test_stale_running_does_not_block_forever(self) -> None:
         with webapp._onboarding_lock:
             webapp._onboarding_run.update(

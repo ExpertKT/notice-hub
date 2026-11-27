@@ -85,7 +85,53 @@ class RetryTest(unittest.TestCase):
 
     def test_backoff_sleeps_between_attempts(self) -> None:
         flaky, _tally = sequence(BAD_BODY("bad json"), "done")
-        with mock.patch.object(retry.time, "sleep") as sleeper:
-            attempt(flaky, retries=2, backoff=1.5)
+        with mock.patch.object(retry.random, "uniform", return_value=0.0):
+            with mock.patch.object(retry.time, "sleep") as sleeper:
+                attempt(flaky, retries=2, backoff=1.5)
         self.assertEqual(sleeper.call_count, 1)
         self.assertAlmostEqual(sleeper.call_args[0][0], 1.5)
+
+    def test_delay_jitter_is_additive_and_bounded_by_one_base(self) -> None:
+        """第 n 次等待 = base*2^(n-1) + uniform(0, base)：只验抖动加在哪、上限多大。"""
+        delays: list[float] = []
+
+        def fake_uniform(low, high):
+            self.assertEqual(0.0, low)
+            self.assertEqual(2.0, high)
+            return high
+
+        with mock.patch.object(retry.random, "uniform", side_effect=fake_uniform):
+            with mock.patch.object(retry.time, "sleep", side_effect=delays.append):
+                with self.assertRaises(BAD_BODY):
+                    attempt(stuck(BAD_BODY("bad json")), retries=3, backoff=2.0)
+
+        self.assertEqual([4.0, 6.0, 10.0], delays)
+
+    def test_delay_keeps_exponential_floor_when_jitter_is_zero(self) -> None:
+        delays: list[float] = []
+        with mock.patch.object(retry.random, "uniform", return_value=0.0):
+            with mock.patch.object(retry.time, "sleep", side_effect=delays.append):
+                with self.assertRaises(BAD_BODY):
+                    attempt(stuck(BAD_BODY("bad json")), retries=3, backoff=2.0)
+
+        self.assertEqual([2.0, 4.0, 8.0], delays)
+
+    def test_http_429_retries_but_401_does_not(self) -> None:
+        """码表语义在新退避下不变：429 重试一次，401 一次就抛、不等。"""
+        limited, limited_tally = sequence(
+            urllib.error.HTTPError("http://probe", 429, "slow down", {}, None),
+            "done",
+        )
+        with mock.patch.object(retry.time, "sleep") as sleeper:
+            self.assertEqual("done", attempt(limited, backoff=1.0))
+        self.assertEqual(limited_tally["calls"], 2)
+        self.assertEqual(sleeper.call_count, 1)
+
+        denied, denied_tally = sequence(
+            urllib.error.HTTPError("http://probe", 401, "bad key", {}, None)
+        )
+        with mock.patch.object(retry.time, "sleep") as sleeper:
+            with self.assertRaises(urllib.error.HTTPError):
+                attempt(denied)
+        self.assertEqual(denied_tally["calls"], 1)
+        self.assertEqual(sleeper.call_count, 0)

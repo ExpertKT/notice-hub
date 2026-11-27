@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import logging
+import random
 import time
 import urllib.error
 from typing import Any, Callable
@@ -79,9 +80,14 @@ def llm_should_retry(error: BaseException) -> bool:
 
 
 def _delay_for(backoff: float, attempt: int) -> float:
-    """第 attempt 次重试前的等待：backoff * 2^(attempt-1)，负数按 0 处理。"""
+    """第 attempt 次重试前的等待：backoff * 2^(attempt-1)，再加 0~backoff 的抖动。
+
+    抖动是加性的、上限就是一个 base，为的是让同时撞上 429 的几条调用线不要在同一毫秒
+    一起重试（固定退避会让它们一直同步撞车）。加完仍落在
+    [base*2^(attempt-1), base*2^(attempt-1)+base]，退避量级不变。
+    """
     base = max(0.0, float(backoff))
-    return base * (2 ** (attempt - 1))
+    return base * (2 ** (attempt - 1)) + random.uniform(0.0, base)
 
 
 def call_with_retries(

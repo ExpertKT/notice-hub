@@ -24,6 +24,8 @@
 | `NOTICEHUB_LLM_API_KEY` | 空 | 任何 OpenAI 兼容厂商的 key。旧名 `DASHSCOPE_API_KEY` 仍可用 |
 | `NOTICEHUB_LLM_ENDPOINT` | DeepSeek 地址 | 兼容端点 |
 | `NOTICEHUB_LLM_MODEL` | `deepseek-flash` | 文本模型 |
+| `NOTICEHUB_LLM_EVENTS` | `1` | 规则没从消息里认出时间地点时，允许再问一次模型把要素补上。写成 `0` 就只用规则：不联网、不多花调用，待办照常出，只是这类话里藏的时间地点认不出来 |
+| `NOTICEHUB_LLM_EVENTS_REPAIR` | `1` | 模型抽事件时个别条目格式不对，允许只把坏的那几条发回去重问一次（好条目不动、最多一次、不超本轮预算）。写成 `0` 就回到「坏的直接丢」，其余不变。设置 →「AI 摘要」里的「事件条目自动修复」就是这一项，勾一下即可，不用手改这里 |
 | `NOTICEHUB_VL_MODEL` | `qwen3-vl-plus` | 读图用的视觉模型。换成非 DashScope 端点时要填该端点自己的视觉模型名，否则只记图片名、不报错 |
 | `NOTICEHUB_LLM_BACKEND` | `auto` | `auto` 先试本机 CodeBuddy/WorkBuddy CLI，失败回退兼容端点；也可写 `ollama` / `openai` / `codebuddy` |
 | `NOTICEHUB_CODEBUDDY_CLI` | 空 | CodeBuddy CLI 路径（用 auto 时才会找） |

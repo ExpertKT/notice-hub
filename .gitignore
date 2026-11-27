@@ -64,6 +64,8 @@ _qa/
 .tmp-qa/
 *.log
 nh-tmp/
+pip-*/
+nh-agent-link/
 backups/
 
 # 过程资料里的截图与海报只留本地当证据，不进仓库

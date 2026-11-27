@@ -85,6 +85,25 @@ foreach ($item in @('LICENSE')) {
     }
     Copy-Item -LiteralPath $source -Destination (Join-Path $appRoot $item) -Force
 }
+# NapCat 内置包必须随每一版发行：bundled_package() 只找 <安装根>\vendor\NapCat.Shell.zip，
+# 装完就能离线安装引擎。漏了它，用户在机器上只能联网下 35 MB，而上游 release 已经删过一次。
+# 照 LICENSE 那段的范式 fail loudly：少一个文件就 throw，不许构建"成功"出一个只能联网的包。
+$napcatBundle = Join-Path $root 'vendor\NapCat.Shell.zip'
+if (-not (Test-Path -LiteralPath $napcatBundle -PathType Leaf)) {
+    throw ("Missing NapCat bundle: {0}. See vendor\README.md -- every build must ship it, or a fresh" -f $napcatBundle) + " install has to download it from a release upstream may have deleted."
+}
+$vendorTarget = Join-Path $appRoot 'vendor'
+New-Item -ItemType Directory -Path $vendorTarget -Force | Out-Null
+$vendorCopy = Join-Path $vendorTarget 'NapCat.Shell.zip'
+Copy-Item -LiteralPath $napcatBundle -Destination $vendorCopy -Force
+# Copy-Item returning without error is not proof: a truncated copy (interrupted antivirus scan, full
+# disk) succeeds silently. Compare byte counts -- the project rule is that only matching sizes count.
+$bundleSourceSize = (Get-Item -LiteralPath $napcatBundle).Length
+$bundleTargetSize = (Get-Item -LiteralPath $vendorCopy).Length
+if ($bundleSourceSize -ne $bundleTargetSize) {
+    throw ("NapCat bundle copy is incomplete: source {0} bytes, target {1} bytes ({2})" -f $bundleSourceSize, $bundleTargetSize, $vendorCopy)
+}
+Write-Host ("Bundled NapCat package: {0} bytes -> vendor\NapCat.Shell.zip" -f $bundleTargetSize)
 $zip = Join-Path $PSScriptRoot 'QQ-Notice-Hub.zip'
 # An existing read-only zip would make Compress-Archive fail with WinError 5.
 if (Test-Path -LiteralPath $zip) {

@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from noticehub.platform import ttl_cache
+from noticehub.platform.config import RUNTIME_ROOT
 from noticehub.qq.messages import NAPCAT_DIR_HINT, QQ_NOT_FOUND_GUIDE
 from noticehub.floatball.win_text import decode_console_output
 
@@ -739,6 +740,30 @@ def download_url() -> str:
     return NAPCAT_SHELL_ZIP_URL
 
 
+_BUNDLED_PACKAGE_NAME = "NapCat.Shell.zip"
+
+
+def bundled_package() -> Path | None:
+    """随发行包携带的 NapCat 安装包；没有就是正常情况（回退联网下载，不报错）。
+
+    安装根（冻结态 = exe 所在目录）下的 vendor\\NapCat.Shell.zip 优先；开发态再找仓库根。
+    校验链完全复用 install()：这个函数只负责「找到文件」，不豁免任何检查。
+    """
+    candidates = [RUNTIME_ROOT / "vendor" / _BUNDLED_PACKAGE_NAME]
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        candidates.append(Path(meipass) / "vendor" / _BUNDLED_PACKAGE_NAME)
+    if not getattr(sys, "frozen", False):
+        candidates.append(Path(__file__).resolve().parents[2] / "vendor" / _BUNDLED_PACKAGE_NAME)
+    for candidate in candidates:
+        try:
+            if candidate.is_file():
+                return candidate
+        except OSError:
+            continue
+    return None
+
+
 def _path_from_registry_value(value: Any) -> Path | None:
     text = os.path.expandvars(str(value or "")).strip()
     match = re.match(r'^"([^\"]+\.exe)"(?:,\d+)?', text, re.IGNORECASE)
@@ -985,13 +1010,27 @@ def install(
         # 若 data_dir/TEMP 里含 8.3 短名（CI 的 RUNNER~1）或 junction/symlink 组件，
         # is_relative_to 会因「一边已解析、一边未解析」而误判越界，导致合法压缩包被拒。
         payload = (stage_dir / "payload").resolve()
-        _install_step(on_step, "download", "开始下载官方 NapCat")
+        # 本地优先：发行包自带 NapCat 安装包（vendor\NapCat.Shell.zip）时直接复制，零网络请求。
+        # 先用内置指纹对一次：随包文件坏了就不拿它开工，照旧联网下载，不能把用户堵死；
+        # 真正的校验链（ZIP 魔数、sha256、解压限额）在下面照旧完整跑一遍，不因为是内置包少任何一步。
+        from_bundle = False
+        if archive_path is None:
+            bundled = bundled_package()
+            if bundled is not None:
+                expected = _expected_package_sha256(bundled.name, NAPCAT_VERSION, data_dir)
+                if expected and _file_sha256(bundled) == expected:
+                    archive_path = bundled
+                    from_bundle = True
+                else:
+                    LOGGER.warning("随包的 NapCat 安装包校验不过（%s），改用联网下载", bundled)
+        _install_step(on_step, "download", "使用随包携带的 NapCat 安装包（不联网）" if from_bundle else "开始下载官方 NapCat")
         _install_progress(on_progress, stage="download", downloaded_bytes=0, total_bytes=None)
         total = 0
         if archive_path is not None:
             # 复用已经下载好、用户也确认过指纹的那份包：一键接入里「先下载算指纹、再确认安装」
             # 只需要下一次。校验（ZIP 魔数、指纹比对）下面完全照旧。
-            _install_step(on_step, "download", "复用已下载的安装包（不重新下载）")
+            if not from_bundle:
+                _install_step(on_step, "download", "复用已下载的安装包（不重新下载）")
             shutil.copyfile(Path(archive_path), archive)
             total = archive.stat().st_size
             result["bytes"] = total
@@ -1285,7 +1324,7 @@ def launch(settings: Any, *, uin: str | None = None, profile_dir: str | None = N
             result.update(ok=True, already_running=True, pid=running[0], starting=True)
             return result
     if boot is None:
-        result["error"] = _QQ_REQUIRED_ERROR if find_qq_exe() is None else "没找到 NapCat。点本页面的「自动下载并安装 NapCat」；下载不通就把已有的 NapCat 整个放进 <数据目录>\\napcat\\ 再重试。"
+        result["error"] = _QQ_REQUIRED_ERROR if find_qq_exe() is None else "没找到 NapCat。点本页面的「一键接入」；装不上就把已有的 NapCat 整个放进 <数据目录>\\napcat\\ 再重试。"
         return result
     loader_error = _ensure_qq_loader(Path(boot["boot_exe"]).parent, Path(boot["qq_exe"]))
     if loader_error:

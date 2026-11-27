@@ -292,6 +292,10 @@ class Settings:
     llm_backend: str = "auto"
     codebuddy_cli: str = ""
     llm_enabled: bool = True
+    # 规则抽不到事件要素时，允许再问一次模型（关掉就只走规则）。
+    llm_events_enabled: bool = True
+    # 模型答里不合规的条目，允许只重问那几条一次（关掉就回到单发+丢弃）。
+    llm_events_repair_enabled: bool = True
     include_raw: bool = False
 
     # LLM 失败重试与降级：先原地重试，仍失败则推迟这一批，超过上限才回退本地规则。

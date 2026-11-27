@@ -292,6 +292,37 @@ def is_focus(analysis: dict[str, Any], settings: Any) -> bool:
     return score >= _as_int(getattr(settings, "min_score", 3), 3)
 
 
+def _verdict_of(verdicts: Mapping[str, Any] | None, msg_id: Any) -> tuple[str, str]:
+    """取这条消息的模型判定：(verdict, method)；没判过就是空串。"""
+    entry = (verdicts or {}).get(str(msg_id or ""))
+    if isinstance(entry, (tuple, list)) and len(entry) == 2:
+        return str(entry[0] or "").strip(), str(entry[1] or "").strip()
+    return str(entry or "").strip(), ""
+
+
+def is_candidate(analysis: dict[str, Any], settings: Any, verdicts: Mapping[str, Any] | None = None) -> bool:
+    """这条能不能进摘要：模型判过就以它为准，没判过一律退回 ``is_focus`` 规则。
+
+    notice 即使规则打分偏低也进（信息不全的规则挡不住真通知）；suspect 留给人
+    在收件箱里确认，不占摘要位；noise 直接丢。没判定（含模型失败）时行为与
+    改动前完全一致。
+    """
+    verdict, _method = _verdict_of(verdicts, analysis.get("msg_id"))
+    if verdict == "notice":
+        return True
+    if verdict in {"suspect", "noise"}:
+        return False
+    return is_focus(analysis, settings)
+
+
+def _tag_verdict(item: dict[str, Any], verdicts: Mapping[str, Any] | None) -> None:
+    """在条目上标出这条是模型判的还是规则判的（沿用 heuristic/llm/mixed 口径）。"""
+    verdict, method = _verdict_of(verdicts, item.get("msg_id"))
+    if verdict:
+        item["verdict"] = verdict
+    item["verdict_method"] = method or "heuristic"
+
+
 def _confidence_of(analysis: Mapping[str, Any], settings: Any) -> float:
     """把「像不像一条真待办」量化成 0.05–0.98 的置信度。"""
     message = analysis.get("message")
@@ -532,8 +563,15 @@ def _order_key(item: Mapping[str, Any]) -> tuple:
 def _refine_with_model(
     items: list[dict[str, Any]],
     settings: Any,
+    *,
+    moment: dt.datetime | None = None,
 ) -> tuple[list[dict[str, Any]], bool, str, bool]:
-    """问一次模型；任何失败都退回本地规则，绝不让摘要流程挂掉。"""
+    """问一次模型；任何失败都退回本地规则，绝不让摘要流程挂掉。
+
+    模型确实答了、只是给的截止时间被闸门拦下时（编出来的年份、离现在太远），
+    ``llm_used`` 仍为 True，拦下的原因走第三个返回值，让页面说清「时间是模型编的」，
+    而不是安静地当原文没写时间。
+    """
     if not bool(getattr(settings, "llm_enabled", True)) or not items:
         return items, False, "", False
 
@@ -546,6 +584,7 @@ def _refine_with_model(
         # 配置缺失不是可重试故障：重试也变不出密钥，只会把消息一直推迟。
         return items, False, "未配置 DASHSCOPE_API_KEY", False
 
+    notes: list[str] = []
     try:
         refined = qq_digest.refine_with_dashscope(
             items,
@@ -556,11 +595,13 @@ def _refine_with_model(
             retries=_as_int(getattr(settings, "llm_max_retries", 2), 2),
             backoff=_as_float(getattr(settings, "llm_retry_backoff", 1.5), 1.5),
             backend=backend,
+            reference=moment,
+            notes=notes,
         )
     except RuntimeError as error:
         LOGGER.warning("LLM 精炼失败，回退本地规则：%s", error)
         return items, False, str(error), bool(llm_should_retry(error))
-    return list(refined), True, "", False
+    return list(refined), True, "；".join(dict.fromkeys(notes)), False
 
 
 def build_digest(
@@ -571,10 +612,13 @@ def build_digest(
     now: dt.datetime | None = None,
     history: Sequence[Mapping[str, Any]] | None = None,
     group_names: Mapping[str, Any] | None = None,
+    verdicts: Mapping[str, Any] | None = None,
 ) -> Digest:
     """把一批消息做成一份摘要：筛、去重、可选精炼、排序、补齐字段。
 
     `group_names` 是群号→群名的映射，调用方能从库里读到就传进来；摘要模块自己不读库。
+    `verdicts` 是 msg_id→(verdict, method) 的模型判定，只有它影响「谁算候选」；
+    去重、抑制、条数上限、紧急抢先发的顺序都不受影响。
     """
     names = _group_names(settings, group_names)
     moment = now or now_local()
@@ -583,7 +627,7 @@ def build_digest(
     if str(kind) == "urgent":
         analyses = urgent_analyses(analyses, settings, now=moment)
 
-    candidates = [analysis for analysis in analyses if is_focus(analysis, settings)]
+    candidates = [analysis for analysis in analyses if is_candidate(analysis, settings, verdicts)]
     if history:
         candidates, _suppressed = filter_recent_duplicates(candidates, history, settings)
     candidates = qq_digest.dedupe_items(candidates)
@@ -594,12 +638,16 @@ def build_digest(
     if omitted:
         LOGGER.warning("本次 %d 条重点超出单次上限 %d，未展开。", omitted, max_items)
     selected = [_complete_item(item, moment) for item in candidates[:max_items]] if max_items else []
+    for item in selected:
+        _tag_verdict(item, verdicts)
 
     llm_used = False
     llm_error = ""
     llm_retryable = False
     try:
-        selected, llm_used, llm_error, llm_retryable = _refine_with_model(selected, settings)
+        selected, llm_used, llm_error, llm_retryable = _refine_with_model(
+            selected, settings, moment=moment
+        )
     except RuntimeError as error:
         LOGGER.warning("LLM 精炼失败，回退本地规则：%s", error)
         llm_error = str(error)
