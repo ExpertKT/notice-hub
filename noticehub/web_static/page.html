@@ -3797,8 +3797,17 @@ function reanchorAfterSettle(target, opts, headerBottom) {
 })();
 // 浮层进出场公用帮手（必须在外部脚本之前定义：notice.js / announce.js / guide.js 都在 head 里同步加载，
 // 它们初始化时就会用到这两个函数；放在 body 末尾会来不及，测试里报过 surfaceShow is not defined）。
+var surfaceHideCycles = new WeakMap();
+function cancelSurfaceHide(el) {
+  var cycle = surfaceHideCycles.get(el);
+  if (!cycle) return;
+  clearTimeout(cycle.timer);
+  el.removeEventListener('animationend', cycle.finish);
+  surfaceHideCycles.delete(el);
+}
 function surfaceShow(el) {
   if (!el) return;
+  cancelSurfaceHide(el);
   el.classList.remove('surface-out');
   var wasHidden = el.hidden;
   el.hidden = false;
@@ -3809,13 +3818,21 @@ function surfaceShow(el) {
 }
 function surfaceHide(el, done) {
   if (!el || el.hidden) { if (done) done(); return; }
+  cancelSurfaceHide(el);
   if (window.matchMedia('(prefers-reduced-motion:reduce)').matches) { el.hidden = true; if (done) done(); return; }
   el.classList.remove('surface-in');
   el.classList.add('surface-out');
-  var finished = false;
-  var finish = function () { if (finished) return; finished = true; el.hidden = true; el.classList.remove('surface-out'); if (done) done(); };
-  el.addEventListener('animationend', finish, { once: true });
-  setTimeout(finish, 180);      // 动画没跑起来（元素不可见/被打断）也要收尾
+  var cycle = { timer: 0, finish: null };
+  cycle.finish = function () {
+    if (surfaceHideCycles.get(el) !== cycle) return;
+    cancelSurfaceHide(el);
+    el.hidden = true;
+    el.classList.remove('surface-out');
+    if (done) done();
+  };
+  surfaceHideCycles.set(el, cycle);
+  el.addEventListener('animationend', cycle.finish);
+  cycle.timer = setTimeout(cycle.finish, 180); // 动画没跑起来（元素不可见/被打断）也要收尾
 }
 window.surfaceShow = surfaceShow;
 window.surfaceHide = surfaceHide;

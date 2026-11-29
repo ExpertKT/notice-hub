@@ -6,7 +6,8 @@
 
 1. 真正的 StateGraph：retrieve → decide → guard → END（不是关键词 if-else）。
 2. 任何失败都在层内消化到规则臂（`similar_text ≥ 0.88 → merge`，否则 new），
-   绝不上抛、绝不卡同步主流程；单次裁决硬上限 20 秒。
+   绝不上抛、绝不卡同步主流程；单次裁决硬上限 20 秒，整批再受一个绝对截止时刻
+   （`deadline`，monotonic 口径）约束：检索与图内每一步都按剩余时间算，过了截止直接走规则臂。
 3. LLM 出口 `max_retries=0`，`openai.APIStatusError → LLMRequestError(status=code)`，
    连接/超时 → `status=0`；401 不重试（`noticehub.retry.llm_should_retry` 说了算）。
 4. update 铁律：以目标行现值为底，只覆盖 summary + deadline，其余字段一律保留。
@@ -32,8 +33,16 @@ LOGGER = logging.getLogger(__name__)
 
 # 单次裁决的硬上限（秒）：模型再慢也不许把同步流程拖过这个数。
 MAX_DECISION_SECONDS = 20.0
-# 一次 sync 的总预算（秒）：逐条扣减，耗尽后剩下的条目直接走规则臂。
+# 一次 sync 的总预算（秒）：sync_tasks 开头换算成绝对截止时刻往下传（见 schedule.py），
+# 不再事后按耗时扣减——否则检索耗时与超时溢出都能把这 45 秒吃穿。
 SYNC_BUDGET_SECONDS = 45.0
+
+
+def _seconds_left(deadline: float | None, budget: float) -> float:
+    """剩余秒数：给了绝对 deadline（time.monotonic() 口径）就以它实时算，否则退回裸 budget。"""
+    if deadline is not None:
+        return max(0.0, float(deadline) - time.monotonic())
+    return max(0.0, float(budget))
 
 # update 时**不许**被新通知覆盖的字段：以目标行现值为底原样回写。
 PRESERVED_FIELDS = (
@@ -171,6 +180,7 @@ class _State(TypedDict, total=False):
     now: str
     settings: Any
     budget: float
+    deadline: float
     verdict: dict[str, Any]
     error: str
     cache: Any
@@ -189,7 +199,8 @@ def _decide(state: _State) -> _State:
     item = state["item"]
     if not prior:
         return {"verdict": {"action": "new", "target": None, "reason": "empty prior"}}
-    budget = float(state.get("budget") or 0)
+    # 剩余时间在节点里实时算（deadline 优先）：检索慢掉的秒数也扣在这一步上。
+    budget = _seconds_left(state.get("deadline") or None, float(state.get("budget") or 0.0))
     if budget <= 0:
         # 预算耗尽 → 规则臂（similar_text 认得住的照样 merge），不白等一次模型。
         verdict = arm_a(prior, item)
@@ -233,7 +244,8 @@ def _decide(state: _State) -> _State:
         raw = chat_completion_lc(
             state["settings"],
             messages,
-            timeout=min(MAX_DECISION_SECONDS, max(5.0, budget)),
+            timeout=min(MAX_DECISION_SECONDS, budget),
+            deadline=state.get("deadline") or None,
             max_tokens=300,
             response_format=_VERDICT_SCHEMA,
             temperature=0.1,
@@ -316,26 +328,40 @@ def decide_verdict(
     model_budget: float,
     now: dt.datetime | None = None,
     cache: Any = None,
+    deadline: float | None = None,
 ) -> dict[str, Any]:
     """对一条即将 upsert 的通知裁决。返回 action/target/reason（可能带 error/gate）。
 
+    `deadline` 是整批的绝对截止时刻（time.monotonic() 口径）：给了就以它为准，
+    `model_budget` 只当「没有 deadline 时的剩余秒数」用。计时从检索之前开始，
+    所以返回的 elapsed 覆盖检索本身；检索就吃穿预算时不再进图，直接走规则臂。
+
     绝不向外抛：所有异常都变成 arm_a 的结果。
     """
-    if not model_available(settings):
-        rule = arm_a(_safe_prior(store), item)
-        rule["reason"] = "llm disabled"
-        return rule
+    started = time.monotonic()
     prior = _safe_prior(store)
+    if not model_available(settings):
+        rule = arm_a(prior, item)
+        rule["reason"] = "llm disabled"
+        rule["elapsed"] = round(time.monotonic() - started, 3)
+        return rule
+    remaining = _seconds_left(deadline, float(model_budget))
+    if remaining <= 0:
+        # 检索自己就把预算耗光了：连图都不进（图里再算也是 0），规则臂兜住条目。
+        verdict = arm_a(prior, item)
+        verdict["reason"] = "budget exhausted"
+        verdict["elapsed"] = round(time.monotonic() - started, 3)
+        return verdict
     stamp = (now or dt.datetime.now()).replace(microsecond=0).isoformat(timespec="seconds")
     state: _State = {
         "prior": prior,
         "item": item,
         "now": stamp,
         "settings": settings,
-        "budget": float(model_budget),
+        "budget": remaining,
+        "deadline": float(deadline or 0.0),
         "cache": cache,
     }
-    started = time.monotonic()
     try:
         result = graph().invoke(state)
         verdict = dict(result.get("verdict") or {})

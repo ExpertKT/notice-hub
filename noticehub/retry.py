@@ -92,11 +92,16 @@ def call_with_retries(
     should_retry: Callable[[BaseException], bool] | None = None,
     logger: logging.Logger | None = None,
     label: str = "外部调用",
+    deadline: float | None = None,
 ) -> Any:
     """最多试 `max(1, retries+1)` 次；最后一次失败原样抛出那个异常。
 
     `should_retry` 为 None 时任何异常都会重试；判假则立刻抛出，不再等待。
     只接 Exception，KeyboardInterrupt/SystemExit 直接穿透。
+
+    `deadline` 是整批的绝对截止时刻（`time.monotonic()` 口径，可选）：给了就以它为准——
+    剩余时间不够就不发起新尝试（抛上一次的失败），退避等待也夹在剩余时间内。
+    不传时行为与以前完全一致。
     """
     try:
         attempts = max(1, int(retries) + 1)
@@ -106,7 +111,21 @@ def call_with_retries(
     decided = should_retry or (lambda _error: True)
     last: BaseException | None = None
 
+    def _left() -> float | None:
+        if deadline is None:
+            return None
+        try:
+            return float(deadline) - time.monotonic()
+        except (TypeError, ValueError):
+            return None
+
     for attempt in range(1, attempts + 1):
+        left = _left()
+        if left is not None and left <= 0:
+            # 截止时刻已过：不再发起新的尝试，把上一次的失败原样抛出去。
+            if last is not None:
+                raise last
+            raise LLMError("%s失败：整批预算已用尽，不再发起请求" % label)
         try:
             return func()
         except Exception as error:  # noqa: BLE001 - 只接 Exception，中断类穿透
@@ -115,6 +134,9 @@ def call_with_retries(
                 raise
             log.warning("%s第 %d/%d 次失败，准备重试：%s", label, attempt, attempts, error)
             delay = _delay_for(backoff, attempt)
+            left = _left()
+            if left is not None:
+                delay = min(delay, max(0.0, left))
             if delay > 0:
                 time.sleep(delay)
 

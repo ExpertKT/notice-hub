@@ -89,3 +89,83 @@ class RetryTest(unittest.TestCase):
             attempt(flaky, retries=2, backoff=1.5)
         self.assertEqual(sleeper.call_count, 1)
         self.assertAlmostEqual(sleeper.call_args[0][0], 1.5)
+
+
+class _FakeTime:
+    """假钟：sleep 会推进 monotonic，于是「睡过头」在用例里一眼可见。"""
+
+    def __init__(self, start: float = 1000.0) -> None:
+        self.now = float(start)
+        self.slept: list[float] = []
+
+    def monotonic(self) -> float:
+        return self.now
+
+    def sleep(self, seconds: float) -> None:
+        self.slept.append(float(seconds))
+        self.now += float(seconds)
+
+
+class DeadlineTest(unittest.TestCase):
+    """整批截止时刻：剩余不够就不发起新尝试，退避也被夹在里面。"""
+
+    def _fake_time(self, start: float = 1000.0) -> _FakeTime:
+        fake = _FakeTime(start)
+        patcher = mock.patch.object(retry, "time", fake)
+        self.addCleanup(patcher.stop)
+        patcher.start()
+        return fake
+
+    def test_a_passed_deadline_never_calls_the_function(self) -> None:
+        fake = self._fake_time()
+        target, tally = sequence("done")
+        with self.assertRaises(retry.LLMError) as caught:
+            retry.call_with_retries(target, retries=3, deadline=fake.now - 1.0, label="probe")
+        self.assertEqual(tally["calls"], 0, "截止已过：一次都不许发")
+        self.assertIn("预算已用尽", str(caught.exception))
+
+    def test_backoff_is_clamped_to_the_deadline(self) -> None:
+        fake = self._fake_time()
+        target, tally = sequence(FAILED_STATUS("boom", status=503))
+        with self.assertRaises(FAILED_STATUS):
+            retry.call_with_retries(
+                target,
+                retries=3,
+                backoff=10.0,
+                should_retry=retry.llm_should_retry,
+                deadline=fake.now + 5.0,
+                label="probe",
+            )
+        self.assertEqual(tally["calls"], 1, "睡完就到点，不许再发起第二次")
+        self.assertEqual(fake.slept, [5.0], "退避 10 秒被夹到剩余 5 秒")
+
+    def test_the_last_error_comes_back_when_the_budget_runs_out_mid_way(self) -> None:
+        fake = self._fake_time()
+        calls: list[float] = []
+
+        def slow_failure():
+            calls.append(fake.now)
+            fake.now += 6.0  # 这一次尝试自己就耗过了剩余时间
+            raise FAILED_STATUS("boom", status=503)
+
+        with self.assertRaises(FAILED_STATUS):
+            retry.call_with_retries(
+                slow_failure,
+                retries=3,
+                backoff=0.0,
+                should_retry=retry.llm_should_retry,
+                deadline=fake.now + 5.0,
+                label="probe",
+            )
+        self.assertEqual(len(calls), 1, "超时后不该再试")
+
+    def test_without_a_deadline_the_old_path_is_unchanged(self) -> None:
+        flaky, tally = sequence(
+            BAD_BODY("bad json"),
+            FAILED_STATUS("boom", status=503),
+            "done",
+        )
+        with mock.patch.object(retry.time, "sleep") as sleeper:
+            self.assertEqual(attempt(flaky, retries=2, backoff=1.5), "done")
+        self.assertEqual(tally["calls"], 3)
+        self.assertEqual([call.args[0] for call in sleeper.call_args_list], [1.5, 3.0])

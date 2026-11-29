@@ -11,6 +11,7 @@ import sys
 import tempfile
 import unittest
 import zipfile
+from collections.abc import Mapping
 from pathlib import Path
 from unittest import mock
 
@@ -22,6 +23,7 @@ from noticehub import attachments as att  # noqa: E402
 from noticehub.config import Settings  # noqa: E402
 from noticehub.receiver import OneBotReceiver  # noqa: E402
 from noticehub.summarizer import filter_recent_duplicates  # noqa: E402
+import qq_digest as digest  # noqa: E402
 from qq_digest import Message, analyze_message, dedupe_items, similar_text  # noqa: E402
 
 PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
@@ -586,6 +588,173 @@ class CrossGroupDedupeTest(TempDirCase):
         self.assertIs(True, similar_text("abcdef", "abcdef"))
         self.assertIs(False, similar_text("abcdef", "zzzzzz"))
         self.assertIs(True, similar_text("a" * 30 + "通知", "a" * 30 + "通知（重复）"))
+
+
+def reference_dedupe(items):
+    """朴素实现（每条都对全部已保留条目调 similar_text）的逐字副本，作为等价基准。"""
+    merged = []
+    for raw in items:
+        item = dict(raw)
+        message = item.get("message")
+        text = ""
+        if isinstance(message, Message):
+            text = message.text
+        elif isinstance(message, Mapping):
+            text = str(message.get("text") or "")
+        text = text or str(item.get("summary") or "")
+        group = str(item.get("group_name") or item.get("group") or item.get("source") or "")
+        hits = None
+        for kept in merged:
+            kept_message = kept.get("message")
+            kept_text = ""
+            if isinstance(kept_message, Message):
+                kept_text = kept_message.text
+            elif isinstance(kept_message, Mapping):
+                kept_text = str(kept_message.get("text") or "")
+            kept_text = kept_text or str(kept.get("summary") or "")
+            if text and kept_text and similar_text(text, kept_text):
+                hits = kept
+                break
+        if hits is None:
+            if group:
+                item.setdefault("duplicate_groups", [group])
+            merged.append(item)
+            continue
+        names = list(hits.get("duplicate_groups") or [])
+        for value in (group, str(item.get("group_name") or item.get("group") or "")):
+            if value and value not in names:
+                names.append(value)
+        if names:
+            hits["duplicate_groups"] = names
+    return merged
+
+
+class DedupeBlockingTest(unittest.TestCase):
+    """分桶版 dedupe_items 与朴素全量版必须逐字段等价（顺序、保留哪条、群名列表全一样）。"""
+
+    def item(self, text: str, group: str = "测仪2602班群", **extra) -> dict:
+        payload = {
+            "message": Message(timestamp=None, sender="班长", text=text, source=group),
+            "group_name": group,
+        }
+        payload.update(extra)
+        return payload
+
+    def assertSameAsReference(self, items) -> list:
+        got = dedupe_items([dict(raw) for raw in items])
+        want = reference_dedupe([dict(raw) for raw in items])
+        self.assertEqual(want, got, "分桶版与朴素版输出必须逐字段一致")
+        return got
+
+    def test_identical_text_across_three_groups_keeps_group_order(self) -> None:
+        text = "请国家助学金公示名单中的同学今天17:00前将纸质材料交到学院办公室"
+        got = self.assertSameAsReference(
+            [self.item(text, "测仪2602班群"), self.item(text, "测仪2602班级闲聊群"), self.item(text, "学院通知群")]
+        )
+        self.assertEqual(1, len(got))
+        self.assertEqual(["测仪2602班群", "测仪2602班级闲聊群", "学院通知群"], got[0]["duplicate_groups"])
+
+    def test_a_differing_prefix_still_merges(self) -> None:
+        # 只在开头两字不同、其余完全一致：按前缀/首个 shingle 分桶的实现会在这里漏配。
+        a = "关于周二下午两点在图书馆三楼报告厅举行学院大会请准时参加"
+        b = "定于周二下午两点在图书馆三楼报告厅举行学院大会请准时参加"
+        self.assertTrue(similar_text(a, b), "前提：这两句本身判为同一件事")
+        got = self.assertSameAsReference([self.item(a, "A群"), self.item(b, "B群")])
+        self.assertEqual(1, len(got), "前缀不同也必须合并")
+
+    def test_containment_and_one_char_difference_merge(self) -> None:
+        body = "关于本周五下午三点学院大礼堂开班会请各班班长准时参加"
+        got = self.assertSameAsReference(
+            [
+                self.item(body, "A群"),
+                self.item(body + "（请互相转告）", "B群"),
+                self.item(body.replace("五", "六"), "C群"),
+            ]
+        )
+        self.assertEqual(1, len(got), "包含关系与一字之差都该并进第一条")
+
+    def test_short_and_blank_texts_follow_the_old_rules(self) -> None:
+        got = self.assertSameAsReference(
+            [
+                self.item("收到", "A群"),
+                self.item("收到", "B群"),  # 短路完全相同 → 合并
+                self.item("收到请回复", "C群"),  # 短文本差一个字 → 不合并
+                self.item("", "D群"),  # 空正文
+                self.item("。。。", "E群"),  # 归一化后为空
+                {"summary": "明天上午9点在B楼领表", "group_name": "F群"},  # 只有 summary
+                {"summary": "明天上午9点在B楼领表", "group_name": "G群"},
+            ]
+        )
+        self.assertEqual(5, len(got), "短文本、空正文、纯标点各留一条；只有 summary 的重合两条并一条")
+        self.assertEqual(["F群", "G群"], [name for name in got[4]["duplicate_groups"]])
+
+    def test_the_earliest_candidate_wins_even_when_a_later_one_also_matches(self) -> None:
+        base = "请各班班长今天17:00前提交助学金纸质材料到学院办公室"
+        got = self.assertSameAsReference(
+            [
+                self.item(base, "A群"),
+                self.item("明天上午9点在教学楼301进行英语四级模拟考试", "B群"),
+                self.item(base, "C群"),
+                self.item(base + "，逾期不候", "D群"),
+            ]
+        )
+        self.assertEqual(2, len(got))
+        self.assertEqual(["A群", "C群", "D群"], got[0]["duplicate_groups"])
+
+    def test_split_match(self) -> None:
+        # difflib ratio≈0.92 的两句，匹配被分隔字符切成多段，没有任何共同 5 字片段。
+        # 这是 5 字分桶漏配的精确反例；3 字分桶按证明必须命中。
+        a = "abcdefghijkl"
+        b = "abcdxefghyijkl"
+        self.assertTrue(similar_text(a, b), "前提：这两句本身判为同一件事")
+        got = self.assertSameAsReference([self.item(a, "A群"), self.item(b, "B群")])
+        self.assertEqual(1, len(got), "无共同 5 字片段也必须合并——分桶宽度必须保证完备")
+
+    def test_kept_bad_key(self) -> None:
+        # 第一条的键异常，第二条用正常键查找时仍须与它比较。
+        a = "请各班班长今天17点前提交助学金纸质材料到学院办公室"
+        b = "请各班班长今天17点前提交助学金纸质材料到学院办公室请转告"
+        expected = reference_dedupe([self.item(a, "A群"), self.item(b, "B群")])
+        grams = digest._shingles(digest.normalize_for_match(b))
+        with mock.patch.object(digest, "_shingles", side_effect=[{"x"}, grams]):
+            got = dedupe_items([self.item(a, "A群"), self.item(b, "B群")])
+        self.assertEqual(expected, got, "先用坏键入库的条目，后续正常键条目也必须能与它比对")
+        self.assertEqual(["A群", "B群"], got[0]["duplicate_groups"])
+
+    def test_invalid_shingle_keys_fall_back_to_full_scan(self) -> None:
+        a = "请各班班长今天17点前提交助学金纸质材料到学院办公室"
+        b = "请各班班长今天17点前提交助学金纸质材料到学院办公室请转告"
+        expected = reference_dedupe([self.item(a, "A群"), self.item(b, "B群")])
+        grams = digest._shingles(digest.normalize_for_match(a))
+        with mock.patch.object(digest, "_shingles", side_effect=[grams, {"x"}]):
+            got = dedupe_items([self.item(a, "A群"), self.item(b, "B群")])
+        self.assertEqual(expected, got, "不安全 shingle 键必须回退全量逐对比较")
+        self.assertEqual(["A群", "B群"], got[0]["duplicate_groups"])
+
+    def test_random_batches_match_the_reference(self) -> None:
+        import random
+
+        rng = random.Random(20261128)
+        seeds = [
+            "请各班班长今天17:00前提交助学金纸质材料",
+            "明天上午9点在教学楼301进行英语四级模拟考试",
+            "周五下午三点学院大礼堂开班会请准时参加",
+            "图书馆三楼报告厅举行学院大会",
+            "收到",
+            "好的",
+            "材料放A楼202",
+            "",
+            "。。。",
+            "关于本周五下午三点学院大礼堂开班会请各班班长准时参加",
+        ]
+        for _round in range(6):
+            batch = []
+            for _ in range(30):
+                text = rng.choice(seeds)
+                if text and rng.random() < 0.3:
+                    text = text + rng.choice(["（重复）", "，请转告", "  [转发]"])
+                batch.append(self.item(text, rng.choice(["A群", "B群", "C群", "D群"])))
+            self.assertSameAsReference(batch)
 
 
 class ConfigTest(unittest.TestCase):

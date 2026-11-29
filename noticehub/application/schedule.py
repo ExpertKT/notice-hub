@@ -5,6 +5,7 @@ from __future__ import annotations
 import datetime as dt
 import hashlib
 import logging
+import time
 from typing import Any, Callable
 
 import qq_digest
@@ -158,9 +159,13 @@ def _verdict_outcome(
     *,
     key: str,
     kwargs: dict[str, Any],
-    budget: float,
+    deadline: float,
 ) -> dict[str, Any]:
     """把一条通知交给裁决层。
+
+    `deadline` 是整批的绝对截止时刻（time.monotonic() 口径）：这里实时算剩余秒数，
+    给「本条上限 MAX_DECISION_SECONDS」与「整批 deadline」取更早的那个；deadline 已过
+    时裁决层连模型都不发，直接给规则臂结果。
 
     裁决层自己绝不上抛（内部全降级成规则臂），这里再兜一层：真抛了就照旧建条——
     宁可多一条待办，也不许一条通知因为裁决挂掉而丢失。
@@ -175,7 +180,8 @@ def _verdict_outcome(
             host.settings,
             host.store,
             probe,
-            model_budget=min(MAX_DECISION_SECONDS, float(budget)),
+            model_budget=min(MAX_DECISION_SECONDS, max(0.0, float(deadline) - time.monotonic())),
+            deadline=deadline,
         )
         outcome = apply_verdict(host.store, verdict, task_key=key, upsert_kwargs=kwargs)
         if str(outcome.get("action") or "new") == "new":
@@ -233,8 +239,9 @@ def sync_tasks(host: Any, digest: Digest) -> list[dict[str, Any]]:
     if digest.kind in {"morning", "evening"}:
         return []
     changed: list[dict[str, Any]] = []
-    # 裁决预算：一次 sync 总共这么多秒，逐条扣减；耗尽后剩下的条目走规则臂。
-    budget = SYNC_BUDGET_SECONDS
+    # 裁决预算：一次 sync 的绝对截止时刻（monotonic）。逐条只传 deadline，剩余时间在
+    # 裁决层里实时算——检索慢掉的秒数同样计入，不再事后按「完成耗时」扣。
+    sync_deadline = time.monotonic() + SYNC_BUDGET_SECONDS
     for item in digest.items:
         # 先合并事件再判门槛：否则「没有 deadline 的纯信息」在 is_task_eligible 就被筛掉了。
         event_level = host._merge_extracted_event(item)
@@ -294,8 +301,7 @@ def sync_tasks(host: Any, digest: Digest) -> list[dict[str, Any]]:
             "source": source,
             "classification_reason": str(classification.get("reason") or ""),
         }
-        outcome = _verdict_outcome(host, item, key=key, kwargs=upsert_kwargs, budget=budget)
-        budget = max(0.0, budget - float(outcome.get("elapsed") or 0.0))
+        outcome = _verdict_outcome(host, item, key=key, kwargs=upsert_kwargs, deadline=sync_deadline)
         task_id = outcome.get("task_id")
         if task_id:
             item["task_id"] = task_id

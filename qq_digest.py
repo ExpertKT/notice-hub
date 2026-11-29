@@ -771,35 +771,98 @@ def similar_text(left: str, right: str, threshold: float = 0.88) -> bool:
     return _similarity(a, b) >= threshold
 
 
+_SHINGLE_CHARS = 3
+_SHORT_CHARS = 12  # 与 similar_text 的短文本门槛同源：短于它时只有「完全相同」才算同一条
+
+
+def _item_text(item: Mapping[str, Any]) -> str:
+    """条目参与去重的正文：消息原文优先，没有就用摘要。"""
+    message = item.get("message")
+    text = ""
+    if isinstance(message, Message):
+        text = message.text
+    elif isinstance(message, Mapping):
+        text = str(message.get("text") or "")
+    return text or str(item.get("summary") or "")
+
+
+def _shingles(normalized: str) -> set[str]:
+    """归一化文本的全部定长 shingle。"""
+    span = _SHINGLE_CHARS
+    return {normalized[i : i + span] for i in range(len(normalized) - span + 1)}
+
+
 def dedupe_items(items: Iterable[Mapping[str, Any]]) -> list[dict[str, Any]]:
-    """跨群同文案合并：保留第一条，把各群名收进 ``duplicate_groups``。"""
+    """跨群同文案合并：保留第一条，把各群名收进 ``duplicate_groups``。
+
+    输出与「每条都对全部已保留条目调 similar_text」的朴素写法逐字节等价，但先用便宜的
+    key 分桶再比，避免 O(n²) 次 difflib。分桶不漏的理由（与 similar_text 的判定一一对应）：
+
+    - 归一化后短于 12 字：similar_text 在 a != b 时一律 False，只可能「完全相同」→
+      按整串精确分桶，不漏。
+    - 长文本为真且不相等，只可能「包含且短侧≥0.7」或「difflib ratio≥0.88」。
+      前者公共子串就是整个短串（≥12 字），必然共享 3 字 shingle；后者设两串长度和为 S、
+      SequenceMatcher 匹配字数为 M、匹配段数为 r。ratio = 2M/S ≥ 0.88 得 M ≥ 0.44S；
+      相邻匹配段之间至少隔一个未匹配字符，未匹配字符共 S−2M 个，故 r ≤ S−2M+1。
+      若两串没有共同 3 字 shingle，每段至多 2 字，M ≤ 2r ≤ 2(S−2M+1)，即 5M ≤ 2S+2；
+      代入 M ≥ 0.44S 得 2.2S ≤ 2S+2，即 S ≤ 10，与两侧各 ≥12 字（S ≥ 24）矛盾。
+      因此判同的长文本必共享至少一个 3 字 shingle，按 3 字 shingle 分桶不漏候选。
+      （5 字分桶不成立：abcdefghijkl / abcdxefghyijkl ratio≈0.92 却无共同 5 字片段。）
+    - 归一化后为空（纯标点等）similar_text 恒为 False，这类条目不进任何桶，也不查桶。
+    - 键完整性：某条的 shingle 键异常（为空/长度不对/非字符串）时，本条回退与全部已保留
+      条目比对，且该条记为「通配」——后续每条都会把它列进候选，坏键只影响那一条。
+    """
     merged: list[dict[str, Any]] = []
+    texts: list[str] = []
+    norms: list[str] = []
+    exact: dict[str, list[int]] = {}  # 短文本 → 已保留条目下标（只有完全相同才可能命中）
+    postings: dict[str, list[int]] = {}  # 3 字 shingle → 已保留条目下标
+    wildcard: set[int] = set()  # 键不可信的已保留条目，后续每条都要与它直接比对
     for raw in items:
         item = dict(raw)
-        message = item.get("message")
-        text = ""
-        if isinstance(message, Message):
-            text = message.text
-        elif isinstance(message, Mapping):
-            text = str(message.get("text") or "")
-        text = text or str(item.get("summary") or "")
+        text = _item_text(item)
         group = str(item.get("group_name") or item.get("group") or item.get("source") or "")
+        norm = normalize_for_match(text) if text else ""
+        long_enough = len(norm) >= _SHORT_CHARS
+        grams = _shingles(norm) if long_enough else set()
+        keys_ok = bool(grams) and all(
+            isinstance(gram, str) and len(gram) == _SHINGLE_CHARS for gram in grams
+        )
+        candidates: set[int] = set()
+        if norm:
+            if not long_enough:
+                candidates.update(exact.get(norm) or ())
+            elif not keys_ok:
+                # 键为空或格式不对：放弃分桶，直接比较已保留条目。
+                candidates.update(range(len(merged)))
+            else:
+                for gram in grams:
+                    candidates.update(postings.get(gram) or ())
+            candidates.update(wildcard)
         hits = None
-        for kept in merged:
-            kept_message = kept.get("message")
-            kept_text = ""
-            if isinstance(kept_message, Message):
-                kept_text = kept_message.text
-            elif isinstance(kept_message, Mapping):
-                kept_text = str(kept_message.get("text") or "")
-            kept_text = kept_text or str(kept.get("summary") or "")
-            if text and kept_text and similar_text(text, kept_text):
-                hits = kept
+        for index in sorted(candidates):
+            kept_norm = norms[index]
+            short, long = sorted((len(norm), len(kept_norm)))
+            if short < 0.7 * long:
+                continue  # 长度差太大，similar_text 不可能判同（包含与 ratio 两条路都要求 ≥0.7）
+            if similar_text(text, texts[index]):
+                hits = merged[index]
                 break
         if hits is None:
             if group:
                 item.setdefault("duplicate_groups", [group])
             merged.append(item)
+            texts.append(text)
+            norms.append(norm)
+            index = len(merged) - 1
+            if norm:
+                if keys_ok:
+                    for gram in grams:
+                        postings.setdefault(gram, []).append(index)
+                elif long_enough:
+                    wildcard.add(index)  # 自己的键不可信，不进桶，只做通配
+                else:
+                    exact.setdefault(norm, []).append(index)
             continue
         names = list(hits.get("duplicate_groups") or [])
         for value in (group, str(item.get("group_name") or item.get("group") or "")):

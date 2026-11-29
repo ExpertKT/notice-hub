@@ -20,10 +20,12 @@ import hashlib
 import json
 import logging
 import threading
+import time
 from collections import OrderedDict
 from typing import Any
 
 from noticehub.retry import (
+    LLMError,
     LLMRequestError,
     LLMResponseError,
     call_with_retries,
@@ -163,8 +165,14 @@ def chat_completion_lc(
     response_format: dict[str, Any] | None = None,
     temperature: float = 0.1,
     cache: ResponseCache | None = None,
+    deadline: float | None = None,
 ) -> str:
-    """一次模型调用（含产品级重试语义）。返回正文文本。"""
+    """一次模型调用（含产品级重试语义）。返回正文文本。
+
+    `deadline` 是整批的绝对截止时刻（`time.monotonic()` 口径，可选）：给了就以它为准——
+    每次构造请求按当下剩余重算超时（不再抬到 15 秒），剩余不够就连请求都不发；
+    不给时沿用原口径（`timeout` 至少 15 秒）。
+    """
     from langchain_openai import ChatOpenAI  # 懒加载：主环境没装也能 import 本模块
     import httpx
     import openai
@@ -175,13 +183,28 @@ def chat_completion_lc(
     budget = max(15, int(timeout))
     cache_key = ResponseCache.key_of(name, messages, response_format) if cache else ""
 
+    def _left() -> float | None:
+        """剩余秒数（没给 deadline 就是 None），每次现算，不用进函数时的快照。"""
+        if deadline is None:
+            return None
+        try:
+            return float(deadline) - time.monotonic()
+        except (TypeError, ValueError):
+            return None
+
+    def _send_guard() -> None:
+        left = _left()
+        if left is not None and left <= 0:
+            raise LLMError("整批预算已用尽，本次不发请求")
+
     def _build(with_format: bool) -> Any:
+        left = _left()
         kwargs: dict[str, Any] = {
             "model": name,
             "api_key": key or "no-key",
             "base_url": base_url(endpoint),
             "temperature": temperature,
-            "timeout": budget,
+            "timeout": budget if left is None else max(0.0, left),
             "max_retries": 0,
             "reasoning_effort": "none",
             "max_tokens": max_tokens,
@@ -214,6 +237,7 @@ def chat_completion_lc(
 
     def _attempt() -> str:
         try:
+            _send_guard()
             return _post(_build(True))
         except Exception as error:  # noqa: BLE001 - 统一映射后按产品语义决定重试
             mapped = _map_error(error)
@@ -224,6 +248,7 @@ def chat_completion_lc(
             ):
                 # 端点不认 json_schema：摘掉 format 再发一次（与 attachments 同款回退）
                 try:
+                    _send_guard()
                     return _post(_build(False))
                 except Exception as retry_error:  # noqa: BLE001
                     raise _map_error(retry_error) from retry_error
@@ -239,6 +264,7 @@ def chat_completion_lc(
         backoff=float(getattr(settings, "llm_retry_backoff", 1.5)),
         should_retry=llm_should_retry,
         label="待办裁决模型",
+        deadline=deadline,
     )
     if cache is not None:
         cache.put(cache_key, text)

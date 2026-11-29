@@ -34,7 +34,7 @@ from noticehub.application.task_verdict import (
 )
 from noticehub.config import Settings
 from noticehub.infrastructure.sqlite.store import Store
-from noticehub.retry import LLMRequestError, LLMResponseError
+from noticehub.retry import LLMError, LLMRequestError, LLMResponseError
 
 
 def _status_error(code: int, text: str = "boom") -> openai.APIStatusError:
@@ -67,6 +67,20 @@ class _FakeChat:
                 return SimpleNamespace(content=action)
 
         return _Client()
+
+
+class _FakeClock:
+    """单调钟替身：手动推进，避免真 sleep 与真实耗时抖动。"""
+
+    def __init__(self, start: float = 1000.0) -> None:
+        self.now = float(start)
+
+    def __call__(self) -> float:
+        return self.now
+
+    def advance(self, seconds: float) -> float:
+        self.now += float(seconds)
+        return self.now
 
 
 class LcExitTest(unittest.TestCase):
@@ -158,6 +172,46 @@ class LcExitTest(unittest.TestCase):
             "http://127.0.0.1:11434/v1",
         )
 
+    def _freeze_time(self) -> _FakeClock:
+        # 出口层（lc_exit）与重试层（retry）必须看到同一个假钟，否则一边用假钟一边用真钟，
+        # 剩余秒数会算成负数。
+        clock = _FakeClock()
+        for target in ("noticehub.application.lc_exit.time", "noticehub.retry.time"):
+            patcher = mock.patch(target, mock.Mock(monotonic=clock))
+            self.addCleanup(patcher.stop)
+            patcher.start()
+        return clock
+
+    def test_a_deadline_pins_the_transport_timeout_to_what_is_left(self) -> None:
+        # 剩余 3 秒就以 3 秒为准：以前这里会被 max(15, ...) 抬回 15 秒。
+        calls = self._patch(["收到"])
+        clock = self._freeze_time()
+        text = chat_completion_lc(
+            self._settings(),
+            [{"role": "user", "content": "hi"}],
+            timeout=60,
+            deadline=clock() + 3.0,
+        )
+        self.assertEqual(text, "收到")
+        self.assertEqual(calls[0]["timeout"], 3.0, "有截止时刻就按剩余算，不抬到 15 秒")
+
+    def test_without_a_deadline_the_fifteen_second_floor_stays(self) -> None:
+        calls = self._patch(["收到"])
+        text = chat_completion_lc(self._settings(), [{"role": "user", "content": "hi"}], timeout=3)
+        self.assertEqual(text, "收到")
+        self.assertEqual(calls[0]["timeout"], 15, "不传 deadline 时口径一个字节不变（至少 15 秒）")
+
+    def test_a_deadline_already_gone_sends_no_request(self) -> None:
+        calls = self._patch(["收到"])
+        clock = self._freeze_time()
+        with self.assertRaises(LLMError):
+            chat_completion_lc(
+                self._settings(),
+                [{"role": "user", "content": "hi"}],
+                deadline=clock() - 1.0,
+            )
+        self.assertEqual(calls, [], "截止已过：连客户端都不该构造")
+
 
 class ArmAndGuardTest(unittest.TestCase):
     def test_the_rule_arm_merges_a_near_duplicate(self) -> None:
@@ -240,6 +294,14 @@ class DecideVerdictTest(unittest.TestCase):
         patcher = mock.patch.object(task_verdict, "chat_completion_lc", mock.Mock(return_value=text))
         self.addCleanup(patcher.stop)
         return patcher.start()
+
+    def _clock(self, start: float = 1000.0) -> _FakeClock:
+        """把 task_verdict 里的 time 换成假钟（只替换该模块引用的 time，不动全局）。"""
+        clock = _FakeClock(start)
+        patcher = mock.patch.object(task_verdict, "time", mock.Mock(monotonic=clock))
+        self.addCleanup(patcher.stop)
+        patcher.start()
+        return clock
 
     def test_the_model_merge_keeps_the_target_it_names(self) -> None:
         task_id = self._task("周五下午三点学院大礼堂开班会")
@@ -363,6 +425,111 @@ class DecideVerdictTest(unittest.TestCase):
         )
         model.assert_not_called()
         self.assertEqual(verdict["reason"], "budget exhausted")
+
+    def test_a_passed_deadline_goes_to_the_rule_arm_without_a_model_call(self) -> None:
+        # 整批 deadline 已过：一次模型都不许发，仍要拿规则臂结果，条目不许丢。
+        task_id = self._task("周五下午三点学院大礼堂开班会")
+        clock = self._clock()
+        model = mock.Mock(return_value='{"action": "new", "target_id": null, "reason": "x"}')
+        patcher = mock.patch.object(task_verdict, "chat_completion_lc", model)
+        self.addCleanup(patcher.stop)
+        patcher.start()
+        verdict = decide_verdict(
+            self._settings(),
+            self.store,
+            {"summary": "周五下午三点学院大礼堂开班会"},
+            model_budget=10,
+            deadline=clock() - 1.0,
+        )
+        model.assert_not_called()
+        self.assertEqual((verdict["action"], verdict["target"]), ("merge", task_id))
+        self.assertEqual(verdict["reason"], "budget exhausted")
+        self.assertGreaterEqual(verdict["elapsed"], 0.0)
+
+    def test_a_slow_retrieval_that_burns_the_budget_skips_the_graph(self) -> None:
+        # 检索自己吃掉整批预算 → 不进图、不发模型、规则臂兜住条目。
+        task_id = self._task("周五下午三点学院大礼堂开班会")
+        clock = self._clock()
+        model = mock.Mock(return_value='{"action": "new", "target_id": null, "reason": "x"}')
+        model_patcher = mock.patch.object(task_verdict, "chat_completion_lc", model)
+        self.addCleanup(model_patcher.stop)
+        model_patcher.start()
+        real_prior = task_verdict._safe_prior
+        slow = mock.patch.object(
+            task_verdict,
+            "_safe_prior",
+            lambda store: (clock.advance(60.0), real_prior(store))[1],
+        )
+        self.addCleanup(slow.stop)
+        slow.start()
+        graph_patcher = mock.patch.object(
+            task_verdict,
+            "graph",
+            mock.Mock(side_effect=AssertionError("检索耗尽预算后不该进图")),
+        )
+        self.addCleanup(graph_patcher.stop)
+        graph = graph_patcher.start()
+        deadline = clock() + 45.0
+        verdict = decide_verdict(
+            self._settings(),
+            self.store,
+            {"summary": "周五下午三点学院大礼堂开班会"},
+            model_budget=10,
+            deadline=deadline,
+        )
+        self.assertEqual(graph.call_count, 0, "预算已被检索吃光，不该进图")
+        model.assert_not_called()
+        self.assertEqual((verdict["action"], verdict["target"]), ("merge", task_id))
+        self.assertEqual(verdict["reason"], "budget exhausted")
+
+    def test_elapsed_covers_the_retrieval_before_the_graph(self) -> None:
+        # 检索慢 3 秒、图内只花 0.5 秒：elapsed 必须覆盖检索，不能只报图内那段。
+        task_id = self._task("周五下午三点学院大礼堂开班会")
+        clock = self._clock()
+
+        def slow_model(*args, **kwargs):  # noqa: ARG001 - 替身只需签名
+            clock.advance(0.5)
+            return json.dumps({"action": "merge", "target_id": task_id, "reason": "同一场班会"})
+
+        model_patcher = mock.patch.object(task_verdict, "chat_completion_lc", slow_model)
+        self.addCleanup(model_patcher.stop)
+        model_patcher.start()
+        real_prior = task_verdict._safe_prior
+        slow = mock.patch.object(
+            task_verdict,
+            "_safe_prior",
+            lambda store: (clock.advance(3.0), real_prior(store))[1],
+        )
+        self.addCleanup(slow.stop)
+        slow.start()
+        verdict = decide_verdict(
+            self._settings(),
+            self.store,
+            {"summary": "周五下午三点大礼堂开班会"},
+            model_budget=10,
+            deadline=clock() + 45.0,
+        )
+        self.assertEqual((verdict["action"], verdict["target"]), ("merge", task_id))
+        self.assertGreaterEqual(verdict["elapsed"], 3.0, "检索的 3 秒必须算进 elapsed")
+        self.assertGreater(verdict["elapsed"], 1.0, "elapsed 不能只算图内那 0.5 秒")
+
+    def test_the_model_gets_the_batch_deadline_and_the_real_remaining_seconds(self) -> None:
+        # 剩余 3 秒就按 3 秒发请求，并把同一个截止时刻交给模型出口（出口再按它夹重试）。
+        task_id = self._task("周五下午三点学院大礼堂开班会")
+        clock = self._clock()
+        model = self._model({"action": "merge", "target_id": task_id, "reason": "同一场班会"})
+        deadline = clock() + 3.0
+        verdict = decide_verdict(
+            self._settings(),
+            self.store,
+            {"summary": "周五下午三点大礼堂开班会"},
+            model_budget=10,
+            deadline=deadline,
+        )
+        self.assertEqual((verdict["action"], verdict["target"]), ("merge", task_id))
+        kwargs = model.call_args.kwargs
+        self.assertEqual(kwargs["timeout"], 3.0, "剩余 3 秒就是 3 秒，不许抬到 5 或 15")
+        self.assertEqual(kwargs["deadline"], deadline, "整批截止时刻要一路传到模型出口")
 
     def test_no_prior_tasks_means_new_without_a_model_call(self) -> None:
         model = mock.Mock(return_value="{}")

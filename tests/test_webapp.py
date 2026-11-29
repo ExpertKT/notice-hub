@@ -12316,10 +12316,10 @@ async function scenarioRoutineChipDropSavesOrder() {
 function scenarioSurfaceHideReducedMotion() {
   const env = makeEnv([]);
   env.window.matchMedia = function () { return { matches: true }; };
-  const surfaceHide = new Function('window', 'return ' + page.slice(
-    page.indexOf('function surfaceHide(el, done) {'),
+  const surfaceHide = new Function('window', page.slice(
+    page.indexOf('var surfaceHideCycles'),
     page.indexOf('window.surfaceShow', page.indexOf('function surfaceHide(el, done) {'))
-  ))(env.window);
+  ) + '\nreturn surfaceHide;')(env.window);
   if (typeof surfaceHide !== 'function') return {pass: false, detail: '找不到 surfaceHide 定义'};
   let doneCalls = 0;
   const el = makeElement('probe');
@@ -12341,10 +12341,10 @@ function scenarioSurfaceHideDoneRunsExactlyOnce() {
   let fastForward = null;
   const realSetTimeout = env.window.setTimeout;
   env.window.setTimeout = function (fn, ms) { fastForward = fn; return realSetTimeout(fn, ms); };
-  const surfaceHide = new Function('window', 'return ' + page.slice(
-    page.indexOf('function surfaceHide(el, done) {'),
+  const surfaceHide = new Function('window', page.slice(
+    page.indexOf('var surfaceHideCycles'),
     page.indexOf('window.surfaceShow', page.indexOf('function surfaceHide(el, done) {'))
-  ))(env.window);
+  ) + '\nreturn surfaceHide;')(env.window);
   if (typeof surfaceHide !== 'function') return {pass: false, detail: '找不到 surfaceHide 定义'};
   let doneCalls = 0;
   const el = makeElement('probe');

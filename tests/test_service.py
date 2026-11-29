@@ -569,6 +569,46 @@ class ServiceTest(unittest.TestCase):
         self.assertEqual(detail["reason"], "通知取消")
         self.assertGreaterEqual(detail["elapsed_ms"], 0)
 
+    def test_one_batch_deadline_is_shared_and_never_the_item_due_date(self) -> None:
+        # 整批只算一个绝对截止时刻（monotonic 浮点），条目自己的截止时间不许串到这条上：
+        # 同名变量一旦被逐条覆盖，裁决层收到的是 datetime，整层异常、一条待办都建不出来。
+        items = [
+            {
+                "message": SimpleNamespace(text="明天下午3点半在A楼202开会", sender="李老师"),
+                "category": "action",
+                "action": "开会",
+                "summary": "开会",
+                "details": [],
+                "group_name": "学院通知群",
+                "msg_id": "m-deadline-a",
+            },
+            {
+                "message": SimpleNamespace(text="后天上午9点在B楼领表", sender="李老师"),
+                "category": "action",
+                "action": "领表",
+                "deadline_dt": day(3, 9, 0),
+                "summary": "领表",
+                "details": [],
+                "group_name": "学院通知群",
+                "msg_id": "m-deadline-b",
+            },
+        ]
+        digest = Digest(kind="window", window_start=NOW, window_end=NOW, items=items, id=1)
+        fake = mock.Mock(
+            return_value={"action": "new", "target": None, "reason": "x", "elapsed": 0.0}
+        )
+        with mock.patch("noticehub.event_extract.now_local", return_value=NOW), mock.patch(
+            "noticehub.application.schedule.decide_verdict", fake
+        ):
+            self.svc._sync_tasks(digest)
+
+        self.assertEqual(fake.call_count, 2, "两条都要过裁决层")
+        deadlines = [call.kwargs["deadline"] for call in fake.call_args_list]
+        self.assertTrue(all(isinstance(value, float) for value in deadlines), deadlines)
+        self.assertGreater(deadlines[0], 0.0)
+        self.assertEqual(deadlines[0], deadlines[1], "整批只算一个截止时刻，不逐条重算")
+        self.assertEqual(len(self.store.list_tasks()), 2, "两条待办都要落库")
+
     def test_location_detail_is_not_duplicated_when_merged_twice(self) -> None:
         # 回填合并一次、_sync_tasks 再合并一次：地点只能留一条。
         item = {
