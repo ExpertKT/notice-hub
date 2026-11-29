@@ -522,7 +522,9 @@
         var tw = p.name.length * 11;
         out.push('<rect x="' + (x - tw / 2 - 2).toFixed(1) + '" y="' + (y - 10.5).toFixed(1) + '" width="' + (tw + 4).toFixed(1) + '" height="14" rx="3" fill="' + token('--map-ground') + '" opacity=".82"/>');
       }
-      out.push('<text x="' + x.toFixed(1) + '" y="' + y.toFixed(1) + '" text-anchor="middle" font-size="11" fill="' + token(live ? '--map-label' : '--map-label-dim') + '">' + esc(p.name) + '</text>');
+      // 楼名垫一圈底图色描边（paint-order:stroke）：非行程楼名用的是 dim 色，
+      // 单靠 fill 压在浅色楼顶（暗色主题的 --map-top）上对比不足 2:1，等于看不清。
+      out.push('<text x="' + x.toFixed(1) + '" y="' + y.toFixed(1) + '" text-anchor="middle" font-size="11" fill="' + token(live ? '--map-label' : '--map-label-dim') + '" stroke="' + token('--map-ground') + '" stroke-width="2.6" stroke-linejoin="round" paint-order="stroke">' + esc(p.name) + '</text>');
     });
 
     // 楼名放不下时站号一起省掉，不留下没有地点名的数字。
