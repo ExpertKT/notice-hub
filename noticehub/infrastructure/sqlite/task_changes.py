@@ -122,7 +122,7 @@ def queue_change(
             (
                 task_id, source_key, action,
                 json.dumps(before, ensure_ascii=False), json.dumps(after, ensure_ascii=False),
-                store._task_source_text(connection, current["task_key"]) or "",
+                store._task_source_text(connection, current["task_key"], task_id) or "",
                 source_text, "、".join(incoming.get("groups") or ()), reason, iso(now_local()),
             ),
         )

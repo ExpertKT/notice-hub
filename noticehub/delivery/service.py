@@ -674,12 +674,12 @@ class DigestService:
         outcomes = manager.send_digest(digest, dedupe_key=dedupe_key)
         sent = failed = skipped = 0
         for outcome in outcomes:
-            if outcome.ok and not outcome.skipped:
-                sent += 1
-            elif not outcome.ok:
-                failed += 1
-            else:
+            if outcome.skipped:
                 skipped += 1
+            elif outcome.ok:
+                sent += 1
+            else:
+                failed += 1
         if sent:
             self._count_push(now)
         self.logger.info(
@@ -692,7 +692,7 @@ class DigestService:
             added,
         )
         for outcome in outcomes:
-            if not outcome.ok:
+            if not outcome.ok and not outcome.skipped:
                 self.logger.warning(
                     "待重试 %s:%s -> %s", outcome.channel, outcome.target, outcome.error
                 )
@@ -891,36 +891,22 @@ class DigestService:
             return False
         return now.hour * 60 + now.minute >= target
 
-    def _deadline_items(self, kind: str, now: dt.datetime) -> list[dict[str, Any]]:
-        today = now.date()
-        tomorrow = today + dt.timedelta(days=1)
-        picked: list[dict[str, Any]] = []
-        for task in self.store.list_open_tasks(limit=2000):
-            deadline = parse_iso(task.get("deadline"))
-            if deadline is None:
-                continue
-            if kind == "morning":
-                if deadline.date() > today:
-                    continue
-            elif deadline.date() != tomorrow:
-                continue
-            reminded = parse_iso(task.get("last_reminded_at"))
-            if reminded is not None and reminded.date() == today:
-                continue
-            snooze = parse_iso(task.get("snooze_until"))
-            if snooze is not None and snooze > now:
-                continue
-            picked.append({**task, "_deadline": deadline})
-        picked.sort(key=lambda row: (row["_deadline"], _as_int(row.get("id"))))
-        return picked[:DEADLINE_MAX_ITEMS]
+    def _deadline_items(self, kind: str, now: dt.datetime) -> tuple[list[dict[str, Any]], int]:
+        morning = kind == "morning"
+        day = now.date() if morning else now.date() + dt.timedelta(days=1)
+        return self.store.list_deadline_reminder_tasks(
+            now=now, deadline_day=day, include_overdue=morning, limit=DEADLINE_MAX_ITEMS,
+        )
 
-    def _reminder_digest(self, kind: str, tasks: Sequence[Mapping[str, Any]], now: dt.datetime) -> Digest:
+    def _reminder_digest(
+        self, kind: str, tasks: Sequence[Mapping[str, Any]], now: dt.datetime, *, total: int
+    ) -> Digest:
         title = "今日截止" if kind == "morning" else "截止提醒"
         lines: list[str] = ["【%s】%s" % (title, now.strftime("%Y-%m-%d %H:%M")), ""]
         items: list[dict[str, Any]] = []
         for index, task in enumerate(tasks, 1):
             summary = str(task.get("summary") or task.get("action") or "")
-            deadline = task.get("_deadline")
+            deadline = parse_iso(task.get("deadline"))
             lines.append("%d. %s" % (index, summary))
             if isinstance(deadline, dt.datetime):
                 lines.append("   截止：%s" % deadline.strftime("%Y-%m-%d %H:%M"))
@@ -942,11 +928,14 @@ class DigestService:
                             "content": summary,
                             "group_name": groups[0] if groups else "",
                             "sender_name": "",
-                            "ts": iso(now),
+                            "ts": iso(deadline),
                         }
                     ),
                 }
             )
+        omitted = total - len(items)
+        if omitted:
+            lines.append("还有 %d 条未展开，打开待办台查看完整清单。" % omitted)
         body = "\n".join(lines).rstrip()
         return Digest(
             kind=kind,
@@ -955,25 +944,36 @@ class DigestService:
             items=items,
             body=body,
             summary=title,
-            message_count=len(items),
-            groups=[str(task.get("groups") or [""])[0] if isinstance(task.get("groups"), list) and task.get("groups") else "" for task in tasks],
+            message_count=total,
+            groups=[str(task["groups"][0]) for task in tasks if task["groups"]],
+            omitted_count=omitted,
         )
 
-    def _deliver_digest(self, digest: Digest, *, dedupe_key: str, now: dt.datetime) -> bool:
+    def _deliver_deadline_digest(
+        self, digest: Digest, tasks: Sequence[Mapping[str, Any]], *, dedupe_key: str, now: dt.datetime
+    ) -> list[dict[str, Any]] | None:
+        payload = digest.payload()
+        for item, task in zip(payload, tasks):
+            item["reminder_deadline"] = task["deadline"]
         digest.id = self.store.insert_digest(
             kind=digest.kind,
             window_start=iso(digest.window_start),
             window_end=iso(digest.window_end),
             body=digest.body,
-            payload=digest.payload(),
+            payload=payload,
             message_count=digest.message_count,
             llm_used=False,
+            reminder_key=dedupe_key,
         )
+        # 使用同一个归档。若发送后、记账前退出，按归档内容恢复已提醒记录。
+        saved = self.store.get_digest(digest.id)
+        if saved is None:
+            return None
+        digest.body = saved["body"]
         outcomes = self.push_manager().send_digest(digest, dedupe_key=dedupe_key)
-        sent = any(outcome.ok and not outcome.skipped for outcome in outcomes)
-        if sent:
+        if any(outcome.ok and not outcome.skipped for outcome in outcomes):
             self._count_push(now)
-        return sent
+        return saved["items"] if any(outcome.ok for outcome in outcomes) else None
 
     def _warn_repeated(self, text: str, now: dt.datetime, *, signature: str = "") -> None:
         """同一句告警最多每 30 分钟一次；状态变了立刻再说一次。"""
@@ -1000,7 +1000,7 @@ class DigestService:
                 # 一开机就是晚上：早上那次不补发，只把当天的键写掉。
                 self.store.meta_set(key, iso(stamp))
                 continue
-            items = self._deadline_items(kind, stamp)
+            items, total = self._deadline_items(kind, stamp)
             if not items:
                 continue
             if not self.push_manager().has_channels:
@@ -1015,18 +1015,15 @@ class DigestService:
                 self.logger.info("截止提醒暂不推送（%s），保留待下次重试。", reason)
                 continue
             title = "今日截止" if kind == "morning" else "截止提醒"
-            digest = self._reminder_digest(kind, items, stamp)
-            if not self._deliver_digest(digest, dedupe_key="deadline:%s:%s" % (kind, stamp.strftime("%Y-%m-%d")), now=stamp):
-                self.logger.warning("截止提醒投递失败，保留待下次重试。")
+            digest = self._reminder_digest(kind, items, stamp, total=total)
+            delivered = self._deliver_deadline_digest(
+                digest, items, dedupe_key="deadline:%s:%s" % (kind, stamp.strftime("%Y-%m-%d")), now=stamp
+            )
+            if delivered is None:
+                self._warn_repeated("截止提醒投递未成功，稍后检查是否可重试。", stamp, signature=kind)
                 continue
-            self.store.meta_set(key, iso(stamp))
-            for task in items:
-                self.store.mark_task_reminded(
-                    task.get("id"),
-                    detail={"kind": kind, "deadline": task.get("deadline") or ""},
-                    when=stamp,
-                )
-            self.logger.info("已推送%s，涵盖 %d 条截止事项。", title, len(items))
+            self.store.mark_deadline_reminder_delivered(key, delivered, kind=kind, when=stamp)
+            self.logger.info("%s投递已确认，正文列出 %d 条截止事项。", title, len(delivered))
 
     # ---------------------------------------------------------------- 候选提醒
 

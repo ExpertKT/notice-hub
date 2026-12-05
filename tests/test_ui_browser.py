@@ -1763,6 +1763,85 @@ class QrViewportBrowserTest(unittest.TestCase):
             finally:
                 browser.close()
 
+    def test_copy_today_and_open_task_use_full_board_on_narrow_phone(self) -> None:
+        store = self.server.store
+        date = datetime.date.today().isoformat()
+        deadline = date + "T23:59:59"
+        for index in range(43):
+            store.upsert_task(task_key=f"browser:copy:{index}", summary=f"当日作业 {index:02}", deadline=deadline,
+                              groups=["测试长课程名称用于在最大字号下验证任务卡标签折行及布局边界"])
+        store.insert_message(msg_id="browser-copy-notice", group_id="7001", group_name="测试课",
+                             content="这是另一门课的通知", source="onebot")
+        store.save_mark("browser-copy-notice", "notice", reason="fixture", method="rules")
+        with sync_playwright() as runner:
+            browser = runner.chromium.launch(channel=BROWSER_CHANNEL, headless=True)
+            context = browser.new_context(viewport={"width": 320, "height": 844}, is_mobile=True, has_touch=True,
+                                          color_scheme="dark", reduced_motion="reduce")
+            try:
+                page = context.new_page()
+                page.add_init_script("localStorage.setItem('nh_font_scale','xlarge')")
+                open_authed_page(context, page, self.base, TOKEN)
+                card = page.locator("#task-list .task").first
+                card.wait_for()
+                self.assertEqual(page.evaluate("document.documentElement.scrollWidth"), 320)
+                self.assertGreaterEqual(card.get_by_role("button", name="完成", exact=True).bounding_box()["height"], 44)
+                page.get_by_role("searchbox", name="搜索待办").fill("当日作业 01")
+                page.locator("#task-filters").get_by_role("button", name="筛选").click()
+                page.wait_for_function("document.querySelectorAll('#task-list .task').length === 1")
+                page.evaluate("""Object.defineProperty(navigator, 'clipboard', {
+                    value:{writeText:async value=>{window.copiedToday=value;}}
+                })""")
+                page.locator("#rail-copy-today").evaluate("button => button.click()")
+                page.wait_for_function("typeof window.copiedToday === 'string'")
+                self.assertEqual(page.evaluate("window.copiedToday.split('\\n').length"), 43)
+                page.locator("#tab-inbox-button").click()
+                promote = page.get_by_role("button", name="将这条通知转成待办")
+                promote.wait_for()
+                promote.evaluate("button => button.scrollIntoView({block:'center',behavior:'instant'})")
+                promote.click(timeout=5000)
+                outside = page.locator("#task-list .task").filter(has_text="这是另一门课的通知")
+                outside.wait_for()
+                self.assertEqual(page.locator("#task-search").input_value(), "")
+            finally:
+                safe_close(context)
+                browser.close()
+
+    def test_inbox_ignores_late_search_and_duplicate_load_more(self) -> None:
+        with sync_playwright() as runner:
+            browser = runner.chromium.launch(channel=BROWSER_CHANNEL, headless=True)
+            context = browser.new_context(viewport={"width": 1000, "height": 900}, reduced_motion="reduce")
+            try:
+                page = context.new_page()
+                open_authed_page(context, page, self.base, TOKEN)
+                pending = []
+                def intercept(route):
+                    if "q=old" in route.request.url:
+                        pending.append(route)
+                        return
+                    offset = "offset=0" in route.request.url
+                    payload = [{"msg_id": "new", "content": "最新筛选结果", "verdict": "notice"}] if offset else [
+                        {"msg_id": "new", "content": "最新筛选结果", "verdict": "notice"},
+                        {"msg_id": "other", "content": "第二条结果", "verdict": "notice"},
+                    ]
+                    route.fulfill(json={"ok": True, "items": payload, "counts": {"notice": 2}, "total": 2})
+                page.route("**/api/inbox?*", intercept)
+                page.locator("#tab-inbox-button").click()
+                page.evaluate("() => { inboxState.q = 'old'; loadInbox(false); }")
+                with page.expect_response(lambda response: "q=new" in response.url):
+                    page.evaluate("() => { inboxState.q = 'new'; loadInbox(false); }")
+                self.assertEqual(len(pending), 1)
+                pending[0].fulfill(json={"ok": True, "items": [
+                    {"msg_id": "old", "content": "旧筛选结果", "verdict": "notice"},
+                ], "counts": {"notice": 1}, "total": 1})
+                page.wait_for_function("!inboxReadPending")
+                page.evaluate("() => { loadInbox(true); loadInbox(true); }")
+                page.get_by_text("第二条结果", exact=True).first.wait_for()
+                self.assertEqual(page.locator("#inbox-items > li").count(), 2)
+                self.assertNotIn("旧筛选结果", page.locator("#inbox-items").inner_text())
+            finally:
+                safe_close(context)
+                browser.close()
+
     def test_page_background_updates_and_persists_independently_of_theme(self) -> None:
         read_background = "getComputedStyle(document.documentElement).backgroundColor"
         read_surfaces = """() => {
@@ -2027,6 +2106,12 @@ class QrViewportBrowserTest(unittest.TestCase):
             context = browser.new_context(viewport={"width": 390, "height": 900}, reduced_motion="reduce")
             page = context.new_page()
             open_authed_page(context, page, self.base, TOKEN)
+            toggle = page.locator('#calendar-toggle')
+            self.assertEqual(toggle.get_attribute('aria-expanded'), 'false')
+            self.assertFalse(page.locator('#calendar').is_visible())
+            toggle.click()
+            self.assertEqual(toggle.get_attribute('aria-expanded'), 'true')
+            self.assertTrue(page.locator('#calendar').is_visible())
             for scale, size in (("default", 20), ("large", 25), ("xlarge", 30)):
                 with self.subTest(scale=scale):
                     page.evaluate("scale => document.documentElement.dataset.fontScale=scale", scale)

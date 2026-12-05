@@ -1081,11 +1081,10 @@ class DashboardThemeTest(unittest.TestCase):
         self.assertIn("toggle.textContent=collapsed?'查看月历':'收起月历'", PAGE_SOURCE)
         # 桌面默认不显示这个按钮；手机（≤480px）才显示，并且折叠时只藏面板内部。
         self.assertIn(".month-controls .calendar-toggle{display:none}", css)
-        # 折叠按钮在新版面里常驻隐藏：日历格已收窄到 44px（手机 38px），不再需要折叠；
-        # JS 的 setCollapsed / calendar-collapsed 逻辑保留，样式层只锁「按钮不出现」。
-        self.assertIn(".month-controls .calendar-toggle{display:none}", css)
         narrow = _css_block(css, "@media(max-width:760px){")
-        self.assertIn(".calendar-day{min-height:38px}", narrow)
+        self.assertIn(".calendar-day{min-height:44px}", narrow)
+        self.assertIn("#calendar-panel .calendar-toggle{display:inline-flex;min-height:44px}", narrow)
+        self.assertIn(".calendar-panel.calendar-collapsed :is(.weekday-row,#calendar,", narrow)
         self.assertRegex(css, r"\.calendar-day\{[^}]*min-height:44px;padding-top:4px")
         # 网格 2px 间隙（原型 .cal-grid gap:2px）；月份翻页走 28px 的 .mini-btn，另有「今天」按钮
         self.assertIn(".weekday-row,#calendar{display:grid;grid-template-columns:repeat(7,minmax(0,1fr));gap:2px}", css)
@@ -2572,6 +2571,58 @@ class TaskApiTest(unittest.TestCase):
             self.assertIsNotNone(snapshot.execute("SELECT summary FROM tasks WHERE summary = ?", ("提交实验报告",)).fetchone())
         finally:
             snapshot.close()
+
+    def test_backup_removes_credentials_from_sqlite_bytes_and_preserves_source(self) -> None:
+        # 连续写入并删除足够多的数据，确保测试覆盖 SQLite 闲置页。
+        retired = "retired-web-credential-for-backup-test"
+        with self.store._connect() as connection:
+            connection.execute("PRAGMA secure_delete=OFF")
+            connection.execute("INSERT INTO meta (key, value) VALUES ('web_token', ?)", (retired * 320,))
+            connection.commit()
+            connection.execute("DELETE FROM meta WHERE key='web_token'")
+        portable_server = TaskWebServer(Settings(web_host="0.0.0.0", data_dir=self.settings.data_dir), self.store)
+        generated = portable_server.token
+        self.assertTrue(generated)
+        self.store.meta_set("class_timetable", "[]")
+        self.store.insert_message(msg_id="backup-message", group_id="g1", content="保留群消息原文")
+        digest_id = self.store.insert_digest(
+            kind="scheduled", window_start=NOW, window_end=NOW, body="保留推送摘要",
+            payload=[], message_count=0, llm_used=False,
+        )
+        webhook_secret = "synthetic-webhook-password"
+        webhook_target = "account:" + webhook_secret + "@example.invalid#abcd1234"
+        delivery_error = "synthetic-credential-echoed-in-response"
+        claimed, delivery_id = self.store.claim_delivery(
+            digest_id=digest_id, channel="webhook", target=webhook_target,
+            dedupe_key="backup-delivery", max_attempts=1, retry_seconds=0,
+        )
+        self.assertTrue(claimed)
+        self.store.mark_delivery(delivery_id, ok=False, error=delivery_error)
+        self.store.meta_set("llm_events_error", delivery_error)
+        original = sqlite3.connect(":memory:")
+        exported = sqlite3.connect(":memory:")
+        try:
+            with self.store._connect() as source:
+                source.backup(original)
+            self.assertIn(retired.encode(), original.serialize())
+            status, _, body = self._raw_request("/api/backup")
+            self.assertEqual(status, 200)
+            with zipfile.ZipFile(io.BytesIO(body)) as archive:
+                database_bytes = archive.read("data/digest.sqlite3")
+            for credential in (generated, retired, webhook_secret, delivery_error):
+                self.assertNotIn(credential.encode(), database_bytes)
+            exported.deserialize(database_bytes)
+            self.assertEqual(exported.execute("PRAGMA integrity_check").fetchone()[0], "ok")
+            self.assertEqual(dict(exported.execute("SELECT key, value FROM meta"))["class_timetable"], "[]")
+            self.assertEqual(exported.execute("SELECT content FROM messages").fetchone()[0], "保留群消息原文")
+            self.assertEqual(exported.execute("SELECT body FROM digests").fetchone()[0], "保留推送摘要")
+            self.assertEqual(exported.execute("SELECT summary FROM tasks WHERE id=?", (self.task_id,)).fetchone()[0], "提交实验报告")
+            self.assertEqual(exported.execute("SELECT status FROM deliveries").fetchone()[0], "failed")
+            self.assertEqual(self.store.meta_get("web_token"), generated)
+            self.assertEqual(self.store.get_delivery(delivery_id)["last_error"], delivery_error)
+        finally:
+            exported.close()
+            original.close()
 
     def test_backup_reports_missing_database_as_structured_error(self) -> None:
         missing_path = Path(self.tmp.name) / "missing.sqlite3"

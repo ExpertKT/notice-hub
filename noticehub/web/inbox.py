@@ -1,6 +1,7 @@
 """Classify stored messages into notice, suspect, or noise and promote them."""
 from __future__ import annotations
 import datetime as dt
+import hashlib
 import json
 import logging
 import re
@@ -8,7 +9,7 @@ import secrets
 from types import SimpleNamespace
 from typing import Any
 from noticehub.domain.events import event_level_blocks, merge_extracted_event
-from noticehub.domain.time import iso
+from noticehub.domain.time import iso, parse_iso
 from noticehub.ingest.attachments import chat_completion
 from noticehub.ingest.event_extract import CONFIDENCE_RANK, extract_events
 from noticehub.platform.llm_json import parse_json
@@ -429,15 +430,21 @@ def _classify_batches(settings, rows, *, store=None, client=None, progress=None,
         if progress: progress(len(batch),len(rows))
     return {"ok":True,"classified":sum(counts.values()),"counts":counts,"method":_method(),"error":"","llm_error":llm_error,"marks":marks}
 
-def promote(settings, store, msg_id, *, title=None, due=None):
-    # 收件箱默认把纯占位符噪声藏起来，但「把这条转成待办」是用户明确点的，
-    # 所以这里要连噪声一起找，否则会莫名其妙报「消息不存在或未分类」。
-    items=store.inbox_items(limit=100000,q=None,include_noise=True); row=next((x for x in items if x["msg_id"]==str(msg_id)),None)
-    if not row: return {"ok":False,"task_id":None,"error":"消息不存在或未分类"}
-    existing=store.inbox_items(limit=1000,include_noise=True); old=next((x for x in existing if x["msg_id"]==str(msg_id) and x.get("task_id")),None)
-    if old: return {"ok":True,"task_id":old["task_id"],"error":""}
-    # ponytail: 与 service._sync_tasks 保持同一 task_key（裸 msg_id），否则同一条消息
-    # 先被自动建任务、再 promote 会生成第二条任务。
-    task_id=store.upsert_task(task_key=str(msg_id),summary=title or row["content"],deadline=due or "",groups=[row["group_name"]],sender=row["sender_name"],evidence=row["content"],source="inbox")
-    store.save_mark(msg_id,row["verdict"],row["reason"],row["method"],task_id)
-    return {"ok":bool(task_id),"task_id":task_id,"error":"" if task_id else "任务创建失败"}
+def promote(settings, store, msg_id, *, title=None, due=None, event=False, end=None):
+    key = str(msg_id).strip()
+    summary = str(title or "").strip()
+    deadline = str(due or "")
+    event_key = ""
+    duration = None
+    if event:
+        start_time, end_time = parse_iso(due), parse_iso(end)
+        if end and (start_time is None or end_time is None or end_time <= start_time):
+            raise ValueError("日程结束时间必须晚于开始时间")
+        duration = int((end_time - start_time).total_seconds()) if end_time and start_time else 0
+        deadline = iso(start_time)
+        identity = json.dumps([key, " ".join(summary.split()), deadline, duration], ensure_ascii=False)
+        event_key = hashlib.sha256(identity.encode("utf-8")).hexdigest()
+    task_id = store.promote_inbox_task(
+        key, title=summary, due=deadline, event_key=event_key, event_duration_seconds=duration,
+    )
+    return {"ok": task_id is not None, "task_id": task_id, "error": "" if task_id else "消息不存在或未分类"}

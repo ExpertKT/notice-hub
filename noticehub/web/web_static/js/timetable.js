@@ -21,7 +21,7 @@
     var element = el('button', 'link-btn', text);
     element.type = 'button';
     element.addEventListener('click', function () {
-      if (typeof revealTaskCard === 'function') revealTaskCard(conflict.task_id);
+      if (typeof openTaskReference === 'function') openTaskReference(conflict.task_id);
     });
     return element;
   }

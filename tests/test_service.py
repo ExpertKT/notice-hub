@@ -1356,6 +1356,55 @@ class ServiceTest(unittest.TestCase):
         svc.tick(now=NOW + dt.timedelta(hours=2))
         self.assertEqual(len(pusher.calls), 2)
 
+    def test_deadline_reminders_prioritize_today_and_search_past_old_tasks(self) -> None:
+        _, store, pusher, svc = reminders_setup(self.path, name="deadline-many-old.sqlite3")
+        today = day(1, 18, 0)
+        old = iso(today - dt.timedelta(days=2))
+        with store._connect() as connection:
+            connection.executemany(
+                "INSERT INTO tasks (task_key, summary, deadline, created_at, updated_at) VALUES (?, ?, ?, ?, ?)",
+                [(f"past:{index}", "旧逾期", old, old, old) for index in range(2000)],
+            )
+        store.upsert_task(task_key="due-today", summary="今天的报告", deadline=iso(today))
+        store.upsert_task(task_key="due-tomorrow", summary="明天的报告", deadline=iso(day(2, 18, 0)))
+        svc._maybe_deadline_reminders(day(1, 8, 0))
+        self.assertLess(pusher.calls[0].index("今天的报告"), pusher.calls[0].index("旧逾期"))
+        self.assertIn("还有 1996 条未展开", pusher.calls[0])
+        svc._maybe_deadline_reminders(day(1, 21, 0))
+        self.assertIn("明天的报告", pusher.calls[1])
+
+    def test_failed_deadline_attempt_reuses_one_digest_and_retries(self) -> None:
+        settings, store, pusher, svc = reminders_setup(self.path, name="deadline-failure.sqlite3")
+        settings.delivery_retry_seconds = 3600
+        pusher.fail_times = 1
+        task = store.upsert_task(task_key="due", summary="报告", deadline=iso(day(1, 18, 0)))
+        stamp = day(1, 8, 0)
+        svc._maybe_deadline_reminders(stamp)
+        svc._maybe_deadline_reminders(stamp + dt.timedelta(seconds=2))
+        self.assertEqual(len(pusher.calls), 1)
+        self.assertEqual(store.get_task(task)["last_reminded_at"], "")
+        with store._connect() as connection:
+            self.assertEqual(connection.execute("SELECT COUNT(*) FROM digests").fetchone()[0], 1)
+        settings.delivery_retry_seconds = 0
+        svc._maybe_deadline_reminders(stamp + dt.timedelta(seconds=3))
+        self.assertEqual(len(pusher.calls), 2)
+        self.assertTrue(store.get_task(task)["last_reminded_at"])
+        with store._connect() as connection:
+            self.assertEqual(connection.execute("SELECT COUNT(*) FROM digests").fetchone()[0], 1)
+
+    def test_failed_candidate_attempt_during_cooldown_does_not_use_quota(self) -> None:
+        settings = Settings(group_whitelist=("g1",), delivery_retry_seconds=3600, candidate_push_max_per_tick=1)
+        store = Store(self.path / "candidate-cold.sqlite3")
+        pusher = RecordingPusher(fail_times=1)
+        svc = DigestService(settings, store=store, bot=FakeBot(), pushers=[pusher])
+        task = store.upsert_task(task_key="candidate", summary="待确认事项", status="candidate", confidence=0.9)
+        stamp = day(1, 12, 0)
+        svc._maybe_candidate_reminders(stamp)
+        svc._maybe_candidate_reminders(stamp + dt.timedelta(seconds=2))
+        self.assertEqual(len(pusher.calls), 1)
+        self.assertEqual(store.get_task(task)["last_reminded_at"], "")
+        self.assertEqual(store.meta_get(f"candidate_push:{stamp.date()}", "0"), "0")
+
     def test_deadline_reminders_fire_once_and_cover_tomorrow(self) -> None:
         settings, store, pusher, svc = reminders_setup(self.path, name="reminders.sqlite3")
 

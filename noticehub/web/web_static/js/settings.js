@@ -576,7 +576,7 @@ function loadSettings() {
    var backupCard=el('section','surface hosting-settings');
    backupCard.id='backup-card';
    backupCard.dataset.settingAnchor='backup';
-   backupCard.innerHTML='<h2 class="section-title">数据备份</h2><p class="setting-note">仅导出本机待办数据库，不包含令牌、配置文件或日志。</p><button id="backup-download" class="btn" type="button">备份数据</button><p id="backup-result" class="setting-note" role="status" aria-live="polite"></p>';
+   backupCard.innerHTML='<h2 class="section-title">数据备份</h2><p class="setting-note">包含本机的群消息、待办及推送摘要，不包含令牌、配置文件或日志。</p><button id="backup-download" class="btn" type="button">备份数据</button><p id="backup-result" class="setting-note" role="status" aria-live="polite"></p>';
    root.appendChild(backupCard);
    document.getElementById('backup-download').onclick=function(){
      var button=this;var result=document.getElementById('backup-result');button.disabled=true;result.textContent='正在生成备份…';

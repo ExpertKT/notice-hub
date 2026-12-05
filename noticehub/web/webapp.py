@@ -2860,41 +2860,51 @@ class _Handler(SettingsPostMixin, BaseHTTPRequestHandler):
 
     # GET /api/backup
     def _route_get_api_backup(self, path: str) -> None:  # noqa: N802 - 路由处理
+        from contextlib import closing
+
         database_path = Path(self.store.path)
         if not database_path.is_file():
             self._json(404, {"ok": False, "code": "database_missing", "error": "数据库文件不存在，无法备份"})
             return
-        source = snapshot = None
         try:
             source_uri = database_path.resolve().as_uri() + "?mode=ro"
-            source = sqlite3.connect(source_uri, uri=True, timeout=15)
+            output = io.BytesIO()
             with tempfile.TemporaryDirectory(prefix="notice-hub-backup-") as snapshot_dir:
                 snapshot_path = Path(snapshot_dir) / "snapshot.sqlite3"
-                snapshot = sqlite3.connect(snapshot_path)
-                source.backup(snapshot)
-                snapshot.execute("PRAGMA journal_mode=DELETE")
-                database_bytes = snapshot.serialize()
-                snapshot.close()
-                snapshot = None
-                output = io.BytesIO()
+                with closing(sqlite3.connect(source_uri, uri=True, timeout=15)) as source:
+                    with closing(sqlite3.connect(snapshot_path)) as snapshot:
+                        source.backup(snapshot)
+                        snapshot.execute("PRAGMA journal_mode=DELETE")
+                        with snapshot:
+                            snapshot.execute(
+                                """DELETE FROM meta WHERE key IN (
+                                       'web_token', 'web_base_url', 'chaoxing_cookie_validation',
+                                       'chaoxing_status', 'llm_verdict_error', 'llm_events_error',
+                                       'qq_group_refresh_status'
+                                   )"""
+                            )
+                            # 第三方响应可能回显凭据。保留投递状态，仅清除诊断和含凭据的目标字段。
+                            snapshot.execute("UPDATE deliveries SET last_error = '' WHERE last_error != ''")
+                            snapshot.execute(
+                                """UPDATE deliveries SET target = 'redacted:' || id
+                                   WHERE channel IN ('serverchan', 'pushplus')
+                                      OR (channel = 'webhook' AND instr(target, '@') > 0)"""
+                            )
+                        # 删除行后重建数据库，清除 SQLite 闲置页里的旧令牌。
+                        snapshot.execute("VACUUM")
                 with zipfile.ZipFile(output, "w", compression=zipfile.ZIP_DEFLATED) as archive:
-                    archive.writestr("data/digest.sqlite3", database_bytes)
-                filename = "notice-hub-backup-%s.zip" % dt.datetime.now().strftime("%Y-%m-%d")
-                self._reply(
-                    200,
-                    output.getvalue(),
-                    "application/zip",
-                    "no-store",
-                    [("Content-Disposition", 'attachment; filename="%s"' % filename), ("X-Content-Type-Options", "nosniff")],
-                )
+                    archive.write(snapshot_path, "data/digest.sqlite3")
+            filename = "notice-hub-backup-%s.zip" % dt.datetime.now().strftime("%Y-%m-%d")
+            self._reply(
+                200,
+                output.getvalue(),
+                "application/zip",
+                "no-store",
+                [("Content-Disposition", 'attachment; filename="%s"' % filename), ("X-Content-Type-Options", "nosniff")],
+            )
         except (OSError, sqlite3.Error, ValueError, zipfile.BadZipFile) as error:
             LOGGER.warning("数据库备份生成失败: %s", type(error).__name__)
             self._json(500, {"ok": False, "code": "backup_failed", "error": "数据库备份生成失败，请稍后重试"})
-        finally:
-            if source is not None:
-                source.close()
-            if snapshot is not None:
-                snapshot.close()
         return
 
     # GET /api/qq/groups/status
@@ -3665,9 +3675,11 @@ class _Handler(SettingsPostMixin, BaseHTTPRequestHandler):
 
     # GET /api/tasks
     def _route_get_api_tasks(self, path: str) -> None:  # noqa: N802 - 路由处理
+        from noticehub.application.tasks import list_today_checklist, task_id_text
+
         settings = self.server.settings  # type: ignore[attr-defined]
         try:
-            query = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query, max_num_fields=10)
+            query = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query, max_num_fields=12)
             pages = {}
             for section in ("today", "overdue", "week", "later", "candidates", "done"):
                 values = query.get(f"{section}_page")
@@ -3676,9 +3688,18 @@ class _Handler(SettingsPostMixin, BaseHTTPRequestHandler):
         except ValueError:
             self._json(400, {"ok": False, "error": "待办页码必须是整数"})
             return
+        if query.get("view") == ["today-list"]:
+            self._json(200, {"tasks": list_today_checklist(self.store, now_local())})
+            return
+        try:
+            focus_id = task_id_text(query["focus"][0]) if "focus" in query else None
+        except ValueError as error:
+            self._json(400, {"ok": False, "error": str(error)})
+            return
         self._json(200, list_task_board(
-            self.store, settings, now=now_local(), query=query.get("q", [""])[0][:200],
-            group=query.get("group", [""])[0][:300], pages=pages if query else None,
+            self.store, settings, now=now_local(), query="" if focus_id else query.get("q", [""])[0][:200],
+            group="" if focus_id else query.get("group", [""])[0][:300],
+            pages={} if focus_id else pages if query else None, focus_id=focus_id,
         ))
 
     def _route_get_api_tasks_calendar(self, path: str) -> None:
@@ -3875,14 +3896,31 @@ class _Handler(SettingsPostMixin, BaseHTTPRequestHandler):
         payload = self._read_payload()
         if payload is None:
             return
-        text = str(payload.get("text") or "").strip()
+        kwargs = {}
+        if "msg_id" in payload:
+            msg_id = payload["msg_id"]
+            if not isinstance(msg_id, str) or not msg_id.strip() or len(msg_id) > 256:
+                self._json(400, {"ok": False, "error": "消息编号无效"})
+                return
+            source = self.store.inbox_event_source(msg_id.strip())
+            if source is None:
+                self._json(404, {"ok": False, "error": "原通知已不可用，请刷新收件箱"})
+                return
+            text = str(source["content"] or "").strip()
+            when = parse_iso(source["ts"])
+            if when is None:
+                self._json(400, {"ok": False, "error": "原通知缺少发送时间，无法可靠判断相对日期"})
+                return
+            kwargs["now"] = when
+        else:
+            text = str(payload.get("text") or "").strip()
         if not text:
             self._json(400, {"ok": False, "error": "这条消息没有文字，请选择有文字的消息再点“抽日程”"})
             return
         if len(text) > 2000:
             self._json(400, {"ok": False, "error": "text 过长"})
             return
-        self._lab_reply(lab.extract_events(self.server.settings, text))  # type: ignore[attr-defined]
+        self._lab_reply(lab.extract_events(self.server.settings, text, **kwargs))  # type: ignore[attr-defined]
         return
 
     # POST /api/lab/rules
@@ -4475,7 +4513,11 @@ class _Handler(SettingsPostMixin, BaseHTTPRequestHandler):
                 payload.get("msg_id"),
                 payload.get("title"),
                 payload.get("due"),
-                promote=lambda msg_id, title, due: inbox.promote(settings, self.store, msg_id, title=title, due=due),  # type: ignore[attr-defined]
+                event=payload.get("event", False),
+                end=payload.get("end"),
+                promote=lambda msg_id, title, due, **kwargs: inbox.promote(
+                    settings, self.store, msg_id, title=title, due=due, **kwargs,
+                ),
             )
         except ValueError as error:
             self._json(400, {"ok": False, "error": str(error)}); return

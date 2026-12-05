@@ -62,7 +62,7 @@ def create_task(store: Any, summary: Any, deadline: Any = "") -> dict[str, Any]:
 
 
 _MISSING = object()
-_TASK_ACTIONS = {"confirm", "dismiss", "done", "reopen", "snooze", "delete"}
+_TASK_ACTIONS = {"confirm", "dismiss", "done", "reopen", "snooze", "unsnooze", "delete"}
 
 
 def snooze_default_until(settings: Any, now: dt.datetime) -> str:
@@ -178,6 +178,10 @@ _PAGE_SIZES = {"candidates": 40, "today": 40, "overdue": 40, "week": 40, "later"
 _OVERVIEW_FIELDS = ("id", "summary", "deadline", "created_at", "source", "groups", "details", "evidence")
 
 
+def _task_deadline(task: Mapping[str, Any]) -> dt.datetime | None:
+    return task["_parsed_due"] if "_parsed_due" in task else parse_iso(task.get("deadline"))
+
+
 def _task_bucket(task: Mapping[str, Any], now: dt.datetime, *, split_overdue: bool) -> str:
     status = str(task.get("status") or "open")
     if status in {"dismissed", "expired"}:
@@ -186,7 +190,7 @@ def _task_bucket(task: Mapping[str, Any], now: dt.datetime, *, split_overdue: bo
         return "candidates"
     if status == "done":
         return "done"
-    deadline = parse_iso(task.get("deadline"))
+    deadline = _task_deadline(task)
     if deadline is None:
         return "later"
     if split_overdue and deadline.date() < now.date():
@@ -239,7 +243,7 @@ def overview(tasks: list[dict[str, Any]], _grouped: dict[str, Any], now: dt.date
     open_tasks = [task for task in tasks if str(task.get("status") or "open") == "open"]
     candidate_count = sum(task.get("status") == "candidate" for task in tasks)
     done_count = sum(task.get("status") == "done" for task in tasks)
-    deadlines = [due for task in open_tasks if (due := parse_iso(task.get("deadline"))) is not None]
+    deadlines = [due for task in open_tasks if (due := _task_deadline(task)) is not None]
     today = [due for due in deadlines if due.date() == now.date()]
     overdue = sum(due < now for due in deadlines)
     if overdue:
@@ -264,11 +268,33 @@ def overview(tasks: list[dict[str, Any]], _grouped: dict[str, Any], now: dt.date
     progress = round(done_count * 100 / actionable) if actionable else 0
     monday = now.date() - dt.timedelta(days=now.weekday())
     weekly_due = [0] * 7
+    weekly_stats = {"open": 0, "done": 0, "overdue": 0}
+    today_done = 0
     for due in deadlines:
         offset = (due.date() - monday).days
         if 0 <= offset < len(weekly_due):
             weekly_due[offset] += 1
-    return {"headline": headline, "subline": subline, "progress": progress, "weekly_due": weekly_due}
+            weekly_stats["open"] += 1
+            weekly_stats["overdue"] += int(due < now)
+    for task in tasks:
+        if task.get("status") != "done" or (due := _task_deadline(task)) is None:
+            continue
+        today_done += int(due.date() == now.date())
+        weekly_stats["done"] += int(0 <= (due.date() - monday).days < len(weekly_due))
+    today_total = len(today) + today_done
+    return {
+        "headline": headline, "subline": subline, "progress": progress, "weekly_due": weekly_due,
+        "today_progress": round(today_done * 100 / today_total) if today_total else 0,
+        "weekly_stats": weekly_stats,
+    }
+
+
+def list_today_checklist(store: Any, now: dt.datetime) -> list[dict[str, Any]]:
+    tasks = store.list_today_checklist(now.date())
+    return [
+        {**task, "deadline_text": deadline_label(parse_iso(task["deadline"]), now)[0]}
+        for task in sorted(tasks, key=lambda item: not effective_urgent(item))
+    ]
 
 
 def task_stats(store: Any) -> dict[str, int]:
@@ -293,12 +319,13 @@ def list_task_board(
     query: str = "",
     group: str = "",
     pages: Mapping[str, int] | None = None,
+    focus_id: int | None = None,
 ) -> dict[str, Any]:
     """List visible board cards while keeping counts independent of filters and page limits."""
     stamp = now if now is not None else SystemClock().now()
     names = store.group_names()
     needle = query.strip().casefold()
-    split_overdue = pages is not None or bool(needle or group)
+    split_overdue = pages is not None or bool(needle or group or focus_id)
     requested = pages or {}
     label_cache: dict[tuple[bool, str], str] = {}
 
@@ -345,12 +372,17 @@ def list_task_board(
             total = len(bucket)
             count = max(1, (total + size - 1) // size)
             page = max(1, min(count, requested.get(key, 1)))
+            if focus_id is not None:
+                match_index = next((index for index, task in enumerate(bucket) if task["id"] == focus_id), None)
+                if match_index is not None:
+                    page = match_index // size + 1
+                    payload["focus"] = {"id": focus_id, "section": key, "page": page}
             start = (page - 1) * size
             pagination[key] = {"page": page, "pages": count, "total": total, "page_size": size}
             sections[key] = [task["id"] for task in bucket[start:start + size]]
         payload["pagination"] = pagination
         overview_sections: dict[str, list[int]] = {}
-        if needle or group or any(requested.get(key, 1) > 1 for key in ("today", "week", "later")):
+        if needle or group or any(pagination[key]["page"] > 1 for key in ("today", "week", "later")):
             unfiltered = _group_tasks(tasks, stamp, split_overdue=True)
             overview_sections = {
                 key: [task["id"] for task in unfiltered[key][:_PAGE_SIZES[key]]]

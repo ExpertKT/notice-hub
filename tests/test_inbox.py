@@ -1,9 +1,14 @@
+import datetime as dt
 import json
 import tempfile
 import unittest
 from unittest.mock import patch
 from pathlib import Path
 from types import SimpleNamespace
+from noticehub.application.inbox_item import promote_inbox_item
+from noticehub.domain.time import parse_iso
+from noticehub.ingest.ics import render_calendar
+from noticehub.platform import lab
 from noticehub.platform.llm_json import parse_json
 from noticehub.infrastructure.sqlite.store import Store
 from noticehub.web.inbox import classify_messages, promote, _call
@@ -299,6 +304,83 @@ class InboxTests(unittest.TestCase):
             classify_messages(settings,s,client=lambda p: json.dumps([{ "msg_id":str(i),"verdict":"notice","reason":"r"} for i in range(3)]))
             a=promote(settings,s,"0"); b=promote(settings,s,"0"); self.assertTrue(a["ok"]); self.assertEqual(a["task_id"],b["task_id"])
         finally: td.cleanup()
+
+    def test_promote_distinct_extracted_events_from_one_message(self):
+        directory, store, settings = self._setup()
+        self.addCleanup(directory.cleanup)
+        store.save_mark("0", "notice")
+        options = {"due": "2026-12-07T09:00:00", "end": "2026-12-07T11:30:00", "event": True}
+        first = promote(settings, store, "0", title="实验一", **options)
+        second = promote(settings, store, "0", title="实验二", **options)
+        repeat = promote(settings, store, "0", title="实验一", **options)
+        self.assertNotEqual(first["task_id"], second["task_id"])
+        self.assertEqual(first, repeat)
+        tasks = store.list_tasks()
+        self.assertCountEqual([task["summary"] for task in tasks], ["实验一", "实验二"])
+        self.assertEqual(store.inbox_counts()["promoted"], 1)
+        for task in tasks:
+            self.assertEqual(task["event_duration_seconds"], 9000)
+            self.assertEqual(task["evidence"], "周三3-4节交作业")
+        with patch("noticehub.ingest.ics._local_tzinfo", return_value=dt.timezone(dt.timedelta(hours=8))):
+            calendar = render_calendar(tasks, now=dt.datetime(2026, 12, 6, 8))
+        self.assertEqual(calendar.count("DTSTART;TZID=Asia/Shanghai:20261207T090000"), 2)
+        self.assertEqual(calendar.count("DTEND;TZID=Asia/Shanghai:20261207T113000"), 2)
+        self.assertNotIn("DURATION:PT1H", calendar)
+
+    def test_promoting_old_saved_event_keeps_id_and_updates_calendar_revision(self):
+        directory, store, settings = self._setup()
+        self.addCleanup(directory.cleanup)
+        store.save_mark("0", "notice")
+        due = "2026-12-07T09:00:00"
+        old_id = promote(settings, store, "0", title="原来的实验", due=due)["task_id"]
+        sequence = store.get_task(old_id)["calendar_sequence"]
+        activity = {"title": "原来的实验", "due": due, "end": "2026-12-07T11:30:00", "event": True}
+        self.assertEqual(promote(settings, store, "0", **activity)["task_id"], old_id)
+        self.assertGreater(store.get_task(old_id)["calendar_sequence"], sequence)
+        self.assertEqual(promote(settings, store, "0", **activity)["task_id"], old_id)
+        self.assertEqual(len(store.list_tasks()), 1)
+
+    def test_deleting_promoted_tasks_leaves_message_available_again(self):
+        directory, store, settings = self._setup()
+        self.addCleanup(directory.cleanup)
+        store.save_mark("0", "notice")
+        ordinary = promote(settings, store, "0")["task_id"]
+        activity = promote(settings, store, "0", title="实验活动", event=True)["task_id"]
+        self.assertTrue(store.apply_task_action(ordinary, "done"))
+        self.assertTrue(store.apply_task_action(ordinary, "delete"))
+        self.assertEqual(store.inbox_items(promoted=True)[0]["task_id"], activity)
+        self.assertTrue(store.apply_task_action(activity, "done"))
+        self.assertEqual(store.clear_finished_tasks(), 1)
+        self.assertEqual(store.inbox_counts()["promoted"], 0)
+        self.assertEqual(store.inbox_items(promoted=False)[0]["msg_id"], "0")
+        self.assertNotIn(promote(settings, store, "0")["task_id"], {ordinary, activity})
+
+    def test_opening_existing_database_repairs_dangling_mark(self):
+        directory, store, settings = self._setup()
+        self.addCleanup(directory.cleanup)
+        store.save_mark("0", "notice", task_id=999_999)
+        repaired = Store(store.path)
+        self.assertEqual(repaired.inbox_counts()["promoted"], 0)
+        self.assertEqual(repaired.inbox_items(promoted=False)[0]["msg_id"], "0")
+        task_id = promote(settings, repaired, "0")["task_id"]
+        repaired.save_mark("0", "notice", reason="重新判定")
+        self.assertEqual(repaired.inbox_items(promoted=True)[0]["task_id"], task_id)
+
+    def test_selected_event_uses_message_sent_at_and_validates_end(self):
+        directory, store, settings = self._setup()
+        self.addCleanup(directory.cleanup)
+        store.insert_message(msg_id="old", group_id="g", content="明天下午三点半在A楼302开会",
+                             ts="2026-10-01T09:00:00", received_at="2026-12-07T09:00:00")
+        store.save_mark("old", "notice")
+        source = store.inbox_event_source("old")
+        extracted = lab.extract_events(settings, source["content"], now=parse_iso(source["ts"]))
+        self.assertEqual(extracted["result"][0]["when_start"], "2026-10-02T15:30:00")
+        def save(msg_id, **kwargs):
+            return promote(settings, store, msg_id, **kwargs)
+        with self.assertRaisesRegex(ValueError, "结束时间必须晚于开始时间"):
+            promote_inbox_item("old", "开会", "2026-12-07T09:00:00", event=True,
+                               end="2026-12-07T08:00:00", promote=save)
+        self.assertEqual(store.list_tasks(), [])
     def test_promote_reuses_task_auto_created_for_same_message(self):
         td,s,settings=self._setup()
         try:

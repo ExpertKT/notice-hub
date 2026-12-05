@@ -265,6 +265,43 @@ class ListTaskBoardTest(unittest.TestCase):
         )
         self.assertEqual(board["stats"], task_stats(self.store))
 
+    def test_today_and_week_completion_exclude_old_tasks_and_invalidate_cached_rows(self) -> None:
+        self.store.upsert_task(task_key="old", summary="上周已完成", deadline="2026-09-21T12:00:00", status="done")
+        task = self.store.upsert_task(task_key="today", summary="今天到期", deadline="2026-09-30T12:00:00")
+        self.store.upsert_task(task_key="this-week", summary="本周逾期", deadline="2026-09-28T12:00:00")
+        def board():
+            return list_task_board(self.store, self.settings, now=self.now, pages={})
+        first = board()
+        self.assertEqual(first["today_progress"], 0)
+        self.assertEqual(first["weekly_stats"], {"open": 2, "done": 0, "overdue": 1})
+        self.assertEqual(board()["weekly_stats"], first["weekly_stats"])
+        second_store = Store(self.store.path)
+        self.assertTrue(second_store.apply_task_action(task, "done"))
+        self.assertEqual(board()["today_progress"], 100)
+        self.assertEqual(board()["weekly_stats"], {"open": 1, "done": 1, "overdue": 1})
+
+    def test_locates_task_on_its_page_without_omitting_a_full_today_checklist(self) -> None:
+        from noticehub.application.tasks import list_today_checklist
+
+        ids = [
+            self.store.upsert_task(task_key=f"today:{index}", summary=f"作业 {index:02}", deadline="2026-09-30T12:00:00")
+            for index in range(43)
+        ]
+        board = list_task_board(self.store, self.settings, now=self.now, pages={}, focus_id=ids[0])
+        self.assertEqual(board["focus"], {"id": ids[0], "section": "today", "page": 2})
+        self.assertIn(ids[0], [task["id"] for task in board["today"]])
+        self.assertEqual(len(list_today_checklist(self.store, self.now)), 43)
+
+    def test_cancel_snooze_does_not_write_a_reminder_receipt(self) -> None:
+        task = self.store.upsert_task(task_key="snoozed", summary="稍后复查")
+        snoozed = apply_task_action(self.store, task, "snooze", until="2026-10-01T07:30:00")
+        self.assertTrue(snoozed["ok"])
+        self.assertEqual(self.store.get_task(task)["last_reminded_at"], "")
+        self.assertTrue(apply_task_action(self.store, task, "unsnooze")["ok"])
+        restored = self.store.get_task(task)
+        self.assertEqual(restored["snooze_until"], "")
+        self.assertEqual(restored["last_reminded_at"], "")
+
     def test_paged_search_and_counts_include_tasks_after_first_800(self) -> None:
         created = iso(self.now)
         with self.store._connect() as connection:

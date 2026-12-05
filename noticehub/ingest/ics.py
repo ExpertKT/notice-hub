@@ -132,7 +132,12 @@ def render_calendar(tasks: Iterable[dict[str, Any]], *, now: dt.datetime | None 
             lines += _prop("DTEND", end, ";VALUE=DATE")
         else:
             lines += _prop("DTSTART", timed_start.strftime("%Y%m%dT%H%M%S"), ";TZID=Asia/Shanghai")
-            lines += _prop("DURATION", "PT1H")
+            event_duration = task.get("event_duration_seconds")
+            if event_duration is None:
+                lines += _prop("DURATION", "PT1H")
+            elif isinstance(event_duration, int) and event_duration > 0:
+                event_end = timed_start + dt.timedelta(seconds=event_duration)
+                lines += _prop("DTEND", event_end.strftime("%Y%m%dT%H%M%S"), ";TZID=Asia/Shanghai")
         lines += _prop("SUMMARY", summary)
         lines += _prop("DESCRIPTION", description)
         lines += _prop("STATUS", status_value)

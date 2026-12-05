@@ -94,7 +94,9 @@ curl.exe -s "http://127.0.0.1:8766/api/insights?days=7&token=<token>"
 
 | 方法 | 路径 | 鉴权 | 参数 | 返回 |
 |---|---|---|---|---|
-| `GET` | `/api/tasks` | 需要 | 可选 `view=board`、`q`、`group`，各组用 `<组名>_page`（从 1 开始）分页 | `{headline, subline, progress, stats, groups[], candidates[], today[], week[], later[], done[], pinned[], weekly_due[], pagination}`；带参数时另有 `overdue[]` |
+| `GET` | `/api/tasks` | 需要 | 可选 `view=board`、`q`、`group` 和 `<组名>_page`（从 1 开始） | `{headline, subline, progress, today_progress, stats, weekly_stats, groups[], candidates[], today[], week[], later[], done[], pinned[], weekly_due[], pagination}`；带参数时另有 `overdue[]` |
+| `GET` | `/api/tasks?view=board&focus=<id>` | 需要 | 待办 ID | 返回包含该卡的分组页和 `focus{ id, section, page }` |
+| `GET` | `/api/tasks?view=today-list` | 需要 | — | `{tasks[]}`，当天全部未完成的待办 |
 | `GET` | `/api/tasks/calendar` | 需要 | `month`，格式 `YYYY-MM` | `{month, tasks[]}`；当月全部有日期的待办、待确认和已完成事项 |
 | `GET` | `/api/tasks/changes` | 需要 | — | `{ok, items[]}`，包含待确认变更与近期记录 |
 | `POST` | `/api/tasks/changes` | 需要 | `id`、`decision`（`approve` 或 `reject`） | `{ok, item}`，过时的变更回 409 |
@@ -107,7 +109,7 @@ curl.exe -s "http://127.0.0.1:8766/api/insights?days=7&token=<token>"
 
 行为要点：
 
-- `/api/tasks/<id>` 的 `action` 只有六个合法值（`noticehub/application/tasks.py:65`）：`confirm`、`dismiss`、`done`、`reopen`、`snooze`、`delete`。别的值回 `400 unsupported action`。
+- `/api/tasks/<id>` 的 `action` 支持 `confirm`、`dismiss`、`done`、`reopen`、`snooze`、`unsnooze`、`delete`。其中 `unsnooze` 取消稍后并恢复正常提醒。
 - 只给 `done` 不给 `action` 时，`true` 当 `done`、`false` 当 `reopen`（`tasks.py:93`）。
 - `action: "correct"` 走纠错分支（`webapp.py:4357`），需要 `correction`；`value` 可选。
 - **`snooze` 不接受自定义时间**：路由只透传 `done`，`until` 拿不到，一律用默认值=次日早晨的截止提醒时刻（`tasks.py:68`）。
@@ -133,7 +135,7 @@ curl.exe -s -X POST "http://127.0.0.1:8766/api/tasks/12?token=<token>" -H "Conte
 | `GET` | `/api/history/preview` | 需要 | `preview_id`、`filter`、`page`；可选 `select=1` | 每页 20 条，另有各状态总数；批选最多返回 200 个消息 ID |
 | `POST` | `/api/history/preview/import` | 需要 | `preview_id`、`msg_ids[]`、可选 `edits{msg_id: {deadline, pending}}` | `{ok, imported, existing, unavailable}`；预览失效回 409 |
 | `POST` | `/api/inbox/classify/cancel` | 需要 | — | `{ok, cancelled}`（没在跑也回 200） |
-| `POST` | `/api/inbox/promote` | 需要 | `msg_id`、`title`（≤500 字）、`due`（ISO 时间） | `{ok, task_id}` |
+| `POST` | `/api/inbox/promote` | 需要 | `msg_id`、可选 `title`（≤500 字）、`due`（ISO 时间）；抽取的活动传 `event=true` 和可选的 `end` | `{ok, task_id}` |
 | `POST` | `/api/inbox/delete` | 需要 | `msg_ids[]`（1–200 个）或单个 `msg_id` | `{ok, deleted}` |
 
 行为要点：
@@ -212,7 +214,7 @@ curl.exe -s -o NUL -w "%{http_code}`n" "http://127.0.0.1:8766/calendar?token=<to
 | `POST` | `/api/lab/rules` | 需要 | `rules[]` | `{ok, …}` |
 | `POST` | `/api/lab/rules/test` | 需要 | `message` | `{ok, …}` |
 | `GET` | `/api/lab/search` | 需要 | `q`（必填，≤2000）、`group_id`、`since`、`until`、`limit`（1–500） | `{ok, result}` |
-| `POST` | `/api/lab/events` | 需要 | `text`（≤2000） | `{ok, …}` |
+| `POST` | `/api/lab/events` | 需要 | `msg_id` 或 `text`（≤2000）；传消息 ID 时按原文和发送时间抽取 | `{ok, …}` |
 
 行为要点：
 
@@ -465,7 +467,7 @@ curl.exe -s -X POST "http://127.0.0.1:8766/api/onboarding/run?token=<token>" -H 
 行为要点：
 
 - 不带 `check` 时读缓存，超过 `UPDATE_CHECK_SECONDS` 才在后台起一个检查线程，响应里 `checking: true` 表示「还在查」（`updates_api.py:522`）。带 `check=1` 是**同步**等结果，最多 8 秒。
-- `/api/backup` 用 SQLite 在线备份 + 打包 `data/digest.sqlite3` 成 zip，不是直接拷文件（`webapp.py:2666`）。所以备份期间写入不会产生半个库。
+- `/api/backup` 用 SQLite 在线备份生成一致的数据库副本。打包为 `data/digest.sqlite3` 前，会移除网页访问令牌、登录验证记录和投递诊断中可能包含的凭据，再重建副本以清除闲置页。消息原文、待办和推送摘要仍可从备份恢复。
 - `/api/update/apply` 真的会换程序文件并重启——**别在别人正用的时候调**。
 
 ```powershell
