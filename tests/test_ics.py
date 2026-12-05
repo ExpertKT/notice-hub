@@ -85,6 +85,29 @@ class RenderCalendarTimeTests(unittest.TestCase):
         self.assertIn("TZID:Asia/Shanghai", text)
         self.assertIn("TZOFFSETTO:+0800", text)
 
+    def test_only_open_future_timed_tasks_have_a_24_hour_display_alarm(self):
+        tasks = [
+            {"id": "future", "deadline": "2026-10-29T15:00:00", "summary": "交报告,附源文件\n周四", "status": "open"},
+            {"id": "all-day", "deadline": "2026-10-29", "status": "open"},
+            {"id": "past", "deadline": "2026-10-27T15:00:00", "status": "open"},
+        ]
+        for status in ("candidate", "done", "dismissed", "expired"):
+            tasks.append({"id": status, "deadline": "2026-10-29T15:00:00", "status": status})
+        text = ics.render_calendar(tasks, now=dt.datetime(2026, 10, 28, 10, 0))
+        self.assertEqual(text.count("BEGIN:VEVENT"), len(tasks) - 1)
+        self.assertNotIn("UID:task-candidate@qq-live-digest", text)
+        self.assertEqual(text.count("BEGIN:VALARM"), 1)
+        self.assertEqual(text.count("END:VALARM"), 1)
+        event = text.split("UID:task-future@qq-live-digest\r\n", 1)[1].split("END:VEVENT", 1)[0]
+        self.assertIn(
+            "BEGIN:VALARM\r\n"
+            "ACTION:DISPLAY\r\n"
+            "TRIGGER:-PT24H\r\n"
+            "DESCRIPTION:距离截止还有 24 小时 · 交报告\\,附源文件\\n周四\r\n"
+            "END:VALARM\r\n",
+            event,
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

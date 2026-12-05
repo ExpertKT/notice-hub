@@ -1939,12 +1939,12 @@ class _Handler(SettingsPostMixin, BaseHTTPRequestHandler):
         result = pairing.decide(code, approved)
         self._json(200 if result.get("ok") else 400, result)
 
-    def _json_body(self) -> dict[str, Any]:
+    def _json_body(self, *, max_bytes: int = MAX_BODY_BYTES) -> dict[str, Any]:
         try:
             length = int(self.headers.get("Content-Length") or 0)
         except ValueError as error:
             raise ValueError("请求长度无效") from error
-        if length > MAX_BODY_BYTES:
+        if length > max_bytes:
             # 这里只排空再抛，由调用方回 400；不能调 _reject_oversized_body，否则会回两条响应。
             self._drain_oversized_body(length)
             raise ValueError("请求内容为空或过大")
@@ -2860,41 +2860,51 @@ class _Handler(SettingsPostMixin, BaseHTTPRequestHandler):
 
     # GET /api/backup
     def _route_get_api_backup(self, path: str) -> None:  # noqa: N802 - 路由处理
+        from contextlib import closing
+
         database_path = Path(self.store.path)
         if not database_path.is_file():
             self._json(404, {"ok": False, "code": "database_missing", "error": "数据库文件不存在，无法备份"})
             return
-        source = snapshot = None
         try:
             source_uri = database_path.resolve().as_uri() + "?mode=ro"
-            source = sqlite3.connect(source_uri, uri=True, timeout=15)
+            output = io.BytesIO()
             with tempfile.TemporaryDirectory(prefix="notice-hub-backup-") as snapshot_dir:
                 snapshot_path = Path(snapshot_dir) / "snapshot.sqlite3"
-                snapshot = sqlite3.connect(snapshot_path)
-                source.backup(snapshot)
-                snapshot.execute("PRAGMA journal_mode=DELETE")
-                database_bytes = snapshot.serialize()
-                snapshot.close()
-                snapshot = None
-                output = io.BytesIO()
+                with closing(sqlite3.connect(source_uri, uri=True, timeout=15)) as source:
+                    with closing(sqlite3.connect(snapshot_path)) as snapshot:
+                        source.backup(snapshot)
+                        snapshot.execute("PRAGMA journal_mode=DELETE")
+                        with snapshot:
+                            snapshot.execute(
+                                """DELETE FROM meta WHERE key IN (
+                                       'web_token', 'web_base_url', 'chaoxing_cookie_validation',
+                                       'chaoxing_status', 'llm_verdict_error', 'llm_events_error',
+                                       'qq_group_refresh_status'
+                                   )"""
+                            )
+                            # 第三方响应可能回显凭据。保留投递状态，仅清除诊断和含凭据的目标字段。
+                            snapshot.execute("UPDATE deliveries SET last_error = '' WHERE last_error != ''")
+                            snapshot.execute(
+                                """UPDATE deliveries SET target = 'redacted:' || id
+                                   WHERE channel IN ('serverchan', 'pushplus')
+                                      OR (channel = 'webhook' AND instr(target, '@') > 0)"""
+                            )
+                        # 删除行后重建数据库，清除 SQLite 闲置页里的旧令牌。
+                        snapshot.execute("VACUUM")
                 with zipfile.ZipFile(output, "w", compression=zipfile.ZIP_DEFLATED) as archive:
-                    archive.writestr("data/digest.sqlite3", database_bytes)
-                filename = "notice-hub-backup-%s.zip" % dt.datetime.now().strftime("%Y-%m-%d")
-                self._reply(
-                    200,
-                    output.getvalue(),
-                    "application/zip",
-                    "no-store",
-                    [("Content-Disposition", 'attachment; filename="%s"' % filename), ("X-Content-Type-Options", "nosniff")],
-                )
+                    archive.write(snapshot_path, "data/digest.sqlite3")
+            filename = "notice-hub-backup-%s.zip" % dt.datetime.now().strftime("%Y-%m-%d")
+            self._reply(
+                200,
+                output.getvalue(),
+                "application/zip",
+                "no-store",
+                [("Content-Disposition", 'attachment; filename="%s"' % filename), ("X-Content-Type-Options", "nosniff")],
+            )
         except (OSError, sqlite3.Error, ValueError, zipfile.BadZipFile) as error:
             LOGGER.warning("数据库备份生成失败: %s", type(error).__name__)
             self._json(500, {"ok": False, "code": "backup_failed", "error": "数据库备份生成失败，请稍后重试"})
-        finally:
-            if source is not None:
-                source.close()
-            if snapshot is not None:
-                snapshot.close()
         return
 
     # GET /api/qq/groups/status
@@ -3376,7 +3386,33 @@ class _Handler(SettingsPostMixin, BaseHTTPRequestHandler):
         snapshot = poll_job("classify", snapshot=_job_snapshot)
         # 取消后前端要能读到 state=cancelled（stage 已有，state 是给取消按钮看的别名）。
         snapshot["state"] = snapshot.get("stage")
+        try:
+            query = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query, max_num_fields=8)
+        except ValueError:
+            self._json(400, {"ok": False, "error": "通知提取状态参数过多"})
+            return
+        if inbox is not None and query.get("preview") == ["summary"]:
+            snapshot["result"] = inbox.summarize_history_preview(snapshot.get("result"))
         self._json(200, snapshot); return
+
+    def _route_get_api_history_preview(self, path: str) -> None:
+        if inbox is None:
+            self._json(503, {"ok": False, "error": "通知判定模块暂不可用"})
+            return
+        try:
+            query = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query, max_num_fields=8)
+            result = inbox.history_preview_page(
+                self.store,
+                _job_snapshot("classify").get("result"),
+                query.get("preview_id", [""])[0],
+                query.get("filter", ["all"])[0],
+                query.get("page", ["1"])[0],
+                select=query.get("select") == ["1"],
+            )
+        except ValueError as error:
+            self._json(400, {"ok": False, "error": str(error)})
+            return
+        self._json(200 if result.get("ok") else 409, result)
 
     # GET /api/inbox
     def _route_get_api_inbox(self, path: str) -> None:  # noqa: N802 - 路由处理
@@ -3639,9 +3675,43 @@ class _Handler(SettingsPostMixin, BaseHTTPRequestHandler):
 
     # GET /api/tasks
     def _route_get_api_tasks(self, path: str) -> None:  # noqa: N802 - 路由处理
+        from noticehub.application.tasks import list_today_checklist, task_id_text
+
         settings = self.server.settings  # type: ignore[attr-defined]
-        self._json(200, list_task_board(self.store, settings, now=now_local()))
-        return
+        try:
+            query = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query, max_num_fields=12)
+            pages = {}
+            for section in ("today", "overdue", "week", "later", "candidates", "done"):
+                values = query.get(f"{section}_page")
+                if values:
+                    pages[section] = max(1, min(1_000_000, int(values[0])))
+        except ValueError:
+            self._json(400, {"ok": False, "error": "待办页码必须是整数"})
+            return
+        if query.get("view") == ["today-list"]:
+            self._json(200, {"tasks": list_today_checklist(self.store, now_local())})
+            return
+        try:
+            focus_id = task_id_text(query["focus"][0]) if "focus" in query else None
+        except ValueError as error:
+            self._json(400, {"ok": False, "error": str(error)})
+            return
+        self._json(200, list_task_board(
+            self.store, settings, now=now_local(), query="" if focus_id else query.get("q", [""])[0][:200],
+            group="" if focus_id else query.get("group", [""])[0][:300],
+            pages={} if focus_id else pages if query else None, focus_id=focus_id,
+        ))
+
+    def _route_get_api_tasks_calendar(self, path: str) -> None:
+        from noticehub.application.calendar import list_calendar_tasks
+
+        try:
+            query = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query, max_num_fields=4)
+            result = list_calendar_tasks(self.store, query.get("month", [""])[0])
+        except ValueError as error:
+            self._json(400, {"ok": False, "error": str(error)})
+            return
+        self._json(200, result)
 
     # GET /api/notices
     def _route_get_api_notices(self, path: str) -> None:  # noqa: N802 - 路由处理
@@ -3826,14 +3896,31 @@ class _Handler(SettingsPostMixin, BaseHTTPRequestHandler):
         payload = self._read_payload()
         if payload is None:
             return
-        text = str(payload.get("text") or "").strip()
+        kwargs = {}
+        if "msg_id" in payload:
+            msg_id = payload["msg_id"]
+            if not isinstance(msg_id, str) or not msg_id.strip() or len(msg_id) > 256:
+                self._json(400, {"ok": False, "error": "消息编号无效"})
+                return
+            source = self.store.inbox_event_source(msg_id.strip())
+            if source is None:
+                self._json(404, {"ok": False, "error": "原通知已不可用，请刷新收件箱"})
+                return
+            text = str(source["content"] or "").strip()
+            when = parse_iso(source["ts"])
+            if when is None:
+                self._json(400, {"ok": False, "error": "原通知缺少发送时间，无法可靠判断相对日期"})
+                return
+            kwargs["now"] = when
+        else:
+            text = str(payload.get("text") or "").strip()
         if not text:
             self._json(400, {"ok": False, "error": "这条消息没有文字，请选择有文字的消息再点“抽日程”"})
             return
         if len(text) > 2000:
             self._json(400, {"ok": False, "error": "text 过长"})
             return
-        self._lab_reply(lab.extract_events(self.server.settings, text))  # type: ignore[attr-defined]
+        self._lab_reply(lab.extract_events(self.server.settings, text, **kwargs))  # type: ignore[attr-defined]
         return
 
     # POST /api/lab/rules
@@ -4149,6 +4236,50 @@ class _Handler(SettingsPostMixin, BaseHTTPRequestHandler):
         self._json(200, {"ok": True, "state": "pending", "request_id": request_id, "port": int(settings.web_port)})
         return
 
+    def _route_get_api_task_changes(self, path: str) -> None:
+        from noticehub.infrastructure.sqlite.task_changes import list_changes
+
+        self._json(200, {"ok": True, "items": list_changes(self.store)})
+
+    def _route_post_api_task_changes(self, path: str) -> None:
+        from noticehub.infrastructure.sqlite.task_changes import resolve_change
+
+        try:
+            payload = self._json_body()
+            status, result = resolve_change(self.store, payload.get("id"), payload.get("decision"))
+        except ValueError as error:
+            self._json(400, {"ok": False, "error": str(error)})
+            return
+        self._json(status, result)
+
+    def _route_get_api_timetable(self, path: str) -> None:
+        from noticehub.application.timetable import timetable_overview
+
+        self._json(200, timetable_overview(self.store))
+
+    def _route_post_api_timetable(self, path: str) -> None:
+        from noticehub.application.timetable import import_timetable
+
+        try:
+            payload = self._json_body(max_bytes=256 * 1024)
+            result = import_timetable(self.store, payload.get("csv"), preview=payload.get("preview"))
+        except ValueError as error:
+            self._json(400, {"ok": False, "error": str(error)})
+            return
+        self._json(200, result)
+
+    def _route_post_api_tasks_calendar_reminder(self, path: str) -> None:
+        from noticehub.application.tasks import task_id_text
+
+        try:
+            payload = self._json_body()
+            task_id = task_id_text(payload.get("task_id"))
+            result = self.store.set_task_calendar_reminder(task_id, payload.get("reminder"))
+        except ValueError as error:
+            self._json(400, {"ok": False, "error": str(error)})
+            return
+        self._json(200 if result.get("ok") else 404, result)
+
     # POST /api/tasks/urgent
     def _route_post_api_tasks_urgent(self, path: str) -> None:  # noqa: N802 - 路由处理
         from noticehub.application.tasks import set_task_urgent
@@ -4220,6 +4351,30 @@ class _Handler(SettingsPostMixin, BaseHTTPRequestHandler):
         self._json(200, {"ok": True, "removed": int(removed)})
         return
 
+    def _route_get_api_tasks_clear_imported(self, path: str) -> None:  # noqa: N802 - 路由处理
+        try:
+            count, last_task_id = self.store.imported_task_preview()
+        except (OSError, sqlite3.Error):
+            LOGGER.exception("检查历史导入待办失败")
+            self._json(500, {"ok": False, "error": "暂时无法统计历史导入待办，请重试。"})
+            return
+        self._json(200, {"ok": True, "count": count, "last_task_id": last_task_id})
+
+    def _route_post_api_tasks_clear_imported(self, path: str) -> None:  # noqa: N802 - 路由处理
+        try:
+            last_task_id = self._json_body().get("last_task_id")
+            if type(last_task_id) is not int or not 0 < last_task_id < 2**63:
+                raise ValueError("请重新打开删除确认，再提交。")
+            removed = self.store.clear_imported_tasks(last_task_id)
+        except ValueError as error:
+            self._json(400, {"ok": False, "error": str(error)})
+            return
+        except (OSError, sqlite3.Error):
+            LOGGER.exception("删除历史导入待办失败")
+            self._json(500, {"ok": False, "error": "暂时无法删除历史导入待办，请重试。"})
+            return
+        self._json(200, {"ok": True, "removed": removed})
+
 
     # POST /api/inbox/classify/cancel
     def _route_post_api_inbox_classify_cancel(self, path: str) -> None:  # noqa: N802 - 路由处理
@@ -4248,6 +4403,9 @@ class _Handler(SettingsPostMixin, BaseHTTPRequestHandler):
 
         try:
             payload = self._json_body()
+            preview = payload.get("preview", False)
+            if type(preview) is not bool:
+                raise ValueError("preview 必须是 true 或 false")
             _parse_groups(payload.get("groups"))
             since = _parse_day(payload.get("since"))
             until = _parse_day(payload.get("until"), end=True)
@@ -4259,12 +4417,13 @@ class _Handler(SettingsPostMixin, BaseHTTPRequestHandler):
             self._json(503, {"ok": False, "error": "回溯模块暂不可用"}); return
         try:
             settings = self.server.settings  # type: ignore[attr-defined]
+            options = {"preview": True} if preview else {}
             result = start_history_backfill(
                 payload.get("groups"),
                 payload.get("since"),
                 payload.get("until"),
                 start=_start_job,
-                run=lambda **kwargs: catchup.backfill_range(settings, self.store, **kwargs),  # type: ignore[attr-defined]
+                run=lambda **kwargs: catchup.backfill_range(settings, self.store, **kwargs, **options),  # type: ignore[attr-defined]
             )
         except ValueError as error:
             self._json(400, {"ok": False, "error": str(error)}); return
@@ -4279,6 +4438,9 @@ class _Handler(SettingsPostMixin, BaseHTTPRequestHandler):
 
         try:
             payload = self._json_body()
+            preview = payload.get("preview", False)
+            if type(preview) is not bool:
+                raise ValueError("preview 必须是 true 或 false")
             _parse_groups(payload.get("groups"))
             since = _parse_day(payload.get("since"))
             until = _parse_day(payload.get("until"), end=True)
@@ -4293,13 +4455,14 @@ class _Handler(SettingsPostMixin, BaseHTTPRequestHandler):
             self._json(503, {"ok": False, "error": "通知判定模块暂不可用"}); return
         try:
             settings = self.server.settings  # type: ignore[attr-defined]
+            classify = inbox.preview_history_messages if preview else inbox.classify_messages
             result = start_inbox_classify(
                 payload.get("groups"),
                 payload.get("since"),
                 payload.get("until"),
                 payload.get("limit", 1000),
                 start=_start_job,
-                run=lambda **kwargs: inbox.classify_messages(settings, self.store, **kwargs),  # type: ignore[attr-defined]
+                run=lambda **kwargs: classify(settings, self.store, **kwargs),
             )
         except ValueError as error:
             self._json(400, {"ok": False, "error": str(error)}); return
@@ -4307,6 +4470,21 @@ class _Handler(SettingsPostMixin, BaseHTTPRequestHandler):
             active = result["active"]
             self._json(409, {"ok": False, "error": "已有通知提取任务在进行" if active == "classify" else "已有回溯任务在进行"}); return
         self._json(200, {"ok": True, "started": True}); return
+
+    def _route_post_api_history_preview_import(self, path: str) -> None:
+        if inbox is None:
+            self._json(503, {"ok": False, "error": "通知判定模块暂不可用"})
+            return
+        try:
+            payload = self._json_body()
+            result = inbox.import_history_preview(
+                self.store, _job_snapshot("classify").get("result"),
+                payload.get("preview_id"), payload.get("msg_ids"), payload.get("edits"),
+            )
+        except ValueError as error:
+            self._json(400, {"ok": False, "error": str(error)})
+            return
+        self._json(200 if result.get("ok") else 409, result)
 
     # POST /api/inbox/promote
     def _route_post_api_inbox_promote(self, path: str) -> None:  # noqa: N802 - 路由处理
@@ -4335,7 +4513,11 @@ class _Handler(SettingsPostMixin, BaseHTTPRequestHandler):
                 payload.get("msg_id"),
                 payload.get("title"),
                 payload.get("due"),
-                promote=lambda msg_id, title, due: inbox.promote(settings, self.store, msg_id, title=title, due=due),  # type: ignore[attr-defined]
+                event=payload.get("event", False),
+                end=payload.get("end"),
+                promote=lambda msg_id, title, due, **kwargs: inbox.promote(
+                    settings, self.store, msg_id, title=title, due=due, **kwargs,
+                ),
             )
         except ValueError as error:
             self._json(400, {"ok": False, "error": str(error)}); return

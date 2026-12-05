@@ -17,6 +17,7 @@ class RelativeDeadlineRegressionTests(unittest.TestCase):
             "今晚23:59前填写腾讯文档": dt.datetime(2026, 10, 7, 23, 59),
             "下周周三前把实验报告交到学习委员那里": dt.datetime(2026, 10, 14, 23, 59),
             "今天的军训心得明早8点前发给班长": dt.datetime(2026, 10, 8, 8, 0),
+            "明天截止，收到变更会第一时间通知": dt.datetime(2026, 10, 8, 23, 59),
             "哈哈哈这个梗图太搞笑了": None,
         }
         for text, expected in cases.items():

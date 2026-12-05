@@ -16,7 +16,7 @@ timeout 是单请求超时，总时限由调用方 model_budget 控制，两层�
 KS-T1：首问 max_tokens=600，被 length 截断（正文 0 token）时抬到 1200 再问一次、
 只问一次；两次都截断才降级，reason 带 "length" 说明是截断而不是模型答错。
 
-已知边界（本期裁定）：update 只落 deadline+summary，where/details 精细合并不做。
+明确的改期或取消可以由本地规则识别。需要改动已有待办时，先记录变更供用户确认。
 """
 
 from __future__ import annotations
@@ -29,6 +29,7 @@ from typing import Any, TypedDict
 
 import qq_digest
 from noticehub.domain.time import iso
+from noticehub.infrastructure.sqlite import task_changes
 from noticehub.platform.retry import (
     LLMRequestError,
     LLMResponseError,
@@ -49,6 +50,10 @@ _EVENT_WORDS = (
 _TIME_RE = re.compile(
     r"周[一二三四五六日天]|明天|明早|今晚|后天|大后天|\d{1,2}[点时]|\d{1,2}月\d{1,2}日?|[上下]午|晚上|中午"
 )
+_CANCELLATION = re.compile(r"取消|作废|不再举行")
+_RESCHEDULE = re.compile(r"改期|延期|推迟|延后|顺延|(?:改|调整|提前)(?:到|至|在|为)")
+_UNCERTAIN_CHANGE = re.compile(r"可能|待定|会不会|是不是|是否|要不要|未取消|没取消|不取消|不延期|不改期|[？?]")
+_GENERIC_TOPICS = frozenset({"本次作业", "本次考试", "这次活动", "本次活动", "今天上课", "本次课程"})
 
 _VERDICT_SCHEMA = {
     "type": "json_schema",
@@ -81,7 +86,7 @@ _PROMPT = (
     "新通知给出的截止时间：{deadline}\n\n"
     "判断新通知与已有待办的关系，只输出 JSON：\n"
     "- merge：新通知是某条已有待办的重复转发（同一件事、时间地点没变）→ target_id 填那条的 id\n"
-    "- update：新通知修改了某条已有待办（改期/改地点/补充要求/取消）→ target_id 填那条的 id\n"
+    "- update：新通知修改了某条已有待办（改期/改地点/补充要求）→ target_id 填那条的 id\n"
     "- dismiss：新通知明确取消了某条已有待办且无替代安排 → target_id 填那条的 id\n"
     "- new：是一件新事项，或无法唯一确定对应哪条已有待办 → target_id 填 null\n"
     "拿不准就选 new，不要猜。"
@@ -94,6 +99,59 @@ def _event_words(text: str) -> set[str]:
 
 def _time_words(text: str) -> set[str]:
     return set(_TIME_RE.findall(text))
+
+
+def change_hint(text: str) -> str:
+    if not text or _UNCERTAIN_CHANGE.search(text):
+        return ""
+    cancelled = bool(_CANCELLATION.search(text))
+    rescheduled = bool(_RESCHEDULE.search(text))
+    if cancelled and rescheduled:
+        return ""
+    if cancelled:
+        return "dismiss"
+    return "update" if rescheduled else ""
+
+
+def _subject(text: str) -> str:
+    subject = re.sub(r"[\s\W_]+", "", _TIME_RE.sub("", text))
+    subject = re.sub(r"^(?:通知|提醒|关于|紧急通知|原定|原计划|原|本周|下周|今天|明天)+", "", subject)
+    return re.sub(r"(?:截止时间|提交时间|活动时间|地点|时间|安排|通知|已经|已|现|将)$", "", subject)
+
+
+def explicit_verdict(
+    store: Any, item: dict[str, Any], *, action: str, source_text: str,
+) -> dict[str, Any] | None:
+    """明确变更、同群、事项名唯一且完整匹配时，可以直接提出改动。"""
+    if not action or not item.get("groups"):
+        return None
+    pattern = _CANCELLATION if action == "dismiss" else _RESCHEDULE
+    match = pattern.search(source_text)
+    if match is None or (action == "update" and not (item.get("deadline") or item.get("details"))):
+        return None
+    fragments = [re.split(r"[。；;！!\n]", source_text[:match.start()])[-1]]
+    if action == "dismiss":
+        fragments.append(re.split(r"[。；;！!\n]", source_text[match.end():])[0])
+    subjects = {_subject(fragment) for fragment in fragments}
+    subjects = {value for value in subjects if len(value) >= 3 and value not in _GENERIC_TOPICS}
+    if not subjects:
+        return None
+    groups = set(item["groups"])
+    candidates = []
+    for task in store.list_open_tasks(limit=800):
+        if not groups.intersection(task.get("groups") or ()):
+            continue
+        title = _subject(str(task.get("summary") or ""))
+        if any(subject in title for subject in subjects):
+            candidates.append(task)
+    if len(candidates) != 1:
+        return None
+    return {
+        "action": action,
+        "target": int(candidates[0]["id"]),
+        "reason": "通知明确说明取消，且只匹配同群的一条待办" if action == "dismiss"
+        else "通知明确说明变更，且只匹配同群的一条待办",
+    }
 
 
 def arm_a(prior: list[dict[str, Any]], item: dict[str, Any]) -> dict[str, Any]:
@@ -443,15 +501,13 @@ def apply_verdict(
     *,
     task_key: str,
     upsert_kwargs: dict[str, Any],
+    source_text: str = "",
 ) -> int | None:
     """把裁决落到待办库。返回受影响的 task_id；None 表示调用方照旧 upsert。
 
     - merge：新条先 upsert 再标 duplicate（store 原语会把 groups 并进目标），
       返回目标 id；新条自身被 dismissed，不会出现在开放列表。
-    - update：本期只落 deadline+summary（裁定边界：where/details 精细合并不做）。
-      deadline 有值才纠错；以目标行现值为底重 upsert，只覆盖 summary 与 deadline，
-      details/groups/importance/confidence/evidence/digest_id/sender/status 等一律不动。
-    - dismiss：apply_task_action(target,"dismiss")；新通知本身不再建条。
+    - update / dismiss：记录待确认的版本及原文，保留原待办。
     - new：返回 None，调用方照旧。
     """
     action = str(verdict.get("action") or "new")
@@ -459,35 +515,14 @@ def apply_verdict(
     if action == "new" or target is None:
         return None
     tid = int(target)
-    reason = str(verdict.get("reason") or "")
     if action == "merge":
         new_id = store.upsert_task(task_key=task_key, **upsert_kwargs)
         if new_id and new_id != tid:
             store.apply_task_correction(new_id, "duplicate", value=str(tid))
         return tid
-    if action == "update":
-        deadline = str(upsert_kwargs.get("deadline") or "")
-        if deadline:
-            store.apply_task_correction(tid, "deadline", value=deadline)
-        target_row = store.get_task(tid)
-        if target_row is None:
-            return None
-        # FW-02-F1：以目标行现值为底，只覆盖 summary 与 deadline。整份拿新通知的
-        # upsert_kwargs 重 upsert 会把 details/groups/sender/digest_id 等全换掉，
-        # 短通知会把原待办清薄——违反「本期只落 deadline+summary」口径。
-        merged = {
-            field: target_row.get(field)
-            for field in (
-                "audience", "condition", "details", "action", "category",
-                "importance", "groups", "sender", "evidence", "digest_id",
-                "status", "confidence", "source",
-            )
-        }
-        merged["summary"] = str(upsert_kwargs.get("summary") or "")
-        merged["deadline"] = deadline  # 空值时 _UPSERT_TASK 的 CASE 会保留旧 deadline
-        store.upsert_task(task_key=str(target_row.get("task_key") or task_key), **merged)
-        return tid
-    if action == "dismiss":
-        store.apply_task_action(tid, "dismiss", detail=reason or "自动裁决：通知取消")
-        return tid
+    if action in {"update", "dismiss"}:
+        return task_changes.queue_change(
+            store, task_id=tid, source_key=task_key, action=action, incoming=upsert_kwargs,
+            source_text=source_text, reason=str(verdict.get("reason") or ""),
+        )
     return None

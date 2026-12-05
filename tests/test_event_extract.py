@@ -894,6 +894,14 @@ class Lc02FieldQualityTests(unittest.TestCase):
 
     REFERENCE = dt.datetime(2026, 11, 26, 1, 20, 0)  # 周四凌晨，与探针同锚点
 
+    def test_numbered_attachments_and_first_chance_are_not_clock_times(self):
+        for text in ("收到消息会第一时间通知", "[文件]附件1：报名名单.xlsx"):
+            with self.subTest(text=text):
+                self.assertEqual(extract_events(text, now=self.REFERENCE), [])
+
+        events = extract_events("明天凌晨一点在会议室集合", now=self.REFERENCE)
+        self.assertEqual(events[0]["when_start"], "2026-11-27T01:00:00")
+
     def test_colloquial_zao_ba_is_eight_oclock(self):
         # 「早八」原来不命中 _CLOCK_RE，整句只剩「九点」的错时间或没时间。
         got = extract_events("明天早八在B楼105上课，别迟到", now=self.REFERENCE)

@@ -363,6 +363,26 @@ class ServiceTest(unittest.TestCase):
         self.assertIn("提交材料", tasks[0]["summary"])
         self.assertEqual(tasks[0]["groups"], ["学院通知群"])
 
+    def test_cancellation_without_a_new_deadline_reaches_change_review_with_ai_off(self) -> None:
+        from noticehub.infrastructure.sqlite.task_changes import list_changes, resolve_change
+
+        _, store, _, service = self.new_service("task-change", llm_enabled=False)
+        task_id = store.upsert_task(
+            task_key="lecture", summary="线性代数实验报告", groups=["学院通知群"],
+            deadline=(NOW + dt.timedelta(days=2)).isoformat(),
+        )
+        service.on_message(record("change", "通知：线性代数实验报告已取消", minutes_ago=1))
+        service.tick(now=NOW)
+        service.tick(now=NOW + dt.timedelta(minutes=12))
+        [change] = list_changes(store)
+        self.assertEqual(change["task_id"], task_id)
+        self.assertEqual(change["status"], "pending")
+        self.assertEqual(change["after"]["status"], "dismissed")
+        self.assertEqual(len(store.list_tasks()), 1)
+        self.assertEqual(store.get_task(task_id)["status"], "open")
+        self.assertEqual(resolve_change(store, change["id"], "approve")[0], 200)
+        self.assertEqual(store.get_task(task_id)["status"], "dismissed")
+
     def test_task_sync_failure_does_not_block_push(self) -> None:
         # 消息在同步任务之前就已标记处理过：任务同步炸了也必须把摘要推出去。
         self.svc.on_message(record("m1", "请各班班长今天18:00前提交材料", minutes_ago=11))
@@ -662,6 +682,18 @@ class ServiceTest(unittest.TestCase):
             self.svc._merge_extracted_event(item, model_budget=12.5)
         self.assertEqual(status.call_count, 1)
         self.assertEqual(status.call_args.kwargs.get("model_budget"), 12.5)
+
+    def test_model_fallback_uses_the_original_message_time(self) -> None:
+        self.settings.dashscope_api_key = "sk-test"
+        self.settings.llm_enabled = True
+        sent_at = day(-28, 18)
+        text = "下周答辩顺序表已发群文件，地点在报告厅。"
+        item = self.event_item(text, "old-model-event")
+        item["message"] = SimpleNamespace(text=text, timestamp=sent_at)
+        with mock.patch("noticehub.delivery.service.extract_events_llm_status", return_value=([], "")) as status:
+            self.svc._merge_extracted_event(item)
+
+        self.assertEqual(status.call_args.kwargs["now"], sent_at)
 
     def test_place_only_rule_still_asks_the_model_for_the_time(self) -> None:
         # 规则只抽到「有地点没时间」的 low：模型能补「下周」，不许让规则抢答成没时间。
@@ -1009,6 +1041,39 @@ class ServiceTest(unittest.TestCase):
             tasks[0]["deadline"],
         )
 
+    def test_clock_without_date_uses_the_original_send_day(self) -> None:
+        sent_at = day(-28, 18)
+        text = "请大家尽量在20:30前确认考试通知"
+        item = self.event_item(text, "old-clock")
+        item["message"] = SimpleNamespace(text=text, sender="老师", timestamp=sent_at)
+        digest = Digest(kind="window", window_start=sent_at, window_end=NOW, items=[item], id=1)
+        with mock.patch("noticehub.ingest.event_extract.now_local", return_value=day(0, 21)):
+            self.svc._sync_tasks(digest)
+
+        self.assertEqual(item["deadline_dt"], day(-28, 20, 30))
+        self.assertEqual(digest.payload()[0]["message_timestamp"], iso(sent_at))
+
+    def test_legacy_digest_looks_up_original_send_day_before_expiry_check(self) -> None:
+        msg_id = "old-clock-from-digest"
+        text = "请大家尽量在20:30前确认考试通知"
+        self.store.insert_message(msg_id=msg_id, group_id="g1", content=text, ts=day(-28, 18), received_at=NOW)
+        self._insert(self.store, [{"msg_id": msg_id, "text": text, "category": "action", "summary": text}])
+
+        with mock.patch("noticehub.ingest.event_extract.now_local", return_value=day(0, 21)):
+            total = self.svc.import_existing_tasks(days=7)
+
+        self.assertEqual(total, 0)
+        self.assertEqual(self.store.list_tasks(), [])
+
+    def test_legacy_digest_without_original_time_keeps_missing_deadline(self) -> None:
+        text = "请大家尽量在20:30前确认考试通知"
+        self._insert(self.store, [{"msg_id": "pruned", "text": text, "category": "action", "summary": text}])
+
+        with mock.patch("noticehub.ingest.event_extract.now_local", return_value=day(0, 21)):
+            self.svc.import_existing_tasks(days=7)
+
+        self.assertEqual([task["deadline"] for task in self.store.list_tasks()], [""])
+
     def test_import_existing_tasks_prefers_future_event_over_expired_one(self) -> None:
         # 一条消息两个事件：9 月 20 日那个已过期、明天那个还没到 → 用明天的时间建，别整条丢掉。
         base = {"group": "g1", "sender": "李老师", "score": 4, "importance": 4, "created_at": iso(NOW)}
@@ -1290,6 +1355,55 @@ class ServiceTest(unittest.TestCase):
 
         svc.tick(now=NOW + dt.timedelta(hours=2))
         self.assertEqual(len(pusher.calls), 2)
+
+    def test_deadline_reminders_prioritize_today_and_search_past_old_tasks(self) -> None:
+        _, store, pusher, svc = reminders_setup(self.path, name="deadline-many-old.sqlite3")
+        today = day(1, 18, 0)
+        old = iso(today - dt.timedelta(days=2))
+        with store._connect() as connection:
+            connection.executemany(
+                "INSERT INTO tasks (task_key, summary, deadline, created_at, updated_at) VALUES (?, ?, ?, ?, ?)",
+                [(f"past:{index}", "旧逾期", old, old, old) for index in range(2000)],
+            )
+        store.upsert_task(task_key="due-today", summary="今天的报告", deadline=iso(today))
+        store.upsert_task(task_key="due-tomorrow", summary="明天的报告", deadline=iso(day(2, 18, 0)))
+        svc._maybe_deadline_reminders(day(1, 8, 0))
+        self.assertLess(pusher.calls[0].index("今天的报告"), pusher.calls[0].index("旧逾期"))
+        self.assertIn("还有 1996 条未展开", pusher.calls[0])
+        svc._maybe_deadline_reminders(day(1, 21, 0))
+        self.assertIn("明天的报告", pusher.calls[1])
+
+    def test_failed_deadline_attempt_reuses_one_digest_and_retries(self) -> None:
+        settings, store, pusher, svc = reminders_setup(self.path, name="deadline-failure.sqlite3")
+        settings.delivery_retry_seconds = 3600
+        pusher.fail_times = 1
+        task = store.upsert_task(task_key="due", summary="报告", deadline=iso(day(1, 18, 0)))
+        stamp = day(1, 8, 0)
+        svc._maybe_deadline_reminders(stamp)
+        svc._maybe_deadline_reminders(stamp + dt.timedelta(seconds=2))
+        self.assertEqual(len(pusher.calls), 1)
+        self.assertEqual(store.get_task(task)["last_reminded_at"], "")
+        with store._connect() as connection:
+            self.assertEqual(connection.execute("SELECT COUNT(*) FROM digests").fetchone()[0], 1)
+        settings.delivery_retry_seconds = 0
+        svc._maybe_deadline_reminders(stamp + dt.timedelta(seconds=3))
+        self.assertEqual(len(pusher.calls), 2)
+        self.assertTrue(store.get_task(task)["last_reminded_at"])
+        with store._connect() as connection:
+            self.assertEqual(connection.execute("SELECT COUNT(*) FROM digests").fetchone()[0], 1)
+
+    def test_failed_candidate_attempt_during_cooldown_does_not_use_quota(self) -> None:
+        settings = Settings(group_whitelist=("g1",), delivery_retry_seconds=3600, candidate_push_max_per_tick=1)
+        store = Store(self.path / "candidate-cold.sqlite3")
+        pusher = RecordingPusher(fail_times=1)
+        svc = DigestService(settings, store=store, bot=FakeBot(), pushers=[pusher])
+        task = store.upsert_task(task_key="candidate", summary="待确认事项", status="candidate", confidence=0.9)
+        stamp = day(1, 12, 0)
+        svc._maybe_candidate_reminders(stamp)
+        svc._maybe_candidate_reminders(stamp + dt.timedelta(seconds=2))
+        self.assertEqual(len(pusher.calls), 1)
+        self.assertEqual(store.get_task(task)["last_reminded_at"], "")
+        self.assertEqual(store.meta_get(f"candidate_push:{stamp.date()}", "0"), "0")
 
     def test_deadline_reminders_fire_once_and_cover_tomorrow(self) -> None:
         settings, store, pusher, svc = reminders_setup(self.path, name="reminders.sqlite3")

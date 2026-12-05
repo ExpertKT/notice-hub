@@ -79,14 +79,15 @@ class PushManager:
             )
             if not should_send:
                 existing = self.deliveries.get_delivery(delivery_id or 0) or {}
+                status = str(existing.get("status") or "skipped")
                 outcomes.append(
                     PushOutcome(
                         pusher.name,
                         pusher.target,
-                        ok=True,
+                        ok=status == "sent",
                         skipped=True,
-                        error=str(existing.get("status") or "skipped"),
-                        status=str(existing.get("status") or "skipped"),
+                        error=str(existing.get("last_error") or ""),
+                        status=status,
                     )
                 )
                 continue
@@ -111,6 +112,7 @@ class PushManager:
         for row in self.deliveries.pending_deliveries(
             max_attempts=self.settings.delivery_max_attempts,
             retry_seconds=cooldown,
+            include_scheduled=False,
         ):
             digest = self.store.get_digest(int(row["digest_id"]))
             if not digest or not digest.get("body"):

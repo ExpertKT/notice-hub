@@ -264,3 +264,84 @@ class ListTaskBoardTest(unittest.TestCase):
             {"total", "candidate", "open", "done", "dismissed", "expired", "overdue"},
         )
         self.assertEqual(board["stats"], task_stats(self.store))
+
+    def test_today_and_week_completion_exclude_old_tasks_and_invalidate_cached_rows(self) -> None:
+        self.store.upsert_task(task_key="old", summary="上周已完成", deadline="2026-09-21T12:00:00", status="done")
+        task = self.store.upsert_task(task_key="today", summary="今天到期", deadline="2026-09-30T12:00:00")
+        self.store.upsert_task(task_key="this-week", summary="本周逾期", deadline="2026-09-28T12:00:00")
+        def board():
+            return list_task_board(self.store, self.settings, now=self.now, pages={})
+        first = board()
+        self.assertEqual(first["today_progress"], 0)
+        self.assertEqual(first["weekly_stats"], {"open": 2, "done": 0, "overdue": 1})
+        self.assertEqual(board()["weekly_stats"], first["weekly_stats"])
+        second_store = Store(self.store.path)
+        self.assertTrue(second_store.apply_task_action(task, "done"))
+        self.assertEqual(board()["today_progress"], 100)
+        self.assertEqual(board()["weekly_stats"], {"open": 1, "done": 1, "overdue": 1})
+
+    def test_locates_task_on_its_page_without_omitting_a_full_today_checklist(self) -> None:
+        from noticehub.application.tasks import list_today_checklist
+
+        ids = [
+            self.store.upsert_task(task_key=f"today:{index}", summary=f"作业 {index:02}", deadline="2026-09-30T12:00:00")
+            for index in range(43)
+        ]
+        board = list_task_board(self.store, self.settings, now=self.now, pages={}, focus_id=ids[0])
+        self.assertEqual(board["focus"], {"id": ids[0], "section": "today", "page": 2})
+        self.assertIn(ids[0], [task["id"] for task in board["today"]])
+        self.assertEqual(len(list_today_checklist(self.store, self.now)), 43)
+
+    def test_cancel_snooze_does_not_write_a_reminder_receipt(self) -> None:
+        task = self.store.upsert_task(task_key="snoozed", summary="稍后复查")
+        snoozed = apply_task_action(self.store, task, "snooze", until="2026-10-01T07:30:00")
+        self.assertTrue(snoozed["ok"])
+        self.assertEqual(self.store.get_task(task)["last_reminded_at"], "")
+        self.assertTrue(apply_task_action(self.store, task, "unsnooze")["ok"])
+        restored = self.store.get_task(task)
+        self.assertEqual(restored["snooze_until"], "")
+        self.assertEqual(restored["last_reminded_at"], "")
+
+    def test_paged_search_and_counts_include_tasks_after_first_800(self) -> None:
+        created = iso(self.now)
+        with self.store._connect() as connection:
+            connection.executemany(
+                """INSERT INTO tasks (task_key, summary, deadline, groups, created_at, updated_at)
+                   VALUES (?, ?, ?, ?, ?, ?)""",
+                [
+                    (f"old:{index}", "旧通知", "2026-09-01T20:00:00", '["g1"]', created, created)
+                    for index in range(805)
+                ] + [
+                    (f"today:{index}", f"Python 作业 {index}", "2026-09-30T20:00:00",
+                     '["g1"]', created, created) for index in range(45)
+                ],
+            )
+        self.store.upsert_task(
+            task_key="tomorrow", summary="数学作业", groups=["wx1"], source="wechat",
+            deadline=iso(self.now + dt.timedelta(days=1)),
+        )
+        result = list_task_board(self.store, self.settings, now=self.now, pages={})
+        self.assertEqual(result["headline"], "今天 45 件 · 逾期 805 件")
+        self.assertEqual(result["weekly_due"], [0, 0, 45, 1, 0, 0, 0])
+        self.assertEqual(result["stats"]["open"], 851)
+        self.assertEqual(result["pagination"]["overdue"]["total"], 805)
+        self.assertEqual(len(result["today"]), 40)
+        self.assertEqual(set(result["groups"]), {"学院通知群", "微信班群"})
+
+        second = list_task_board(
+            self.store, self.settings, now=self.now, query="pYTHON", group="学院通知群", pages={"today": 2},
+        )
+        self.assertEqual(second["headline"], result["headline"])
+        self.assertEqual(second["weekly_due"], result["weekly_due"])
+        self.assertEqual(second["pagination"]["today"], {"page": 2, "pages": 2, "total": 45, "page_size": 40})
+        self.assertEqual(second["overdue"], [])
+        self.assertEqual(second["week"], [])
+        self.assertEqual(len(second["today"]), 5)
+        self.assertEqual(
+            [task["id"] for task in second["overview_tasks"]["today"]],
+            [task["id"] for task in result["today"]],
+        )
+        self.assertEqual(second["overview_tasks"]["week"][0]["summary"], "数学作业")
+        self.assertTrue({task["id"] for task in result["today"]}.isdisjoint(
+            task["id"] for task in second["today"]
+        ))

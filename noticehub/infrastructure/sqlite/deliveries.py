@@ -34,8 +34,12 @@ class DeliveryRepository:
     def mark_delivery(self, delivery_id: int, *, ok: bool, error: str = "") -> None:
         self._store.mark_delivery(delivery_id, ok=ok, error=error)
 
-    def pending_deliveries(self, *, max_attempts: int, retry_seconds: int) -> list[dict[str, Any]]:
-        return self._store.pending_deliveries(max_attempts=max_attempts, retry_seconds=retry_seconds)
+    def pending_deliveries(
+        self, *, max_attempts: int, retry_seconds: int, include_scheduled: bool = True
+    ) -> list[dict[str, Any]]:
+        return self._store.pending_deliveries(
+            max_attempts=max_attempts, retry_seconds=retry_seconds, include_scheduled=include_scheduled
+        )
 
     def increment_delivery_attempt(self, delivery_id: int) -> int:
         return self._store.increment_delivery_attempt(delivery_id)

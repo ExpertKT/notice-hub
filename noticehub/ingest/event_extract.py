@@ -76,8 +76,9 @@ _PERIOD_DEFAULT_HOUR = {
 }
 
 _CLOCK_RE = re.compile(
+    r"(?<![第\d])"
     r"(?P<hour>\d{1,2}|[零〇一二两三四五六七八九十]{1,3})\s*"
-    r"(?:点|时|[:：])\s*"
+    r"(?P<separator>点|时(?!间)|[:：])\s*"
     r"(?P<minute>\d{1,2}|[零〇一二两三四五六七八九十]{1,3}|半|一刻|三刻|整)?"
 )
 # 口语钟点「早八」＝早上八点：只认「早+数字」这一形态，「早上/早晨」不命中。
@@ -191,6 +192,8 @@ def _clocks(text: str) -> list[tuple[int, int, int, int]]:
         if hour is None:
             continue
         minute_text = match.group("minute") or ""
+        if match.group("separator") in (":", "：") and not minute_text.isdigit():
+            continue  # 「附件1：」等编号后的冒号必须与真正的钟点分开。
         if minute_text in {"半"}:
             minute = 30
         elif minute_text in {"一刻"}:
@@ -653,7 +656,7 @@ def plausible_llm_time(
         return None, "模型给的时间离现在太远（%s），这条按没写时间处理" % when.strftime(
             "%Y-%m-%d %H:%M"
         )
-    if snap_clock and not _CLOCK_RE.search(source):
+    if snap_clock and not _clocks(source):
         # 原文没写钟点、但确实有时段或截止提示：具体时刻是模型编的，按规则路径同一口径落回来
         # （截止类 23:59，其余取时段默认）。原文连时段都没有时不动它——那种句子没有可比的
         # 基准，硬改反而会把模型算对的机会改没。

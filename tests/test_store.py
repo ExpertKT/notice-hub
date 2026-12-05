@@ -542,6 +542,35 @@ class StoreTest(TestCase):
         self.assertEqual([], self.store.list_tasks())
         self.assertEqual(0, self.store.clear_tasks())
 
+    def test_clear_imported_tasks_keeps_other_rows_and_supports_old_audit_records(self):
+        candidate_key, archived_key, live_key = "onebot:g:1", "onebot:g:2", "onebot:g:3"
+        self.store.insert_message(msg_id=candidate_key, group_id="g", content="回溯通知", source="onebot-catchup")
+        self.store.insert_message(
+            msg_id=archived_key, group_id="g", content="旧通知", source="onebot-catchup",
+            received_at=dt.datetime(2000, 1, 1),
+        )
+        self.store.insert_message(msg_id=live_key, group_id="g", content="实时通知", source="onebot")
+        self.assertEqual(1, self.store.prune())
+        candidate_id = self.task(candidate_key, "候选", status="candidate")
+        archived_id = self.task(archived_key, "旧通知", status="expired")
+        live_id = self.task(live_key, "实时通知")
+        manual_id = self.task("manual:1", "手动待办")
+        unknown_id = self.task("onebot:g:unknown", "来源缺失")
+        self.store.save_mark(candidate_key, "notice", "原因", "rules", candidate_id)
+        self.assertEqual((2, archived_id), self.store.imported_task_preview())
+
+        new_key = "onebot:g:4"
+        self.store.insert_message(msg_id=new_key, group_id="g", content="确认后导入", source="onebot-catchup")
+        new_id = self.task(new_key, "确认后新增")
+        self.assertEqual(2, self.store.clear_imported_tasks(archived_id))
+        self.assertEqual(0, self.store.clear_imported_tasks(archived_id))
+        self.assertEqual({live_id, manual_id, unknown_id, new_id}, {task["id"] for task in self.store.list_tasks()})
+        for task_id in (candidate_id, archived_id):
+            self.assertEqual([], self.store.list_task_events(task_id))
+        self.assertIsNone(self.store.inbox_items()[0]["task_id"])
+        self.assertEqual(0, self.task(candidate_key, "自动重建"))
+        self.assertGreater(self.task(candidate_key, "手动恢复", source="inbox"), new_id)
+
     def test_task_corrections_record_feedback_and_update_fields(self):
         urgent_id = self.task("urgent-1", "明早截止", category="urgent", importance=5)
         self.assertTrue(self.store.apply_task_correction(urgent_id, "not_urgent"))

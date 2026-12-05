@@ -6,6 +6,10 @@ from dataclasses import dataclass
 from typing import Any, Mapping
 
 
+QQ_HISTORY_SOURCE = "onebot-catchup"
+QQ_HISTORY_PREVIEW_SOURCE = "onebot-history-preview"
+
+
 @dataclass(frozen=True)
 class MessageEvent:
     msg_id: str

@@ -18,6 +18,7 @@ _HERE = Path(__file__).resolve()
 sys.path.insert(0, str(_HERE.parent.parent))
 
 from noticehub.application import task_verdict as tv
+from noticehub.infrastructure.sqlite.task_changes import linked_task_id, list_changes, resolve_change
 from noticehub.infrastructure.sqlite.store import Store
 from noticehub.platform.config import Settings
 from noticehub.platform.retry import LLMRequestError, LLMResponseError, llm_should_retry
@@ -178,6 +179,13 @@ class Fw02TaskVerdictTests(unittest.TestCase):
         base.update(extra)
         return base
 
+    def _approve_pending(self):
+        pending = [item for item in list_changes(self.store) if item["status"] == "pending"]
+        self.assertEqual(len(pending), 1)
+        status, result = resolve_change(self.store, pending[0]["id"], "approve")
+        self.assertEqual(status, 200, result)
+        self.assertEqual(result["item"]["status"], "approved")
+
     def test_apply_new_returns_none_caller_upserts(self):
         result = tv.apply_verdict(
             self.store, {"action": "new", "target": None},
@@ -210,6 +218,8 @@ class Fw02TaskVerdictTests(unittest.TestCase):
             upsert_kwargs=self._kwargs("讲座改到周四晚七点", deadline="2026-12-03T19:00:00"),
         )
         self.assertEqual(result, tid)
+        self.assertEqual(self.store.get_task(tid)["deadline"], "2026-12-02T19:00:00")
+        self._approve_pending()
         target = self.store.get_task(tid)
         self.assertEqual(target["deadline"], "2026-12-03T19:00:00")
         self.assertEqual(target["summary"], "讲座改到周四晚七点")
@@ -241,6 +251,7 @@ class Fw02TaskVerdictTests(unittest.TestCase):
             ),
         )
         self.assertEqual(result, tid)
+        self._approve_pending()
         after = self.store.get_task(tid)
         self.assertEqual(after["summary"], "讲座改到周四晚七点")
         self.assertEqual(after["deadline"], "2026-12-03T19:00:00")
@@ -262,6 +273,7 @@ class Fw02TaskVerdictTests(unittest.TestCase):
             upsert_kwargs=self._kwargs("周六集合地点改为学校东门"),
         )
         self.assertEqual(result, tid)
+        self._approve_pending()
         self.assertEqual(self.store.get_task(tid)["deadline"], "2026-11-28T09:30:00")
 
     def test_apply_dismiss_closes_target(self):
@@ -271,9 +283,57 @@ class Fw02TaskVerdictTests(unittest.TestCase):
             task_key="k-new", upsert_kwargs=self._kwargs("取快递安排取消"),
         )
         self.assertEqual(result, tid)
+        self.assertEqual(self.store.get_task(tid)["status"], "open")
+        self._approve_pending()
         self.assertEqual(self.store.get_task(tid)["status"], "dismissed")
         events = self.store.list_task_events(tid)
         self.assertTrue(any(e["event"] == "dismissed" for e in events))
+
+    def test_explicit_reschedule_requires_one_same_group_match_and_a_new_time_or_details(self):
+        original = self.store.upsert_task(task_key="report", summary="线性代数实验报告",
+                                          groups=["学院通知群"])
+        self.store.upsert_task(task_key="other", summary="线性代数实验报告", groups=["另一门课"])
+        text = "通知：线性代数实验报告延期到周日晚上八点"
+        item = self._kwargs(text, "2026-12-06T20:00:00")
+        action = tv.change_hint(text)
+        self.assertEqual(action, "update")
+        self.assertEqual(tv.explicit_verdict(self.store, item, action=action, source_text=text)["target"], original)
+        self.assertIsNone(tv.explicit_verdict(self.store, {**item, "deadline": ""}, action=action, source_text=text))
+        self.store.upsert_task(task_key="same-class", summary="线性代数实验报告补交", groups=["学院通知群"])
+        self.assertIsNone(tv.explicit_verdict(self.store, item, action=action, source_text=text))
+        self.assertEqual(tv.change_hint("线性代数实验报告是否延期？"), "")
+
+    def test_rejected_change_is_recorded_once_and_leaves_task_intact(self):
+        tid = self.store.upsert_task(task_key="report", summary="线性代数实验报告")
+        correction = {"action": "dismiss", "target": tid, "reason": "课程取消"}
+        notice = "线性代数实验报告取消"
+        for _ in range(2):
+            self.assertEqual(tv.apply_verdict(
+                self.store, correction, task_key="notice",
+                upsert_kwargs=self._kwargs(notice), source_text=notice,
+            ), tid)
+        self.assertEqual(linked_task_id(self.store, "notice"), tid)
+        [change] = list_changes(self.store)
+        self.assertEqual(change["source_text"], notice)
+        self.assertEqual(change["before"]["status"], "open")
+        self.assertEqual(change["after"]["status"], "dismissed")
+        status, result = resolve_change(self.store, change["id"], "reject")
+        self.assertEqual(status, 200)
+        self.assertEqual(result["item"]["status"], "rejected")
+        self.assertEqual(self.store.get_task(tid)["status"], "open")
+        self.assertEqual(resolve_change(self.store, change["id"], "approve")[0], 409)
+
+    def test_pending_change_cannot_overwrite_a_newer_user_edit(self):
+        tid = self.store.upsert_task(task_key="report", summary="线性代数实验报告", deadline="2026-12-04T18:00:00")
+        tv.apply_verdict(
+            self.store, {"action": "update", "target": tid}, task_key="notice",
+            upsert_kwargs=self._kwargs("实验报告延期", "2026-12-06T22:00:00"),
+        )
+        [change] = list_changes(self.store)
+        self.assertTrue(self.store.apply_task_correction(tid, "deadline", value="2026-12-07T22:00:00"))
+        self.assertEqual(resolve_change(self.store, change["id"], "approve")[0], 409)
+        self.assertEqual(self.store.get_task(tid)["deadline"], "2026-12-07T22:00:00")
+        self.assertEqual(list_changes(self.store)[0]["status"], "stale")
 
     # ---- 图路径端到端（mock 模型出口，走真实 StateGraph） ----
 
