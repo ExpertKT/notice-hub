@@ -1,15 +1,25 @@
 """Classify stored messages into notice, suspect, or noise and promote them."""
 from __future__ import annotations
+import datetime as dt
 import json
 import logging
+import re
+import secrets
 from types import SimpleNamespace
 from typing import Any
+from noticehub.domain.events import event_level_blocks, merge_extracted_event
+from noticehub.domain.time import iso
 from noticehub.ingest.attachments import chat_completion
+from noticehub.ingest.event_extract import CONFIDENCE_RANK, extract_events
 from noticehub.platform.llm_json import parse_json
-from noticehub.ingest.summarizer import is_notice_item, is_quiet_group_item
+from noticehub.platform.timeutil import now_local
+from noticehub.ingest.summarizer import analyse_records, classify_task_item, is_notice_item, is_quiet_group_item
 from noticehub.qq.group_suggest import _local_model
 
 LOGGER = logging.getLogger(__name__)
+
+_HISTORY_PREVIEW_PAGE_SIZE = 20
+_HISTORY_PREVIEW_SELECTION_LIMIT = 200
 
 def _heuristic(row, settings):
     item = dict(row)
@@ -135,6 +145,218 @@ def classify_rows(settings, rows, *, store=None, client=None):
         raise RuntimeError("模型判定不可用（%s）" % error)
     if store is not None and not error: _note_verdict_error(store, "")
     return {msg_id:{"verdict":verdict,"reason":reason,"method":method} for msg_id,verdict,reason,method in result.get("marks", [])}
+
+
+def preview_history_messages(
+    settings, store, *, since=None, until=None, groups=None, limit=1000, client=None, progress=None, cancel=None
+):
+    """Classify the chosen history without turning messages into tasks."""
+    from qq_digest import normalize_for_match
+
+    scope = {"since": since, "until": until, "groups": groups or (), "limit": limit}
+    rows = store.history_preview_messages(**scope)
+    classified = 0
+
+    def report_progress(batch_size, total):
+        nonlocal classified
+        classified += batch_size
+        progress(classified, total)
+
+    result = _classify_batches(
+        settings, [row for row in rows if not row.get("verdict")],
+        client=client, progress=report_progress if progress else None, cancel=cancel,
+    )
+    store.save_history_preview_marks(result.pop("marks"))
+    _note_verdict_error(store, result.get("llm_error"))
+    if result.get("cancelled") or (cancel is not None and cancel()):
+        return {**result, "cancelled": True}
+
+    rows = store.history_preview_messages(**scope)
+    counts = {"notice": 0, "suspect": 0, "noise": 0}
+    for row in rows:
+        verdict = row.get("verdict")
+        if verdict in counts:
+            counts[verdict] += 1
+    candidates = [row for row in rows if row.get("verdict") in {"notice", "suspect"}]
+    prepared = []
+    clock = now_local()
+    for row, item in zip(candidates, analyse_records(candidates)):
+        if cancel is not None and cancel():
+            return {**result, "cancelled": True}
+        message = item["message"]
+        text = message.text.strip()
+        if not text:
+            continue
+        level = merge_extracted_event(
+            item, extract_events(text, now=message.timestamp), confidence_rank=CONFIDENCE_RANK
+        )
+        deadline = item.get("deadline_dt")
+        fingerprint = (normalize_for_match(text), iso(deadline))
+        already_imported = bool(row.get("task_id"))
+        uncertain_date = deadline is None or event_level_blocks(level, item)
+        suspect = row["verdict"] == "suspect"
+        task_classification = classify_task_item(item, settings)
+        review_required = task_classification["status"] == "candidate"
+        prepared.append((fingerprint, {
+            "msg_id": row["msg_id"],
+            "summary": (str(item.get("summary") or "").strip() or text.partition("\n")[0])[:200],
+            "deadline": iso(deadline),
+            "group": row.get("group_name") or row.get("group_id"),
+            "category": item.get("category") or "info",
+            "reason": str(row.get("reason") or "")[:220],
+            "source_excerpt": text[:260],
+            "sent_at": row["ts"],
+            "expired": deadline is not None and deadline < clock,
+            "uncertain": suspect or uncertain_date or review_required,
+            "uncertain_date": uncertain_date,
+            "suspect": suspect,
+            "review_required": review_required,
+            "confidence": task_classification["confidence"],
+            "already_imported": already_imported,
+        }))
+    already_seen = {fingerprint for fingerprint, item in prepared if item["already_imported"]}
+    items = []
+    for fingerprint, item in prepared:
+        item["suspected_duplicate"] = (
+            not item["already_imported"] and bool(fingerprint[0]) and fingerprint in already_seen
+        )
+        item["duplicate"] = item["already_imported"] or item["suspected_duplicate"]
+        already_seen.add(fingerprint)
+        items.append(item)
+    methods = {str(row["method"]) for row in rows if row.get("method")}
+    method = next(iter(methods)) if len(methods) == 1 else ("mixed" if methods else result["method"])
+    return {
+        **result,
+        "classified": sum(counts.values()),
+        "counts": counts,
+        "method": method,
+        "preview_id": secrets.token_urlsafe(16),
+        "preview_items": items,
+    }
+
+
+def summarize_history_preview(result):
+    if not result or "preview_items" not in result:
+        return result
+    return {key: value for key, value in result.items() if key != "preview_items"}
+
+
+def _active_history_preview(preview, preview_id):
+    if not isinstance(preview_id, str) or not preview_id or len(preview_id) > 32:
+        raise ValueError("预览编号无效，请重新提取通知")
+    return bool(preview and preview.get("ok") and preview.get("preview_id") == preview_id)
+
+
+def history_preview_page(store, preview, preview_id, filter_name="all", page=1, *, select=False):
+    """Page over this extraction and check which messages still can be imported."""
+    if not _active_history_preview(preview, preview_id):
+        return {"ok": False, "error": "预览已失效，请重新提取通知"}
+    risk_counts = dict.fromkeys(("all", "ready", "expired", "review", "duplicate", "imported", "unavailable"), 0)
+    if filter_name not in risk_counts:
+        raise ValueError("预览筛选条件无效")
+    try:
+        page_number = int(str(page))
+    except ValueError:
+        raise ValueError("预览页码必须是正整数") from None
+    if page_number < 1:
+        raise ValueError("预览页码必须是正整数")
+    items = preview["preview_items"]
+    current = store.history_preview_availability([item["msg_id"] for item in items])
+    clock = iso(now_local())
+    matches = []
+    selectable = []
+    selectable_total = 0
+    for item in items:
+        key = item["msg_id"]
+        status, saved_deadline = current.get(key, ("", ""))
+        available = key in current and not status
+        deadline = saved_deadline if status else item["deadline"]
+        expired = bool(deadline and deadline < clock)
+        review = bool(item["uncertain"])
+        suspected_duplicate = item.get("suspected_duplicate", item["duplicate"] and not item["already_imported"])
+        groups = ["all"]
+        if available:
+            if expired:
+                groups.append("expired")
+            if review:
+                groups.append("review")
+            if suspected_duplicate:
+                groups.append("duplicate")
+            if len(groups) == 1:
+                groups.append("ready")
+        else:
+            groups.append("imported" if status else "unavailable")
+        for group in groups:
+            risk_counts[group] += 1
+        if filter_name not in groups:
+            continue
+        if not select:
+            matches.append((item, status, available, deadline, expired, suspected_duplicate))
+        if available and (filter_name != "all" or "ready" in groups):
+            selectable_total += 1
+            if select and len(selectable) < _HISTORY_PREVIEW_SELECTION_LIMIT:
+                selectable.append(key)
+
+    if select:
+        return {
+            "ok": True, "msg_ids": selectable, "selectable_total": selectable_total,
+        }
+    page_count = max(1, (len(matches) + _HISTORY_PREVIEW_PAGE_SIZE - 1) // _HISTORY_PREVIEW_PAGE_SIZE)
+    page_number = min(page_number, page_count)
+    offset = (page_number - 1) * _HISTORY_PREVIEW_PAGE_SIZE
+    return {
+        "ok": True, "counts": risk_counts, "page": page_number, "pages": page_count,
+        "total": len(matches), "selectable_total": selectable_total,
+        "items": [
+            {
+                **item, "deadline": deadline, "expired": expired, "imported_status": status,
+                "duplicate": suspected_duplicate or bool(status),
+                "already_imported": bool(status),
+                "unavailable": not available and not status,
+            }
+            for item, status, available, deadline, expired, suspected_duplicate
+            in matches[offset : offset + _HISTORY_PREVIEW_PAGE_SIZE]
+        ],
+    }
+
+
+def _apply_history_preview_edit(item, edit):
+    if not isinstance(edit, dict) or (edit.keys() - {"deadline", "pending"}):
+        raise ValueError("只能修改预览通知的截止时间和导入状态")
+    pending = edit.get("pending", False)
+    if type(pending) is not bool:
+        raise ValueError("导入状态无效")
+    deadline = item["deadline"]
+    if "deadline" in edit:
+        value = edit["deadline"]
+        if not isinstance(value, str) or (value and not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}", value)):
+            raise ValueError("截止时间格式无效，请用日期时间框重新选择")
+        try:
+            deadline = iso(dt.datetime.fromisoformat(value)) if value else ""
+        except ValueError:
+            raise ValueError("截止时间无效，请重新选择日期和时间") from None
+    return {**item, "deadline": deadline, "pending": pending, "original_deadline": item["deadline"]}
+
+
+def import_history_preview(store, preview, preview_id, msg_ids, edits=None):
+    """Validate the selected edits and use only the server's cached notification fields."""
+    if not _active_history_preview(preview, preview_id):
+        return {"ok": False, "error": "预览已失效，请重新提取通知"}
+    if not isinstance(msg_ids, list) or not 1 <= len(msg_ids) <= _HISTORY_PREVIEW_SELECTION_LIMIT or any(
+        not isinstance(key, str) or not key or len(key) > 256 for key in msg_ids
+    ):
+        raise ValueError("请勾选 1 到 200 条预览通知")
+    if edits is not None and (not isinstance(edits, dict) or edits.keys() - set(msg_ids)):
+        raise ValueError("只能修改本次勾选的预览通知")
+    edits = edits or {}
+    candidates = {item["msg_id"]: item for item in preview["preview_items"]}
+    if any(key not in candidates for key in msg_ids):
+        raise ValueError("所选通知不在这次预览中，请重新选择")
+    imported, existing, unavailable = store.import_history_preview_items(
+        [_apply_history_preview_edit(candidates[key], edits[key]) if key in edits else candidates[key]
+         for key in dict.fromkeys(msg_ids)]
+    )
+    return {"ok": True, "imported": imported, "existing": existing, "unavailable": unavailable}
 
 def _llm_key_rejected(exc: BaseException) -> bool:
     """密钥被拒（401/403）这一类只有换 key 才能解决，本轮再发请求没有意义。

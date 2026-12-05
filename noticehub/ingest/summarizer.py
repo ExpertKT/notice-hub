@@ -215,6 +215,7 @@ class Digest:
                     "group": qq_digest.item_group(item),
                     "group_id": str(item.get("group_id") or ""),
                     "sender": str(getattr(message, "sender", "") or ""),
+                    "message_timestamp": iso(getattr(message, "timestamp", None)),
                     "text": text,
                     "msg_id": str(item.get("msg_id") or ""),
                 }
@@ -241,7 +242,9 @@ def payload_to_item(entry: Mapping[str, Any]) -> dict[str, Any]:
     """归档条目 → 可再次渲染的条目（历史摘要回看时用）。"""
     item = dict(entry)
     text = str(entry.get("text") or "")
-    stamp = qq_digest.parse_timestamp(entry.get("created_at"))
+    stamp = qq_digest.parse_timestamp(entry.get("message_timestamp")) or qq_digest.parse_timestamp(
+        entry.get("created_at")
+    )
     item["message"] = qq_digest.Message(
         timestamp=stamp,
         sender=str(entry.get("sender") or ""),

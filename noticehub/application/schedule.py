@@ -6,10 +6,12 @@ import datetime as dt
 import hashlib
 import logging
 import time
+from dataclasses import replace
 from typing import Any, Callable
 
 from noticehub.application import task_verdict
 from noticehub.domain.time import iso, parse_iso
+from noticehub.infrastructure.sqlite import task_changes
 from noticehub.ingest.summarizer import (
     Digest,
     analyse_records,
@@ -34,6 +36,26 @@ def _group_names(host: Any) -> dict[str, str]:
     except Exception:  # noqa: BLE001 - 摘要正文的显示名读不到不值得中断推送
         LOGGER.warning("读取群名失败，推送里先显示群号", exc_info=True)
         return {}
+
+
+def _capture_cancellations(host: Any, analyses: list[dict[str, Any]]) -> None:
+    """不带截止时间的取消通知也要有机会进入变更确认。"""
+    names: dict[str, str] | None = None
+    for item in analyses:
+        record = item["record"]
+        text = str(record.get("source_text") or item["message"].text)
+        key = item["msg_id"]
+        if not key or record.get("source") == "onebot-catchup" or task_verdict.change_hint(text) != "dismiss":
+            continue
+        if task_changes.linked_task_id(host.store, key) is not None:
+            continue
+        if names is None:
+            names = _group_names(host)
+        group = names.get(item["group_id"]) or host.settings.group_aliases.get(item["group_id"]) or item["group_name"]
+        fields = {"groups": [group]} if group else {}
+        verdict = task_verdict.explicit_verdict(host.store, fields, action="dismiss", source_text=text)
+        if verdict is not None:
+            task_verdict.apply_verdict(host.store, verdict, task_key=key, upsert_kwargs=fields, source_text=text)
 
 
 def _verdicts(host: Any, records: list[dict[str, Any]]) -> dict[str, tuple[str, str]]:
@@ -104,6 +126,7 @@ def tick(now: dt.datetime | None = None, *, service: Any) -> list[Digest]:
         return produced
 
     analyses = analyse_records(records)
+    _capture_cancellations(host, analyses)
     history = host.store.recent_item_texts(hours=host.settings.dedupe_hours)
     urgent = urgent_analyses(analyses, host.settings, now=stamp)
     if urgent:
@@ -214,16 +237,20 @@ def sync_tasks(host: Any, digest: Digest) -> list[dict[str, Any]]:
             budget_noted = True
             host.logger.info("本轮模型抽事件预算用完，其余按规则处理")
         event_level = host._merge_extracted_event(item, model_budget=model_budget)
-        if not is_task_eligible(item, host.settings):
-            continue
+        message = item["message"]
+        record = item.get("record") if isinstance(item.get("record"), dict) else {}
+        source_text = str(record.get("source_text") or message.text)
+        change_hint = task_verdict.change_hint(source_text)
         category = str(item.get("category") or "info")
         action = str(item.get("action") or "")
         deadline = item.get("deadline_dt")
-        if category not in {"urgent", "action"} and not action and not isinstance(deadline, dt.datetime):
-            continue  # 纯信息不进待办
-        if host._event_level_blocks(event_level, item):
-            continue  # 时间只是事件猜出来的 medium 纯信息，不当待办
-        message = item["message"]
+        can_create = (
+            is_task_eligible(item, host.settings)
+            and (category in {"urgent", "action"} or bool(action) or isinstance(deadline, dt.datetime))
+            and not host._event_level_blocks(event_level, item)
+        )
+        if not can_create and not change_hint:
+            continue
         summary = str(item.get("summary") or message.text[:60])
         if "链路自测" in summary or "链路自测" in message.text:
             continue  # 自测消息不进待办
@@ -231,11 +258,16 @@ def sync_tasks(host: Any, digest: Digest) -> list[dict[str, Any]]:
         if not key:
             raw = f"{summary}|{deadline}|{message.text[:200]}"
             key = "auto:" + hashlib.sha1(raw.encode("utf-8")).hexdigest()[:16]
+        linked_id = task_changes.linked_task_id(host.store, key)
+        if linked_id is not None:
+            if linked_id:
+                item["task_id"] = linked_id
+                item["task_url"] = host._task_url(linked_id)
+            continue
         groups = [str(name) for name in (item.get("duplicate_groups") or []) if str(name).strip()]
         if not groups and item.get("group_name"):
             groups = [str(item["group_name"])]
         classification = classify_task_item(item, host.settings)
-        record = item.get("record") if isinstance(item.get("record"), dict) else {}
         record_source = str(record.get("source") or "")
         source = record_source if record_source in {"dingtalk", "chaoxing", "wechat"} else str(classification.get("source") or "qq_message")
         event = str(record.get("event") or "")
@@ -264,23 +296,26 @@ def sync_tasks(host: Any, digest: Digest) -> list[dict[str, Any]]:
             source=source,
             classification_reason=str(classification.get("reason") or ""),
         )
-        # FW-02：先裁决与已有待办的关系（merge/update/dismiss），new 才照旧建条。
-        # 复用循环已算的 model_budget，不再读时钟；层内任何失败都降级成 new/merge。
-        verdict = task_verdict.decide_verdict(
-            host.settings,
-            host.store,
-            {"summary": summary, "deadline": upsert_kwargs["deadline"]},
-            model_budget=model_budget,
+        verdict = task_verdict.explicit_verdict(
+            host.store, upsert_kwargs, action=change_hint, source_text=source_text,
         )
+        if verdict is None:
+            verdict = task_verdict.decide_verdict(
+                host.settings, host.store, upsert_kwargs, model_budget=model_budget,
+            )
+        reviewing_change = verdict["action"] in {"update", "dismiss"}
+        if not can_create and not reviewing_change:
+            continue
         task_id = task_verdict.apply_verdict(
-            host.store, verdict, task_key=key, upsert_kwargs=upsert_kwargs
+            host.store, verdict, task_key=key, upsert_kwargs=upsert_kwargs, source_text=source_text,
         )
-        if task_id is None:
+        if task_id is None and can_create:
             task_id = host.store.upsert_task(task_key=key, **upsert_kwargs)
         if task_id:
             item["task_id"] = task_id
             item["task_url"] = host._task_url(task_id)
-            changed.append({"id": task_id, **classification})
+            if not reviewing_change:
+                changed.append({"id": task_id, **classification})
     if changed:
         candidates = sum(1 for item in changed if item.get("status") == "candidate")
         host.logger.info(
@@ -308,7 +343,13 @@ def import_existing_tasks(days: int = 7, *, service: Any, now: Callable[[], dt.d
         items = [payload_to_item(entry) for entry in (row.get("items") or []) if isinstance(entry, dict)]
         if items:
             batches.append((row, items))
-    host._prefetch_events([item for _, pending in batches for item in pending])
+    items_to_prefetch = [item for _, pending in batches for item in pending]
+    legacy_items = [item for item in items_to_prefetch if item["message"].timestamp is None and item["msg_id"]]
+    timestamps = host.store.message_timestamps([item["msg_id"] for item in legacy_items])
+    for item in legacy_items:
+        if (stamp := timestamps.get(item["msg_id"])) is not None:
+            item["message"] = replace(item["message"], timestamp=stamp)
+    host._prefetch_events(items_to_prefetch, require_timestamp=True)
     total = 0
     for row, items in batches:
         kind = str(row.get("kind") or "")

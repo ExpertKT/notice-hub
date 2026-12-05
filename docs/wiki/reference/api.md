@@ -94,7 +94,11 @@ curl.exe -s "http://127.0.0.1:8766/api/insights?days=7&token=<token>"
 
 | 方法 | 路径 | 鉴权 | 参数 | 返回 |
 |---|---|---|---|---|
-| `GET` | `/api/tasks` | 需要 | — | `{headline, subline, progress, stats{total,candidate,open,done,dismissed,expired,overdue}, candidates[], today[], week[], later[], done[], pinned[]}` |
+| `GET` | `/api/tasks` | 需要 | 可选 `view=board`、`q`、`group`，各组用 `<组名>_page`（从 1 开始）分页 | `{headline, subline, progress, stats, groups[], candidates[], today[], week[], later[], done[], pinned[], weekly_due[], pagination}`；带参数时另有 `overdue[]` |
+| `GET` | `/api/tasks/calendar` | 需要 | `month`，格式 `YYYY-MM` | `{month, tasks[]}`；当月全部有日期的待办、待确认和已完成事项 |
+| `GET` | `/api/tasks/changes` | 需要 | — | `{ok, items[]}`，包含待确认变更与近期记录 |
+| `POST` | `/api/tasks/changes` | 需要 | `id`、`decision`（`approve` 或 `reject`） | `{ok, item}`，过时的变更回 409 |
+| `POST` | `/api/tasks/calendar-reminder` | 需要 | `task_id`（整数文本）、`reminder`（`default`、`two_hours`、`day_and_two_hours` 或 `off`） | `{ok, id, calendar_reminder}` |
 | `POST` | `/api/tasks/create` | 需要 | `summary`（必填，≤200 字）、`deadline`（可选） | `{ok, task_id, summary, deadline}` |
 | `POST` | `/api/tasks/pin` | 需要 | `task_id`、`pinned`（必须是布尔） | `{ok, …}`；任务不存在回 404 |
 | `POST` | `/api/tasks/urgent` | 需要 | `task_id`、`urgent`（`true`/`false`/`null`） | `{ok, …}`；不存在回 404 |
@@ -125,7 +129,9 @@ curl.exe -s -X POST "http://127.0.0.1:8766/api/tasks/12?token=<token>" -H "Conte
 | `GET` | `/api/inbox` | 需要 | `verdict`（`notice`/`suspect`/`noise`/`promoted`/空）、`group_id`、`q`、`limit`（1–100，默认 50）、`offset`（默认 0） | `{ok, items[], counts, total}` |
 | `GET` | `/api/inbox/image` | 需要 | `msg_id`（必填、唯一） | 图片字节；缺失回 404 |
 | `POST` | `/api/inbox/classify` | 需要 | `groups[]`、`since`、`until`、`limit`（1–20000，默认 1000） | `{ok, started}`；已有任务在跑回 409 |
-| `GET` | `/api/inbox/classify/status` | 需要 | — | `{running, stage, done, total, note, result, detail, state}` |
+| `GET` | `/api/inbox/classify/status` | 需要 | 可选 `preview=summary` | `{running, stage, done, total, note, result, detail, state}`；摘要模式省去预览条目 |
+| `GET` | `/api/history/preview` | 需要 | `preview_id`、`filter`、`page`；可选 `select=1` | 每页 20 条，另有各状态总数；批选最多返回 200 个消息 ID |
+| `POST` | `/api/history/preview/import` | 需要 | `preview_id`、`msg_ids[]`、可选 `edits{msg_id: {deadline, pending}}` | `{ok, imported, existing, unavailable}`；预览失效回 409 |
 | `POST` | `/api/inbox/classify/cancel` | 需要 | — | `{ok, cancelled}`（没在跑也回 200） |
 | `POST` | `/api/inbox/promote` | 需要 | `msg_id`、`title`（≤500 字）、`due`（ISO 时间） | `{ok, task_id}` |
 | `POST` | `/api/inbox/delete` | 需要 | `msg_ids[]`（1–200 个）或单个 `msg_id` | `{ok, deleted}` |
@@ -152,7 +158,8 @@ curl.exe -s -X POST "http://127.0.0.1:8766/api/inbox/delete?token=<token>" -H "C
 
 | 方法 | 路径 | 鉴权 | 参数 | 返回 |
 |---|---|---|---|---|
-| `POST` | `/api/history/fetch` | 需要 | `groups[]`、`since`、`until`（`YYYY-MM-DD`） | `{ok, started}`；已有任务在跑回 409 |
+| `POST` | `/api/history/fetch` | 需要 | `groups[]`、`since`、`until`（`YYYY-MM-DD`）、`preview`（可选） | `{ok, started}`；已有任务在跑回 409 |
+| `POST` | `/api/history/preview/import` | 需要 | `preview_id`、`msg_ids[]` | 导入当前预览中勾选的消息，预览失效回 409 |
 | `POST` | `/api/history/fetch/cancel` | 需要 | — | `{ok, cancelled}`；没在跑回 409 |
 | `GET` | `/api/history/fetch/status` | 需要 | — | `{running, stage, done, total, note, result, detail}` |
 | `GET` | `/api/history/floor` | 需要 | `group_id`（≤128 字符） | `{ok, floor_ts, total_seen, pages, partial, note, error}` |
@@ -178,6 +185,8 @@ curl.exe -s "http://127.0.0.1:8766/api/history/floor?group_id=123456&token=<toke
 | `GET` | `/api/sync/qr.png` | 需要 | `text`（日历 URL，必填、唯一、≤512 字符） | PNG；参数错回 400 |
 | `GET` | `/api/sync/test` | 需要 | `url`（必须是本服务自己公布的地址之一） | `{ok, events, url}`；上游失败 502 |
 | `GET` | `/calendar.ics` | 需要 | — | iCalendar 文本 |
+| `GET` | `/api/timetable` | 需要 | — | `{ok, lessons[], conflicts[]}` |
+| `POST` | `/api/timetable` | 需要 | `csv`、`preview`（必填布尔） | 预览或保存整张课表，返回 `{ok, lessons[], conflicts[]}` |
 | `GET` | `/calendar` | 需要 | — | 302 回首页 |
 
 行为要点：

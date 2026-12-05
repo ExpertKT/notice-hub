@@ -174,92 +174,101 @@ def wechat_group_label(
     return key[:8]
 
 
-def group_tasks(tasks: list[dict[str, Any]], now: dt.datetime) -> dict[str, Any]:
-    candidate: list[dict[str, Any]] = []
-    today: list[dict[str, Any]] = []
-    week: list[dict[str, Any]] = []
-    later: list[dict[str, Any]] = []
-    done: list[dict[str, Any]] = []
-    horizon = now + dt.timedelta(days=7)
+_PAGE_SIZES = {"candidates": 40, "today": 40, "overdue": 40, "week": 40, "later": 40, "done": 20}
+_OVERVIEW_FIELDS = ("id", "summary", "deadline", "created_at", "source", "groups", "details", "evidence")
+
+
+def _task_bucket(task: Mapping[str, Any], now: dt.datetime, *, split_overdue: bool) -> str:
+    status = str(task.get("status") or "open")
+    if status in {"dismissed", "expired"}:
+        return ""
+    if status == "candidate":
+        return "candidates"
+    if status == "done":
+        return "done"
+    deadline = parse_iso(task.get("deadline"))
+    if deadline is None:
+        return "later"
+    if split_overdue and deadline.date() < now.date():
+        return "overdue"
+    if deadline.date() <= now.date():
+        return "today"
+    return "week" if deadline <= now + dt.timedelta(days=7) else "later"
+
+
+def _task_payload(task: dict[str, Any], now: dt.datetime) -> dict[str, Any]:
+    payload = dict(task)
+    payload["effective_urgent"] = effective_urgent(task)
+    payload["deadline_text"], payload["overdue"] = deadline_label(parse_iso(task.get("deadline")), now)
+    snooze_until = parse_iso(task.get("snooze_until"))
+    payload["snoozed"] = snooze_until is not None and snooze_until > now
+    payload["snooze_text"] = snooze_until.strftime("%m-%d %H:%M") if payload["snoozed"] else ""
+    payload["done"] = task.get("status") == "done"
+    if task.get("status") == "candidate":
+        payload["confidence_text"] = confidence_text(payload)
+        try:
+            parsed = json.loads(str(payload.get("candidate_detail") or "{}"))
+        except json.JSONDecodeError:
+            parsed = {}
+        reason = parsed.get("reason") if isinstance(parsed, dict) else ""
+        payload["confidence_reason"] = str(reason or "需要你确认后再进入正式待办。")
+    return payload
+
+
+def _group_tasks(
+    tasks: list[dict[str, Any]], now: dt.datetime, *, split_overdue: bool,
+) -> dict[str, list[dict[str, Any]]]:
+    groups: dict[str, list[dict[str, Any]]] = {key: [] for key in _PAGE_SIZES}
     for task in sorted(tasks, key=lambda item: not effective_urgent(item)):
-        status = str(task.get("status") or "open")
-        if status in {"dismissed", "expired"}:
-            continue
-        deadline = parse_iso(task.get("deadline"))
-        payload = dict(task)
-        payload["effective_urgent"] = effective_urgent(task)
-        payload["deadline_text"], payload["overdue"] = deadline_label(deadline, now)
-        snooze_until = parse_iso(payload.get("snooze_until"))
-        payload["snoozed"] = bool(isinstance(snooze_until, dt.datetime) and snooze_until > now)
-        payload["snooze_text"] = (
-            snooze_until.strftime("%m-%d %H:%M") if payload["snoozed"] and snooze_until else ""
-        )
-        payload["done"] = status == "done"
-        if status == "candidate":
-            payload["confidence_text"] = confidence_text(payload)
-            detail = str(payload.get("candidate_detail") or "")
-            try:
-                parsed = json.loads(detail) if detail else {}
-            except json.JSONDecodeError:
-                parsed = {}
-            payload["confidence_reason"] = str(parsed.get("reason") or "需要你确认后再进入正式待办。")
-            candidate.append(payload)
-            continue
-        if payload["done"]:
-            done.append(payload)
-            continue
-        if deadline is None:
-            later.append(payload)
-        elif deadline.date() <= now.date():
-            today.append(payload)
-        elif deadline <= horizon:
-            week.append(payload)
-        else:
-            later.append(payload)
-    done.sort(key=lambda item: str(item.get("done_at") or ""), reverse=True)
+        bucket = _task_bucket(task, now, split_overdue=split_overdue)
+        if bucket:
+            groups[bucket].append(task)
+    groups["done"].sort(key=lambda item: str(item.get("done_at") or ""), reverse=True)
+    return groups
+
+
+def group_tasks(tasks: list[dict[str, Any]], now: dt.datetime) -> dict[str, Any]:
+    grouped = _group_tasks(tasks, now, split_overdue=False)
     return {
-        "candidates": candidate[:40],
-        "today": today[:40],
-        "week": week[:40],
-        "later": later[:40],
-        "done": done[:20],
+        key: [_task_payload(task, now) for task in bucket[:_PAGE_SIZES[key]]]
+        for key, bucket in grouped.items() if key != "overdue"
     }
 
 
-def overview(tasks: list[dict[str, Any]], grouped: dict[str, Any], now: dt.datetime) -> dict[str, Any]:
+def overview(tasks: list[dict[str, Any]], _grouped: dict[str, Any], now: dt.datetime) -> dict[str, Any]:
     open_tasks = [task for task in tasks if str(task.get("status") or "open") == "open"]
-    candidates = grouped.get("candidates") or []
-    done_count = sum(1 for task in tasks if str(task.get("status") or "") == "done")
-    today = grouped["today"]
-    if today:
-        nearest = min(
-            (parse_iso(task.get("deadline")) for task in today if parse_iso(task.get("deadline"))),
-            default=None,
-        )
-        overdue = sum(1 for task in today if task.get("overdue"))
-        if overdue:
-            headline = f"今天 {len(today)} 件 · 逾期 {overdue} 件"
-        elif nearest:
-            headline = f"今天 {len(today)} 件，最近一件 {nearest:%H:%M} 截止"
-        else:
-            headline = f"今天 {len(today)} 件"
-    elif candidates:
-        headline = f"{len(candidates)} 条通知待确认"
+    candidate_count = sum(task.get("status") == "candidate" for task in tasks)
+    done_count = sum(task.get("status") == "done" for task in tasks)
+    deadlines = [due for task in open_tasks if (due := parse_iso(task.get("deadline"))) is not None]
+    today = [due for due in deadlines if due.date() == now.date()]
+    overdue = sum(due < now for due in deadlines)
+    if overdue:
+        headline = f"今天 {len(today)} 件 · 逾期 {overdue} 件"
+    elif today:
+        headline = f"今天 {len(today)} 件，最近一件 {min(today):%H:%M} 截止"
+    elif candidate_count:
+        headline = f"{candidate_count} 条通知待确认"
     elif open_tasks:
         headline = "今天没有到期的事"
     else:
         headline = "所有待办都清空了"
     if today:
         subline = "按截止时间从上到下处理"
-    elif candidates:
+    elif candidate_count:
         subline = "确认后才会进入正式待办"
     elif open_tasks:
         subline = "当前没有到期事项，可按自己的节奏推进"
     else:
         subline = "可以休息一下，新的通知会自动汇总"
-    actionable = len(open_tasks) + len(candidates) + done_count
+    actionable = len(open_tasks) + candidate_count + done_count
     progress = round(done_count * 100 / actionable) if actionable else 0
-    return {"headline": headline, "subline": subline, "progress": progress}
+    monday = now.date() - dt.timedelta(days=now.weekday())
+    weekly_due = [0] * 7
+    for due in deadlines:
+        offset = (due.date() - monday).days
+        if 0 <= offset < len(weekly_due):
+            weekly_due[offset] += 1
+    return {"headline": headline, "subline": subline, "progress": progress, "weekly_due": weekly_due}
 
 
 def task_stats(store: Any) -> dict[str, int]:
@@ -276,31 +285,93 @@ def task_stats(store: Any) -> dict[str, int]:
     }
 
 
-def list_task_board(store: Any, settings: Any, *, now: dt.datetime | None = None) -> dict[str, Any]:
-    """GET /api/tasks。分组和文案与原来的 group_tasks + overview 相同。"""
+def list_task_board(
+    store: Any,
+    settings: Any,
+    *,
+    now: dt.datetime | None = None,
+    query: str = "",
+    group: str = "",
+    pages: Mapping[str, int] | None = None,
+) -> dict[str, Any]:
+    """List visible board cards while keeping counts independent of filters and page limits."""
     stamp = now if now is not None else SystemClock().now()
-    tasks = store.list_tasks()
     names = store.group_names()
-    aliases = settings.group_aliases
-    wechat_aliases = settings.wechat_group_aliases
-    for task in tasks:
+    needle = query.strip().casefold()
+    split_overdue = pages is not None or bool(needle or group)
+    requested = pages or {}
+    label_cache: dict[tuple[bool, str], str] = {}
+
+    def labels(task: dict[str, Any]) -> list[str]:
         is_wechat = str(task.get("source") or "") == "wechat"
-        task["groups"] = [
-            wechat_group_label(group_id, names, wechat_aliases)
-            if is_wechat
-            else store.group_label(group_id, names, aliases)
-            for group_id in (task.get("groups") or [])
-        ]
-    grouped = group_tasks(tasks, stamp)
-    payload = overview(tasks, grouped, stamp)
-    payload["stats"] = task_stats(store)
-    payload.update(grouped)
-    payload["pinned"] = sorted(
-        (task for task in tasks if task.get("pinned")),
-        key=lambda task: (
-            str(task.get("deadline") or "9999-99-99"),
-            -int(task.get("importance") or 0),
-            -int(task.get("id") or 0),
-        ),
-    )
+        result: list[str] = []
+        for group_id in task["groups"]:
+            key = (is_wechat, group_id)
+            if key not in label_cache:
+                label_cache[key] = (
+                    wechat_group_label(group_id, names, settings.wechat_group_aliases)
+                    if is_wechat
+                    else store.group_label(group_id, names, settings.group_aliases)
+                )
+            result.append(label_cache[key])
+        return result
+
+    def select(
+        tasks: list[dict[str, Any]],
+    ) -> tuple[list[int], tuple[dict[str, Any], dict[str, list[int]], list[int], dict[str, list[int]]]]:
+        names_seen: set[str] = set()
+        matched = []
+        for task in tasks:
+            task_labels = labels(task)
+            names_seen.update(name for name in task_labels if name)
+            if group and group not in task_labels:
+                continue
+            search_fields = ("summary", "action", "evidence", "source_text")
+            if needle and not any(
+                needle in str(field or "").casefold()
+                for field in [*task_labels, *(task.get(key) for key in search_fields)]
+            ):
+                continue
+            matched.append(task)
+        grouped = _group_tasks(matched, stamp, split_overdue=split_overdue)
+        if not split_overdue:
+            grouped.pop("overdue")
+        payload = overview(tasks, grouped, stamp)
+        payload["groups"] = sorted(names_seen, key=str.casefold)
+        pagination = {}
+        sections: dict[str, list[int]] = {}
+        for key, bucket in grouped.items():
+            size = _PAGE_SIZES[key]
+            total = len(bucket)
+            count = max(1, (total + size - 1) // size)
+            page = max(1, min(count, requested.get(key, 1)))
+            start = (page - 1) * size
+            pagination[key] = {"page": page, "pages": count, "total": total, "page_size": size}
+            sections[key] = [task["id"] for task in bucket[start:start + size]]
+        payload["pagination"] = pagination
+        overview_sections: dict[str, list[int]] = {}
+        if needle or group or any(requested.get(key, 1) > 1 for key in ("today", "week", "later")):
+            unfiltered = _group_tasks(tasks, stamp, split_overdue=True)
+            overview_sections = {
+                key: [task["id"] for task in unfiltered[key][:_PAGE_SIZES[key]]]
+                for key in ("today", "week", "later")
+            }
+        # Compact rows are already sorted by deadline, importance and ID.
+        pinned = [task["id"] for task in tasks if task["pinned"]]
+        chosen = pinned + [task_id for ids in (*sections.values(), *overview_sections.values()) for task_id in ids]
+        return chosen, (payload, sections, pinned, overview_sections)
+
+    selection, details, stats = store.read_task_board(select, include_search_text=bool(needle))
+    payload, sections, pinned, overview_sections = selection
+    for task in details.values():
+        task["groups"] = labels(task)
+    for key, ids in sections.items():
+        payload[key] = [_task_payload(details[task_id], stamp) for task_id in ids]
+    payload["pinned"] = [details[task_id] for task_id in pinned]
+    if overview_sections:
+        payload["overview_tasks"] = {
+            key: [{field: details[task_id][field] for field in _OVERVIEW_FIELDS} for task_id in ids]
+            for key, ids in overview_sections.items()
+        }
+    payload["stats"] = stats
     return payload

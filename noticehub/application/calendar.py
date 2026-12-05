@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import datetime as dt
 import ipaddress
 import urllib.parse
 from typing import Any, Sequence
@@ -126,3 +127,14 @@ def render_calendar_ics(store: Any, *, now: Any = None) -> str:
     from noticehub.ingest.ics import render_calendar
 
     return render_calendar(store.list_tasks(limit=None), now=now)
+
+
+def list_calendar_tasks(store: Any, month: str) -> dict[str, Any]:
+    """Return all visible calendar entries in a month, independently of board pagination."""
+    if not isinstance(month, str) or len(month) != 7:
+        raise ValueError("月份须为 YYYY-MM")
+    try:
+        dt.date.fromisoformat(f"{month}-01")
+    except ValueError:
+        raise ValueError("月份须为有效的 YYYY-MM") from None
+    return {"month": month, "tasks": store.list_calendar_month(month)}

@@ -10,10 +10,15 @@ import datetime as dt
 import json
 import logging
 import sqlite3
+from collections.abc import Callable
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Iterator, Mapping, Sequence
+from typing import Any, Iterator, Mapping, Sequence, TypeVar
 
+from noticehub.domain.calendar import CALENDAR_REMINDER_HOURS, legacy_calendar_sequence
+from noticehub.domain.message import QQ_HISTORY_PREVIEW_SOURCE, QQ_HISTORY_SOURCE
+from noticehub.infrastructure.sqlite.task_changes import TASK_CHANGE_SCHEMA
+from noticehub.infrastructure.sqlite.timetable_state import TIMETABLE_STATE_SCHEMA
 from noticehub.platform.timeutil import iso, now_local, parse_iso
 
 LOGGER = logging.getLogger("noticehub.infrastructure.sqlite.store")
@@ -41,6 +46,9 @@ TASK_COLUMN_MIGRATIONS: tuple[str, ...] = (
     "duplicate_of INTEGER NOT NULL DEFAULT 0",
     "pinned INTEGER NOT NULL DEFAULT 0",
     "urgent_override INTEGER",
+    "calendar_reminder TEXT NOT NULL DEFAULT 'default'",
+    "calendar_reminder_revision INTEGER NOT NULL DEFAULT 0",
+    "calendar_sequence INTEGER",
 )
 
 SCHEMA = """
@@ -128,10 +136,17 @@ CREATE TABLE IF NOT EXISTS tasks (
     remind_count INTEGER NOT NULL DEFAULT 0,
     duplicate_of INTEGER NOT NULL DEFAULT 0,
     urgent_override INTEGER,
-    pinned INTEGER NOT NULL DEFAULT 0
+    pinned INTEGER NOT NULL DEFAULT 0,
+    calendar_reminder TEXT NOT NULL DEFAULT 'default',
+    calendar_reminder_revision INTEGER NOT NULL DEFAULT 0,
+    calendar_sequence INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status, deadline, importance);
 CREATE INDEX IF NOT EXISTS idx_tasks_created ON tasks(created_at);
+
+CREATE TABLE IF NOT EXISTS deleted_imported_tasks (
+    task_key TEXT PRIMARY KEY
+);
 
 CREATE TABLE IF NOT EXISTS task_events (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -176,12 +191,37 @@ _CORRECTIONS = frozenset(
 
 _FINISHED_STATUSES = ("done", "dismissed", "expired")
 
+_CALENDAR_SEQUENCE_INSERT = """
+CREATE TRIGGER IF NOT EXISTS tasks_calendar_sequence_insert
+AFTER INSERT ON tasks
+WHEN NEW.calendar_sequence IS NULL
+BEGIN
+    UPDATE tasks SET calendar_sequence = 0 WHERE id = NEW.id;
+END
+"""
+
+_CALENDAR_SEQUENCE_UPDATE = """
+CREATE TRIGGER IF NOT EXISTS tasks_calendar_sequence_update
+AFTER UPDATE OF deadline, status, summary, evidence, action, calendar_reminder ON tasks
+WHEN OLD.deadline IS NOT NEW.deadline OR OLD.status IS NOT NEW.status
+  OR OLD.summary IS NOT NEW.summary OR OLD.calendar_reminder IS NOT NEW.calendar_reminder
+  OR COALESCE(NULLIF(OLD.evidence, ''), OLD.action)
+     IS NOT COALESCE(NULLIF(NEW.evidence, ''), NEW.action)
+BEGIN
+    UPDATE tasks SET calendar_sequence = OLD.calendar_sequence + 1 WHERE id = NEW.id;
+END
+"""
+
+_BoardSelection = TypeVar("_BoardSelection")
+
 _UPSERT_TASK = """
 INSERT INTO tasks (
     task_key, summary, action, audience, condition_text, details, category,
     importance, deadline, groups, sender, evidence, digest_id, status,
     confidence, source, created_at, updated_at
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+)
+SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+WHERE NOT EXISTS (SELECT 1 FROM deleted_imported_tasks WHERE task_key = ?)
 ON CONFLICT(task_key) DO UPDATE SET
     summary = excluded.summary,
     action = excluded.action,
@@ -418,15 +458,38 @@ class Store:
                 % (version, SCHEMA_VERSION, self.path.resolve())
             )
         with self._connect() as connection:
-            connection.executescript(SCHEMA)
+            connection.executescript(SCHEMA + TASK_CHANGE_SCHEMA)
+            connection.execute("BEGIN IMMEDIATE")
             self._add_columns(connection, "messages", MESSAGE_COLUMN_MIGRATIONS)
             self._add_columns(connection, "tasks", TASK_COLUMN_MIGRATIONS)
+            for statement in TIMETABLE_STATE_SCHEMA:
+                connection.execute(statement)
+            self._initialize_calendar_sequences(connection)
+            connection.execute(_CALENDAR_SEQUENCE_INSERT)
+            connection.execute(_CALENDAR_SEQUENCE_UPDATE)
             connection.execute("PRAGMA user_version=%d" % SCHEMA_VERSION)
             if recovered:
                 connection.execute(
                     "INSERT OR REPLACE INTO meta (key, value) VALUES ('recovered_from', ?)",
                     (recovered,),
                 )
+
+    @staticmethod
+    def _initialize_calendar_sequences(connection: sqlite3.Connection) -> None:
+        # Earlier versions sometimes advanced updated_at by one second when approving
+        # a change. Include recorded edits so upgrading can supersede those revisions.
+        pending = connection.execute(
+            """SELECT id, created_at, updated_at, calendar_reminder_revision,
+                (SELECT MAX(e.created_at) FROM task_events AS e WHERE e.task_id = tasks.id) AS last_event
+                FROM tasks WHERE calendar_sequence IS NULL"""
+        ).fetchall()
+        revisions = []
+        for row in pending:
+            timestamps = (parse_iso(row[key]) for key in ("created_at", "updated_at", "last_event"))
+            latest = max((stamp for stamp in timestamps if stamp is not None), default=None)
+            sequence = legacy_calendar_sequence(latest, row["calendar_reminder_revision"])
+            revisions.append((sequence + 1, row["id"]))
+        connection.executemany("UPDATE tasks SET calendar_sequence = ? WHERE id = ?", revisions)
 
     @staticmethod
     def _add_columns(
@@ -570,11 +633,29 @@ class Store:
             rows = connection.execute(
                 "SELECT m.* FROM messages AS m"
                 " LEFT JOIN processed AS p ON p.msg_id = m.msg_id"
-                " WHERE p.msg_id IS NULL"
+                " WHERE p.msg_id IS NULL AND m.source <> ?"
                 " ORDER BY m.received_at ASC, m.msg_id ASC LIMIT ?",
-                (int(limit),),
+                (QQ_HISTORY_PREVIEW_SOURCE, int(limit)),
             ).fetchall()
         return [dict(row) for row in rows]
+
+    def message_timestamps(self, msg_ids: Sequence[str]) -> dict[str, dt.datetime]:
+        """旧摘要还没存消息时间时，按原消息 ID 批量补查。"""
+        ids = _clean_sequence(msg_ids, unique=True)
+        if not ids:
+            return {}
+        timestamps: dict[str, dt.datetime] = {}
+        with self._connect() as connection:
+            for start in range(0, len(ids), 500):
+                chunk = ids[start:start + 500]
+                placeholders = ", ".join("?" for _ in chunk)
+                for row in connection.execute(
+                    f"SELECT msg_id, ts, received_at FROM messages WHERE msg_id IN ({placeholders})", chunk
+                ):
+                    stamp = parse_iso(row["ts"]) or parse_iso(row["received_at"])
+                    if stamp is not None:
+                        timestamps[row["msg_id"]] = stamp
+        return timestamps
 
     def mark_processed(self, msg_ids: Any, digest_id: Any) -> int:
         keys = _clean_sequence(msg_ids)
@@ -594,7 +675,8 @@ class Store:
             row = connection.execute(
                 "SELECT MIN(m.received_at) AS oldest FROM messages AS m"
                 " LEFT JOIN processed AS p ON p.msg_id = m.msg_id"
-                " WHERE p.msg_id IS NULL"
+                " WHERE p.msg_id IS NULL AND m.source <> ?",
+                (QQ_HISTORY_PREVIEW_SOURCE,),
             ).fetchone()
         return str(row["oldest"] or "") if row is not None else ""
 
@@ -968,6 +1050,126 @@ class Store:
             rows = connection.execute(sql, params).fetchall()
         return [dict(row) for row in rows]
 
+    def history_preview_messages(
+        self, *, since: Any = None, until: Any = None, groups: Sequence[str], limit: int
+    ) -> list[dict[str, Any]]:
+        if not groups:
+            return []
+        marks = ", ".join("?" for _ in groups)
+        clauses = ["m.source IN (?, ?)", f"m.group_id IN ({marks})"]
+        params = [QQ_HISTORY_PREVIEW_SOURCE, QQ_HISTORY_SOURCE, *groups]
+        if since:
+            clauses.append("m.ts >= ?")
+            params.append(iso(since))
+        if until:
+            clauses.append("m.ts <= ?")
+            params.append(iso(until))
+        with self._connect() as connection:
+            rows = connection.execute(
+                "SELECT m.*, k.verdict, k.reason, k.method,"
+                " COALESCE(original.id, promoted.id) AS task_id FROM messages AS m"
+                " LEFT JOIN inbox_marks AS k ON k.msg_id = m.msg_id"
+                " LEFT JOIN tasks AS original ON original.task_key = m.msg_id"
+                " LEFT JOIN tasks AS promoted ON promoted.id = k.task_id"
+                " WHERE " + " AND ".join(clauses)
+                + " ORDER BY m.ts DESC, m.msg_id ASC LIMIT ?",
+                [*params, int(limit)],
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def save_history_preview_marks(self, marks: Sequence[Sequence[str]]) -> None:
+        if not marks:
+            return
+        stamp = iso(now_local())
+        with self._connect() as connection:
+            connection.executemany(
+                "INSERT INTO inbox_marks (msg_id, verdict, reason, method, classified_at)"
+                " SELECT ?, ?, ?, ?, ? WHERE EXISTS (SELECT 1 FROM messages WHERE msg_id = ?)"
+                " ON CONFLICT (msg_id) DO NOTHING",
+                [(*mark, stamp, mark[0]) for mark in marks],
+            )
+
+    def history_preview_availability(self, keys: Sequence[str]) -> dict[str, tuple[str, str]]:
+        if not keys:
+            return {}
+        current: dict[str, tuple[str, str]] = {}
+        batch_size = 500
+        with self._connect() as connection:
+            connection.execute("BEGIN")
+            for start in range(0, len(keys), batch_size):
+                batch = keys[start : start + batch_size]
+                placeholders = ", ".join("?" for _ in batch)
+                rows = connection.execute(
+                    "SELECT m.msg_id, COALESCE(original.status, promoted.status, '') AS status,"
+                    " COALESCE(original.deadline, promoted.deadline, '') AS deadline FROM messages AS m"
+                    " JOIN inbox_marks AS k ON k.msg_id = m.msg_id"
+                    " LEFT JOIN tasks AS original ON original.task_key = m.msg_id"
+                    " LEFT JOIN tasks AS promoted ON promoted.id = k.task_id"
+                    f" WHERE m.msg_id IN ({placeholders}) AND m.source IN (?, ?)"
+                    " AND k.verdict IN ('notice', 'suspect')",
+                    [*batch, QQ_HISTORY_PREVIEW_SOURCE, QQ_HISTORY_SOURCE],
+                )
+                for row in rows:
+                    current[row["msg_id"]] = (row["status"], row["deadline"])
+        return current
+
+    def import_history_preview_items(
+        self, items: Sequence[Mapping[str, Any]]
+    ) -> tuple[list[str], list[str], list[str]]:
+        """Check source and duplicates again and save the chosen rows in one transaction."""
+        imported: list[str] = []
+        existing: list[str] = []
+        unavailable: list[str] = []
+        now = now_local()
+        stamp = iso(now)
+        with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            for item in items:
+                key = str(item["msg_id"])
+                row = connection.execute(
+                    "SELECT m.content, m.group_name, m.group_id, m.sender_name, k.verdict,"
+                    " COALESCE(original.id, promoted.id) AS task_id FROM messages AS m"
+                    " JOIN inbox_marks AS k ON m.msg_id = k.msg_id"
+                    " LEFT JOIN tasks AS original ON original.task_key = m.msg_id"
+                    " LEFT JOIN tasks AS promoted ON promoted.id = k.task_id"
+                    " WHERE m.msg_id = ? AND m.source IN (?, ?)",
+                    (key, QQ_HISTORY_PREVIEW_SOURCE, QQ_HISTORY_SOURCE),
+                ).fetchone()
+                if row is None or row["verdict"] not in {"notice", "suspect"}:
+                    unavailable.append(key)
+                    continue
+                if row["task_id"] is not None:
+                    existing.append(key)
+                    continue
+                due = parse_iso(item.get("deadline"))
+                if item.get("pending"):
+                    state = "candidate"
+                else:
+                    state = "expired" if due is not None and due < now else "open"
+                reason = "从历史导入预览标为待确认" if state == "candidate" else "已在历史导入预览中确认"
+                confidence = _as_float(item.get("confidence"))
+                group = str(row["group_name"] or row["group_id"])
+                category = str(item["category"])
+                cursor = connection.execute(
+                    "INSERT INTO tasks (task_key, summary, deadline, groups, sender, evidence,"
+                    " category, importance, status, confidence, source, created_at, updated_at, confirmed_at)"
+                    " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (key, item["summary"], iso(due), _json_text([group] if group else []),
+                     row["sender_name"], row["content"], category, IMPORTANCE_BY_CATEGORY.get(category, 3),
+                     state, confidence, "inbox", stamp, stamp, "" if state == "candidate" else stamp),
+                )
+                task_id = int(cursor.lastrowid)
+                connection.execute("UPDATE inbox_marks SET task_id = ? WHERE msg_id = ?", (task_id, key))
+                connection.execute("DELETE FROM deleted_imported_tasks WHERE task_key = ?", (key,))
+                detail = {"status": state, "confidence": confidence, "reason": reason}
+                if "original_deadline" in item and item["original_deadline"] != iso(due):
+                    detail.update(original_deadline=item["original_deadline"], deadline=iso(due))
+                self._add_event(connection, task_id, "created", detail, stamp)
+                if state == "candidate":
+                    self._add_event(connection, task_id, "candidate_detected", detail, stamp)
+                imported.append(key)
+        return imported, existing, unavailable
+
     def inbox_items(
         self,
         *,
@@ -1089,7 +1291,11 @@ class Store:
             state = "open"
         stamp = iso(now_local())
         score = _as_float(confidence)
+        task_source = str(source or "")
         with self._connect() as connection:
+            if task_source == "inbox":
+                # 用户在收件箱手动重新转为待办时，允许恢复这条消息。
+                connection.execute("DELETE FROM deleted_imported_tasks WHERE task_key = ?", (key,))
             connection.execute(
                 _UPSERT_TASK,
                 (
@@ -1108,9 +1314,10 @@ class Store:
                     _as_int(digest_id),
                     state,
                     score,
-                    str(source or ""),
+                    task_source,
                     stamp,
                     stamp,
+                    key,
                 ),
             )
             row = connection.execute(
@@ -1251,6 +1458,53 @@ class Store:
     def list_open_tasks(self, *, limit: int = 800) -> list[dict[str, Any]]:
         return self.list_tasks(statuses=("open",), limit=limit)
 
+    def read_task_board(
+        self,
+        select: Callable[[list[dict[str, Any]]], tuple[Sequence[int], _BoardSelection]],
+        *,
+        include_search_text: bool,
+    ) -> tuple[_BoardSelection, dict[int, dict[str, Any]], dict[str, int]]:
+        """Pick pages from compact rows and hydrate only visible cards in the same snapshot."""
+        search_columns = (
+            ", t.summary, t.action, t.evidence, COALESCE(NULLIF(m.source_text, ''), m.content) AS source_text"
+            if include_search_text else ""
+        )
+        search_join = " LEFT JOIN messages AS m ON m.msg_id = t.task_key" if include_search_text else ""
+        with self._connect() as connection:
+            connection.execute("BEGIN")
+            rows = connection.execute(
+                "SELECT t.id, t.status, t.deadline, t.groups, t.source, t.category,"
+                " t.urgent_override, t.pinned, t.importance, t.done_at" + search_columns
+                + " FROM tasks AS t" + search_join
+                + " WHERE t.status IN ('open', 'candidate', 'done') OR t.pinned = 1"
+                " ORDER BY (t.deadline = '') ASC, t.deadline ASC, t.importance DESC, t.id DESC"
+            )
+            compact = []
+            for row in rows:
+                item = dict(row)
+                item["groups"] = _json_list(item["groups"])
+                compact.append(item)
+            chosen, selection = select(compact)
+            details: dict[int, dict[str, Any]] = {}
+            ids = list(dict.fromkeys(chosen))
+            for start in range(0, len(ids), 400):
+                batch = ids[start:start + 400]
+                placeholders = ", ".join("?" for _ in batch)
+                for row in connection.execute(f"SELECT * FROM tasks WHERE id IN ({placeholders})", batch):
+                    details[row["id"]] = self._task_row(connection, row)
+            return selection, details, self._task_stats(connection, now_local())
+
+    def list_calendar_month(self, month: str) -> list[dict[str, Any]]:
+        with self._connect() as connection:
+            rows = connection.execute(
+                """SELECT id, summary, deadline, status, status = 'done' AS done
+                   FROM tasks WHERE status IN ('open', 'candidate', 'done')
+                     AND deadline >= ? AND deadline < ?
+                   ORDER BY deadline ASC, importance DESC, id DESC""",
+                (f"{month}-01", f"{month}-32"),
+            )
+            return [{**dict(row), "done": bool(row["done"])} for row in rows]
+
     def list_task_events(self, task_id: Any, *, limit: int = 100) -> list[dict[str, Any]]:
         with self._connect() as connection:
             rows = connection.execute(
@@ -1262,14 +1516,18 @@ class Store:
 
     def task_stats(self) -> dict[str, int]:
         with self._connect() as connection:
-            rows = connection.execute(
-                "SELECT status, COUNT(*) AS amount FROM tasks GROUP BY status"
-            ).fetchall()
-            overdue = connection.execute(
-                "SELECT COUNT(*) AS amount FROM tasks"
-                " WHERE status = 'open' AND deadline <> '' AND deadline < ?",
-                (iso(now_local()),),
-            ).fetchone()
+            return self._task_stats(connection, now_local())
+
+    @staticmethod
+    def _task_stats(connection: sqlite3.Connection, now: dt.datetime) -> dict[str, int]:
+        rows = connection.execute(
+            "SELECT status, COUNT(*) AS amount FROM tasks GROUP BY status"
+        ).fetchall()
+        overdue = connection.execute(
+            "SELECT COUNT(*) AS amount FROM tasks"
+            " WHERE status = 'open' AND deadline <> '' AND deadline < ?",
+            (iso(now),),
+        ).fetchone()
         counts = {str(row["status"] or ""): _as_int(row["amount"]) for row in rows}
         return {
             "total": sum(counts.values()),
@@ -1359,6 +1617,27 @@ class Store:
             )
             fresh = connection.execute("SELECT * FROM tasks WHERE id = ?", (key,)).fetchone()
             return {**self._task_row(connection, fresh), "ok": True}
+
+    def set_task_calendar_reminder(self, task_id: int, choice: str) -> dict[str, Any]:
+        if not isinstance(choice, str) or choice not in CALENDAR_REMINDER_HOURS:
+            raise ValueError("请选择有效的日历提醒时间")
+        with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            task = connection.execute(
+                "SELECT deadline, status, calendar_reminder, updated_at FROM tasks WHERE id = ?", (task_id,)
+            ).fetchone()
+            if task is None:
+                return {"ok": False, "error": "任务不存在"}
+            deadline = str(task["deadline"] or "").strip()
+            if task["status"] != "open" or len(deadline) <= 10 or parse_iso(deadline) is None:
+                raise ValueError("请先确认待办并填写具体的截止时刻")
+            if task["calendar_reminder"] != choice:
+                connection.execute(
+                    "UPDATE tasks SET calendar_reminder = ?, calendar_reminder_revision = "
+                    "calendar_reminder_revision + 1, updated_at = ? WHERE id = ?",
+                    (choice, max(iso(now_local()), task["updated_at"]), task_id),
+                )
+            return {"ok": True, "id": task_id, "calendar_reminder": choice}
 
     def apply_task_action(self, task_id: Any, action: str, *, detail: Any = "") -> bool:
         name = str(action or "").strip().lower()
@@ -1657,20 +1936,73 @@ class Store:
         """只删已完成/已忽略/已过期的待办，返回实际删掉的任务行数。"""
         marks = ", ".join("?" for _ in _FINISHED_STATUSES)
         with self._connect() as connection:
-            rows = connection.execute(
-                "SELECT id FROM tasks WHERE status IN (%s)" % marks, list(_FINISHED_STATUSES)
-            ).fetchall()
-            ids = [_as_int(row["id"]) for row in rows]
-            if not ids:
-                return 0
-            placeholders = ", ".join("?" for _ in ids)
             connection.execute(
-                "DELETE FROM task_events WHERE task_id IN (%s)" % placeholders, ids
+                f"DELETE FROM task_events WHERE task_id IN (SELECT id FROM tasks WHERE status IN ({marks}))",
+                _FINISHED_STATUSES,
             )
             removed = connection.execute(
-                "DELETE FROM tasks WHERE id IN (%s)" % placeholders, ids
+                f"DELETE FROM tasks WHERE status IN ({marks})", _FINISHED_STATUSES,
             ).rowcount
         return max(_as_int(removed), 0)
+
+    def _imported_task_ids(self, last_task_id: int) -> list[int]:
+        with self._connect() as connection:
+            rows = connection.execute(
+                "SELECT t.id, t.task_key, m.source FROM tasks AS t"
+                " LEFT JOIN messages AS m ON m.msg_id = t.task_key"
+                " WHERE t.id <= ? AND (m.source IN (?, ?)"
+                " OR (m.msg_id IS NULL AND t.task_key GLOB 'onebot:*'))",
+                (last_task_id, QQ_HISTORY_SOURCE, QQ_HISTORY_PREVIEW_SOURCE),
+            ).fetchall()
+        ids = [row["id"] for row in rows if row["source"] in {QQ_HISTORY_SOURCE, QQ_HISTORY_PREVIEW_SOURCE}]
+        missing = {row["task_key"]: row["id"] for row in rows if row["source"] is None}
+        if not missing:
+            return ids
+
+        # SQLite 会定期清理原消息，旧待办仍可通过历史审计记录确认来源。
+        imported, other = set(), set()
+        try:
+            with self.messages_audit.open(encoding="utf-8") as audit:
+                for line in audit:
+                    try:
+                        record = json.loads(line)
+                    except ValueError:
+                        continue
+                    if not isinstance(record, dict):
+                        continue
+                    key = record.get("msg_id")
+                    if not isinstance(key, str) or key not in missing:
+                        continue
+                    if record.get("source") in {QQ_HISTORY_SOURCE, QQ_HISTORY_PREVIEW_SOURCE}:
+                        imported.add(key)
+                    else:
+                        other.add(key)
+        except FileNotFoundError:
+            return ids
+        ids.extend(missing[key] for key in imported - other)
+        return ids
+
+    def imported_task_preview(self) -> tuple[int, int]:
+        ids = self._imported_task_ids(2**63 - 1)
+        return len(ids), max(ids, default=0)
+
+    def clear_imported_tasks(self, last_task_id: int) -> int:
+        """删除确认时已存在的历史导入待办，保留原消息和删除记录。"""
+        ids = self._imported_task_ids(last_task_id)
+        removed = 0
+        with self._connect() as connection:
+            for start in range(0, len(ids), 500):
+                batch = ids[start:start + 500]
+                placeholders = ", ".join("?" for _ in batch)
+                connection.execute(
+                    "INSERT OR IGNORE INTO deleted_imported_tasks (task_key)"
+                    f" SELECT task_key FROM tasks WHERE id IN ({placeholders})", batch,
+                )
+                connection.execute(f"DELETE FROM task_events WHERE task_id IN ({placeholders})", batch)
+                connection.execute(f"UPDATE inbox_marks SET task_id = NULL WHERE task_id IN ({placeholders})", batch)
+                connection.execute(f"UPDATE tasks SET duplicate_of = 0 WHERE duplicate_of IN ({placeholders})", batch)
+                removed += connection.execute(f"DELETE FROM tasks WHERE id IN ({placeholders})", batch).rowcount
+        return removed
 
     # -------------------------------------------------------- 群名
 
@@ -1748,6 +2080,28 @@ class Store:
                 (str(key or ""), str(value)),
             )
 
+    @staticmethod
+    def timetable_task_inputs(
+        connection: sqlite3.Connection,
+    ) -> tuple[list[dict[str, Any]], dict[str, dt.datetime]]:
+        rows = connection.execute(
+            """SELECT t.id, t.task_key, t.status, t.summary, t.deadline, t.evidence,
+                      t.created_at, t.action, t.details, m.ts AS source_timestamp,
+                      COALESCE(NULLIF(m.source_text, ''), m.content) AS source_text
+               FROM tasks AS t LEFT JOIN messages AS m ON m.msg_id = t.task_key
+               WHERE t.status IN ('open', 'candidate')"""
+        )
+        tasks: list[dict[str, Any]] = []
+        timestamps: dict[str, dt.datetime] = {}
+        for row in rows:
+            task = dict(row)
+            task["details"] = _json_list(task["details"])
+            source_time = parse_iso(task.pop("source_timestamp"))
+            if source_time is not None:
+                timestamps[task["task_key"]] = source_time
+            tasks.append(task)
+        return tasks, timestamps
+
     def prune(self, *, retention_days: int | None = None) -> int:
         days = _as_int(retention_days) if retention_days else self.retention_days
         cutoff = iso(now_local() - dt.timedelta(days=days))
@@ -1776,7 +2130,8 @@ class Store:
             pending = connection.execute(
                 "SELECT COUNT(*) AS amount FROM messages AS m"
                 " LEFT JOIN processed AS p ON p.msg_id = m.msg_id"
-                " WHERE p.msg_id IS NULL"
+                " WHERE p.msg_id IS NULL AND m.source <> ?",
+                (QQ_HISTORY_PREVIEW_SOURCE,),
             ).fetchone()
             digests = connection.execute("SELECT COUNT(*) AS amount FROM digests").fetchone()
             sent = connection.execute(

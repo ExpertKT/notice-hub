@@ -5,6 +5,7 @@ from __future__ import annotations
 import datetime as dt
 from typing import Any, Iterable
 
+from noticehub.domain.calendar import CALENDAR_REMINDER_HOURS, legacy_calendar_sequence
 from noticehub.platform.timeutil import parse_iso
 
 
@@ -34,11 +35,6 @@ def _fold(line: str) -> list[str]:
 
 def _prop(name: str, value: Any, params: str = "") -> list[str]:
     return _fold(f"{name}{params}:{value}")
-
-
-# SEQUENCE 必须是 32 位有符号整数；以 2020-01-01T00:00:00Z 为基准压小，
-# 既保持单调递增，又不会在 2038 年溢出。
-_SEQUENCE_EPOCH = 1_577_836_800
 
 
 def _utc_stamp(value: dt.datetime) -> str:
@@ -71,6 +67,7 @@ def _to_cst_naive(value: dt.datetime, local_tz: dt.tzinfo | None = None) -> dt.d
 def render_calendar(tasks: Iterable[dict[str, Any]], *, now: dt.datetime | None = None) -> str:
     stamp = (now or dt.datetime.now()).replace(microsecond=0)
     stamp_utc = _utc_stamp(stamp)
+    current_time = _to_cst_naive(stamp)
     lines = ["BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//noticehub//Task Calendar//EN", "CALSCALE:GREGORIAN", "METHOD:PUBLISH"]
     lines += _prop("X-WR-CALNAME", _escape_text("群务台"))
     lines += _prop("X-WR-TIMEZONE", "Asia/Shanghai")
@@ -93,6 +90,9 @@ def render_calendar(tasks: Iterable[dict[str, Any]], *, now: dt.datetime | None 
         "END:VTIMEZONE",
     ]
     for task in tasks:
+        status = str(task.get("status") or "open")
+        if status == "candidate":
+            continue
         deadline_raw = str(task.get("deadline") or "").strip()
         deadline = parse_iso(deadline_raw)
         if deadline is None:
@@ -106,7 +106,6 @@ def render_calendar(tasks: Iterable[dict[str, Any]], *, now: dt.datetime | None 
         task_id = str(task.get("id") or task.get("task_key") or "task")
         summary = _escape_text(task.get("summary"))
         description = _escape_text(task.get("evidence") or task.get("action") or "")
-        status = str(task.get("status") or "open")
         # RFC 5545 3.8.8.5: VEVENT 的 STATUS 只允许 TENTATIVE / CONFIRMED / CANCELLED。
         # "COMPLETED" 是 VTODO 的取值，写进 VEVENT 属于越界，严格客户端可能整条忽略
         # 或直接报错，所以已完成的事项一律映射成 CONFIRMED（=「确定会发生/已发生」），
@@ -119,22 +118,30 @@ def render_calendar(tasks: Iterable[dict[str, Any]], *, now: dt.datetime | None 
         # 少了它们，iOS 会认为该事件从未变过，网页上改过的截止时间就同步不过去。
         updated = parse_iso(task.get("updated_at") or task.get("created_at") or "")
         if updated is not None:
-            modified_utc = updated.astimezone().astimezone(dt.timezone.utc)
-            lines += _prop("LAST-MODIFIED", modified_utc.strftime("%Y%m%dT%H%M%SZ"))
-            lines += _prop("SEQUENCE", int(modified_utc.timestamp()) - _SEQUENCE_EPOCH)
-        else:
-            lines += _prop("SEQUENCE", 0)
-        if len(deadline_raw) == 10 and deadline_raw[4] == "-" and deadline_raw[7] == "-":
+            lines += _prop("LAST-MODIFIED", _utc_stamp(updated))
+        sequence = task.get("calendar_sequence")
+        if sequence is None:
+            sequence = legacy_calendar_sequence(updated, int(task.get("calendar_reminder_revision") or 0))
+        lines += _prop("SEQUENCE", sequence)
+        all_day = len(deadline_raw) == 10 and deadline_raw[4] == "-" and deadline_raw[7] == "-"
+        timed_start = None if all_day else _to_cst_naive(deadline)
+        if timed_start is None:
             start = deadline.strftime("%Y%m%d")
             end = (deadline + dt.timedelta(days=1)).strftime("%Y%m%d")
             lines += _prop("DTSTART", start, ";VALUE=DATE")
             lines += _prop("DTEND", end, ";VALUE=DATE")
         else:
-            lines += _prop("DTSTART", _to_cst_naive(deadline).strftime("%Y%m%dT%H%M%S"), ";TZID=Asia/Shanghai")
+            lines += _prop("DTSTART", timed_start.strftime("%Y%m%dT%H%M%S"), ";TZID=Asia/Shanghai")
             lines += _prop("DURATION", "PT1H")
         lines += _prop("SUMMARY", summary)
         lines += _prop("DESCRIPTION", description)
         lines += _prop("STATUS", status_value)
+        if status == "open" and timed_start is not None and timed_start > current_time:
+            choice = str(task.get("calendar_reminder") or "default")
+            for hours in CALENDAR_REMINDER_HOURS.get(choice, CALENDAR_REMINDER_HOURS["default"]):
+                lines += ["BEGIN:VALARM", "ACTION:DISPLAY", f"TRIGGER:-PT{hours}H"]
+                lines += _prop("DESCRIPTION", f"距离截止还有 {hours} 小时 · {summary}")
+                lines.append("END:VALARM")
         lines.append("END:VEVENT")
     lines.append("END:VCALENDAR")
     return "\r\n".join(lines) + "\r\n"

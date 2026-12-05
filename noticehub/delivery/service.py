@@ -761,7 +761,8 @@ class DigestService:
         return bool(str(getattr(settings, "dashscope_api_key", "") or "").strip())
 
     def _events_for_text(
-        self, text: str, *, model_budget: float | None = None, model_available: bool | None = None
+        self, text: str, *, reference: dt.datetime | None = None,
+        model_budget: float | None = None, model_available: bool | None = None,
     ) -> list[dict[str, Any]]:
         """抽事件：先走规则（不联网）；规则没抽到、或者只抽到「有地点没时间」的 low 时，
         模型可用才问一次模型补时间。只算不写，条目由调用方合并。
@@ -770,7 +771,7 @@ class DigestService:
         请求，规则结果照用；剩余额度由调用方按 monotonic 截止时间重算，这里不算账。
         ``model_available`` 给并发路径用：池外先算一次，免得 worker 里各自读设置。
         """
-        events = extract_events(text, min_level="low")
+        events = extract_events(text, now=reference, min_level="low")
         # 规则只抽到「有地点没时间」的 low 时也别急着定稿：这种句子模型往往能补出
         # 「下周」「当天」这类时间，规则抢答会让待办少一个截止时间。
         place_only = bool(events) and all(
@@ -783,7 +784,7 @@ class DigestService:
                 model_available = self._events_model_available()
             if model_available:
                 modeled, error = extract_events_llm_status(
-                    text, self.settings, model_budget=model_budget
+                    text, self.settings, now=reference, model_budget=model_budget
                 )
                 # 模型答没答、答成什么样，记一处给页面看：合法空数组算「模型说没有事件」，
                 # 不记原因；只有真没答上来才留一条解释。
@@ -806,7 +807,7 @@ class DigestService:
             LOGGER.warning("事件失败原因写入失败", exc_info=True)
 
     def _prefetch_events(
-        self, items: Sequence[dict[str, Any]]
+        self, items: Sequence[dict[str, Any]], *, require_timestamp: bool = False
     ) -> dict[int, list[dict[str, Any]]]:
         """只把「拿事件」这一步并发跑完，结果挂到条目上并返回 ``{id(item): events}``。
 
@@ -827,10 +828,14 @@ class DigestService:
                 with tracing.span("events.prefetch.item"):
                     # 取文本也一并纳入兜底：任何一条取不到文本都不该拖垮整批回填。
                     try:
-                        text = str(getattr(item.get("message"), "text", "") or "")
-                        if not text.strip():
+                        message = item.get("message")
+                        text = str(getattr(message, "text", "") or "")
+                        reference = getattr(message, "timestamp", None)
+                        if not text.strip() or (require_timestamp and reference is None):
                             return []
-                        return self._events_for_text(text, model_available=model_available)
+                        return self._events_for_text(
+                            text, reference=reference, model_available=model_available
+                        )
                     except Exception:  # noqa: BLE001 - 单条失败只少这条的时间/地点，回填照走
                         LOGGER.warning("历史摘要取事件失败，本条按规则结果处理", exc_info=True)
                         return []
@@ -863,7 +868,9 @@ class DigestService:
             return ""
         events = item.get(PREFETCHED_EVENTS)
         if events is None:
-            events = self._events_for_text(text, model_budget=model_budget)
+            events = self._events_for_text(
+                text, reference=getattr(message, "timestamp", None), model_budget=model_budget
+            )
         return merge_extracted_event(
             item, events, not_before=not_before, confidence_rank=CONFIDENCE_RANK
         )

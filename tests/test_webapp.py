@@ -5714,6 +5714,25 @@ class TaskApiTest(unittest.TestCase):
         self.assertNotIn(done_id, remaining)
         self.assertIsNone(self.store.get_task(done_id))
 
+    def test_clear_imported_tasks_route_previews_and_requires_a_valid_confirmation(self) -> None:
+        path = "/api/tasks/clear-imported"
+        key = "onebot:g1:old"
+        self.store.insert_message(msg_id=key, group_id="g1", content="导入通知", source="onebot-catchup")
+        task_id = self.store.upsert_task(task_key=key, summary="导入通知", status="candidate")
+        self.assertEqual(401, self._raw_request(path, token="")[0])
+        self.assertEqual(401, self._raw_request(path, "POST", {"last_task_id": task_id}, token="")[0])
+
+        preview = self._get(path, token="secret")
+        self.assertEqual({"ok": True, "count": 1, "last_task_id": task_id}, preview)
+        for value in (None, False, "1", -1, 2**63):
+            with self.subTest(value=value):
+                self.assertEqual(400, self._raw_request(path, "POST", {"last_task_id": value})[0])
+        self.assertIsNotNone(self.store.get_task(task_id))
+
+        self.assertEqual({"ok": True, "removed": 1}, self._post(path, {"last_task_id": task_id}))
+        self.assertEqual({"ok": True, "count": 0, "last_task_id": 0}, self._get(path, token="secret"))
+        self.assertIsNone(self.store.get_task(task_id))
+
     def test_delete_action_removes_finished_task_but_not_open_one(self) -> None:
         done_id = self.store.upsert_task(task_key="api-delete-done", summary="已完成")
         self.store.apply_task_action(done_id, "done")
@@ -5902,14 +5921,54 @@ class TaskApiTest(unittest.TestCase):
         self.assertEqual(sum(line == b"BEGIN:VEVENT" for line in raw.splitlines()), info["events"])
         self.assertEqual(headers.get("Access-Control-Allow-Origin"), "*")
 
+    def test_individual_calendar_reminders_update_same_event(self) -> None:
+        deadline = dt.datetime.now() + dt.timedelta(days=3)
+        task_id = self.store.upsert_task(
+            task_key="calendar-reminder-options", summary="交实验报告",
+            deadline=deadline.isoformat(timespec="seconds"),
+        )
+        route = "/api/tasks/calendar-reminder"
+
+        def event() -> str:
+            status, _, raw = self._raw_request("/calendar.ics?token=secret")
+            self.assertEqual(status, 200)
+            uid = f"UID:task-{task_id}@qq-live-digest\r\n"
+            return raw.decode("utf-8").split(uid, 1)[1].split("END:VEVENT", 1)[0]
+
+        def set_reminder(reminder: str) -> int:
+            status, _, _ = self._raw_request(
+                route, method="POST", payload={"task_id": str(task_id), "reminder": reminder},
+            )
+            return status
+
+        original = event()
+        self.assertIn("TRIGGER:-PT24H", original)
+        self.assertEqual(set_reminder("day_and_two_hours"), 200)
+        double = event()
+        self.assertIn("TRIGGER:-PT24H\r\n", double)
+        self.assertIn("TRIGGER:-PT2H\r\n", double)
+        self.assertEqual(double.count("BEGIN:VALARM"), 2)
+        self.assertGreater(int(re.search(r"SEQUENCE:(\d+)", double)[1]),
+                           int(re.search(r"SEQUENCE:(\d+)", original)[1]))
+        self.assertEqual(set_reminder("invalid"), 400)
+        self.assertEqual(self.store.get_task(task_id)["calendar_reminder"], "day_and_two_hours")
+        self.assertEqual(set_reminder("off"), 200)
+        self.assertNotIn("BEGIN:VALARM", event())
+
     def test_calendar_ics_requires_token_and_accepts_query_token(self) -> None:
         """手机日历订阅 URL 无法带自定义 header：token 必须能走 ?token=，没有就 401。"""
+        deadline = dt.datetime.now() + dt.timedelta(days=2)
+        self.store.upsert_task(
+            task_key="future-calendar-alarm", summary="提交实验报告",
+            deadline=deadline.isoformat(timespec="seconds"),
+        )
         status, headers, raw = self._raw_request("/calendar.ics", token="")
         self.assertEqual(status, 401)
         self.assertNotIn(b"BEGIN:VCALENDAR", raw)
         status, headers, raw = self._raw_request("/calendar.ics?token=secret")
         self.assertEqual(status, 200)
         self.assertEqual(headers.get("Content-Type", "").split(";")[0], "text/calendar")
+        self.assertIn(b"BEGIN:VALARM\r\nACTION:DISPLAY\r\nTRIGGER:-PT24H\r\n", raw)
 
     def test_tailscale_calendar_url_recognises_whole_site_funnel_route(self) -> None:
         """S2：Funnel 开的是整站 "/"，/calendar.ics 已公网可达，别再要求专门的 .ics 规则。"""

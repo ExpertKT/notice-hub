@@ -31,6 +31,7 @@ GET_ROUTES: dict[str, tuple[str, bool]] = {
     '/api/hosting/status': ('_route_get_api_hosting_status', False),  # GET
     '/api/inbox': ('_route_get_api_inbox', False),  # GET
     '/api/inbox/classify/status': ('_route_get_api_inbox_classify_status', False),  # GET
+    '/api/history/preview': ('_route_get_api_history_preview', False),  # GET
     '/api/inbox/image': ('_route_get_api_inbox_image', False),  # GET
     '/api/insights': ('_route_get_api_insights', False),  # GET
     '/api/lab/rules': ('_route_get_api_lab_rules', False),  # GET
@@ -59,6 +60,10 @@ GET_ROUTES: dict[str, tuple[str, bool]] = {
     '/api/sync/qr.png': ('_route_get_api_sync_qr_png', False),  # GET
     '/api/sync/test': ('_route_get_api_sync_test', False),  # GET
     '/api/tasks': ('_route_get_api_tasks', False),  # GET
+    '/api/tasks/calendar': ('_route_get_api_tasks_calendar', False),  # GET
+    '/api/tasks/changes': ('_route_get_api_task_changes', False),  # GET
+    '/api/tasks/clear-imported': ('_route_get_api_tasks_clear_imported', False),  # GET
+    '/api/timetable': ('_route_get_api_timetable', False),  # GET
     '/api/tunnel/status': ('_route_get_api_tunnel_status', False),  # GET
     '/api/update': ('_route_get_api_update', False),  # GET
     '/api/wechat/groups': ('_route_get_api_wechat_groups', False),  # GET
@@ -82,6 +87,7 @@ POST_ROUTES: dict[str, tuple[str, bool]] = {
     '/api/firewall/allow': ('_route_post_api_firewall_allow', False),  # POST
     '/api/history/fetch': ('_route_post_api_history_fetch', False),  # POST
     '/api/history/fetch/cancel': ('_route_post_api_history_fetch_cancel', False),  # POST
+    '/api/history/preview/import': ('_route_post_api_history_preview_import', False),  # POST
     '/api/hosting/start': ('_route_post_api_hosting_start', False),  # POST
     '/api/hosting/stop': ('_route_post_api_hosting_start', False),  # POST
     '/api/inbox/classify': ('_route_post_api_inbox_classify', False),  # POST
@@ -108,10 +114,14 @@ POST_ROUTES: dict[str, tuple[str, bool]] = {
     '/api/settings/test-llm': ('_route_post_api_settings_test_llm', False),  # POST
     '/api/settings/test-push': ('_route_post_api_settings_test_push', False),  # POST
     '/api/subscriptions': ('_route_post_api_subscriptions', False),  # POST
+    '/api/tasks/calendar-reminder': ('_route_post_api_tasks_calendar_reminder', False),  # POST
+    '/api/tasks/changes': ('_route_post_api_task_changes', False),  # POST
     '/api/tasks/create': ('_route_post_api_tasks_create', False),  # POST
     '/api/tasks/clear-finished': ('_route_post_api_tasks_clear_finished', False),  # POST
+    '/api/tasks/clear-imported': ('_route_post_api_tasks_clear_imported', False),  # POST
     '/api/tasks/pin': ('_route_post_api_tasks_pin', False),  # POST
     '/api/tasks/urgent': ('_route_post_api_tasks_urgent', False),  # POST
+    '/api/timetable': ('_route_post_api_timetable', False),  # POST
     '/api/tunnel/start': ('_route_post_api_tunnel_start', False),  # POST
     '/api/tunnel/stop': ('_route_post_api_tunnel_stop', False),  # POST
     '/api/update/apply': ('_route_post_api_update_apply', False),  # POST

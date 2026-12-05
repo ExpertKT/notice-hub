@@ -7,7 +7,7 @@ import logging
 from typing import Any, Callable
 
 from noticehub.adapters.qq.onebot import flatten_message, onebot_record
-from noticehub.domain.message import MessageEvent
+from noticehub.domain.message import MessageEvent, QQ_HISTORY_PREVIEW_SOURCE, QQ_HISTORY_SOURCE
 from noticehub.domain.time import iso, parse_iso
 from noticehub.infrastructure.clock import SystemClock
 
@@ -67,7 +67,7 @@ def history_to_record(
     event = MessageEvent(
         msg_id=f"onebot:{group_id}:{message_id}",
         group_id=group_id,
-        source="onebot-catchup",
+        source=QQ_HISTORY_SOURCE,
         content=content,
         ts=stamp,
         received_at=iso(received_at or message.get("time") or _now()),
@@ -254,9 +254,11 @@ def backfill_range(
     client: Any = None,
     progress: Callable[..., Any] | None = None,
     cancel: Callable[[], bool] | None = None,
+    preview: bool = False,
 ) -> dict[str, Any]:
     selected = [str(item) for item in (settings.group_whitelist if groups is None else groups) if str(item or "").strip()]
     start, end = parse_iso(since), parse_iso(until)
+    fetched_at = _now() if preview else None
     api = _napcat(settings, client)
     total_inserted = total_scanned = 0
     details: list[dict[str, Any]] = []
@@ -297,7 +299,11 @@ def backfill_range(
                     stamp = parse_iso(message.get("time"))
                     if stamp is None or (start and stamp < start) or (end and stamp > end):
                         continue
-                    record = history_to_record(message, settings, received_at=stamp, allowed_groups={group_id})
+                    record = history_to_record(
+                        message, settings, received_at=fetched_at or stamp, allowed_groups={group_id}
+                    )
+                    if record and preview:
+                        record["source"] = QQ_HISTORY_PREVIEW_SOURCE
                     if record and _insert_history_record(store, record):
                         total_inserted += 1
                         detail["inserted"] += 1

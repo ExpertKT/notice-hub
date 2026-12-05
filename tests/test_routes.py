@@ -32,6 +32,7 @@ BASELINE_GET = (
     '/api/health',
     '/api/history/fetch/status',
     '/api/history/floor',
+    '/api/history/preview',
     '/api/hosting/status',
     '/api/inbox',
     '/api/inbox/classify/status',
@@ -63,6 +64,10 @@ BASELINE_GET = (
     '/api/sync/qr.png',
     '/api/sync/test',
     '/api/tasks',
+    '/api/tasks/calendar',
+    '/api/tasks/changes',
+    '/api/tasks/clear-imported',
+    '/api/timetable',
     '/api/tunnel/status',
     '/api/update',
     '/api/wechat/groups',
@@ -86,6 +91,7 @@ BASELINE_POST = (
     '/api/firewall/allow',
     '/api/history/fetch',
     '/api/history/fetch/cancel',
+    '/api/history/preview/import',
     '/api/hosting/start',
     '/api/hosting/stop',
     '/api/inbox/classify',
@@ -113,10 +119,14 @@ BASELINE_POST = (
     '/api/settings/test-push',
     '/api/subscriptions',
     '/api/tasks/<id>',
+    '/api/tasks/calendar-reminder',
+    '/api/tasks/changes',
     '/api/tasks/clear-finished',
+    '/api/tasks/clear-imported',
     '/api/tasks/create',
     '/api/tasks/pin',
     '/api/tasks/urgent',
+    '/api/timetable',
     '/api/tunnel/start',
     '/api/tunnel/stop',
     '/api/update/apply',
@@ -196,12 +206,12 @@ class RoutesTableTests(unittest.TestCase):
         self.assertEqual(_labels("GET") - set(BASELINE_GET), set())
 
     def test_counts(self) -> None:
-        self.assertEqual(len(routes.GET_ROUTES), 62)
-        self.assertEqual(len(routes.POST_ROUTES), 42)  # + /api/tunnel/stop、/api/update/rollback
+        self.assertEqual(len(routes.GET_ROUTES), 67)
+        self.assertEqual(len(routes.POST_ROUTES), 47)
         self.assertEqual(len(routes.GET_PATTERN_ROUTES), 1)   # /js/*
         self.assertEqual(len(routes.POST_PATTERN_ROUTES), 1)  # /api/tasks/<id>
-        self.assertEqual(len(_labels("GET")), 63)  # 62 + /js/* 前缀
-        self.assertEqual(len(_labels("POST")), 43)  # 42 + /api/tasks/<id>，另含基线漏登的 wechat/scan
+        self.assertEqual(len(_labels("GET")), 68)  # 含 /js/* 前缀
+        self.assertEqual(len(_labels("POST")), 48)  # 含 /api/tasks/<id> 前缀
 
     def test_every_registered_handler_exists(self) -> None:
         handlers = {name for name, _ in routes.GET_ROUTES.values()} | {
@@ -212,7 +222,7 @@ class RoutesTableTests(unittest.TestCase):
             *((p, h, pub, lab) for p, h, pub, lab in routes.POST_PATTERN_ROUTES),
         ):
             handlers.add(handler)
-        self.assertEqual(len(handlers), 100, "98 个普通 handler + 2 个前缀 handler")
+        self.assertEqual(len(handlers), 110, "108 个普通 handler + 2 个前缀 handler")
         for name in handlers:
             _handler_node(name)
 
