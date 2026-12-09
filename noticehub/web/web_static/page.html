@@ -64,9 +64,8 @@
   --space-5:calc(20px * var(--ui-scale));--space-6:calc(24px * var(--ui-scale));
   --space-8:calc(32px * var(--ui-scale));--space-10:calc(40px * var(--ui-scale));
   --space-12:calc(48px * var(--ui-scale));
-  /* 圆角：只有 6 / 10 / 14 / 999（+ 正圆）。原型 --r-xl:20px 定义了却没用，这里不加。
-     4px 只留给 16px 见方的复选框（--r-1），不参与卡片/控件分档。 */
-  --r-1:4px;--r-2:6px;--r-3:10px;--r-5:14px;--r-full:999px;--r-circle:50%;
+  /* 圆角尺寸统一为 10px；圆形标记保持正圆，直角声明保留 0。 */
+  --r-1:10px;--r-2:10px;--r-3:10px;--r-5:10px;--r-full:10px;--r-circle:50%;
   /* 层级 */
   --z-sticky:900;--z-panel:1180;--z-overlay:1300;--z-grain:60;
   /* 动效 */
@@ -844,7 +843,8 @@ input[type=checkbox]:disabled{opacity:.42;cursor:not-allowed}
 .inbox-meta time{font-variant-numeric:tabular-nums}
 .inbox-content{margin-top:var(--space-1)}
 .inbox-reason{margin:var(--space-1) 0 0;color:var(--faint);font-size:var(--fs-2)}
-.inbox-content>p{margin:var(--space-2) 0 0;color:var(--dim);font-size:var(--fs-3)}
+.inbox-content>p,.inbox-trace{margin:var(--space-2) 0 0;color:var(--dim);font-size:var(--fs-3)}
+.inbox-trace ol{margin:0;padding-inline-start:var(--space-4);overflow-wrap:anywhere}
 .inbox-empty,.inbox-error{margin:var(--space-3) 0;color:var(--faint);font-size:var(--fs-3)}
 .inbox-pagination{display:flex;justify-content:center;gap:var(--space-2);margin:var(--space-6) 0 0}
 .inbox-attachment-image{display:block;max-width:min(100%,640px);max-height:420px;margin:var(--space-2) 0 0;object-fit:contain;border-radius:var(--r-2)}
@@ -1210,6 +1210,12 @@ dialog.agent-help-dialog::backdrop{background:rgba(10,20,18,.55)}
 .setup-checkup-headline{color:var(--dim)}
 .setup-checkup-hint{color:var(--faint);font-size:var(--fs-2);white-space:pre-wrap;user-select:text}
 .setup-checkup-error{color:var(--bad);font-size:var(--fs-2)}
+.run-metrics{min-width:0;overflow-wrap:anywhere;margin-bottom:var(--space-3)}
+.run-metrics h3{color:var(--ink);font-size:var(--fs-4);margin:0 0 var(--space-2)}
+.run-metrics p{margin:var(--space-2) 0}
+.run-metrics strong{color:var(--ink)}
+.run-metrics ul{margin:var(--space-2) 0 0;padding-inline-start:var(--space-4)}
+.run-metrics li+li{margin-top:var(--space-1)}
 .announcement-banner{
   display:flex;align-items:center;gap:var(--space-3);padding:var(--space-3) var(--space-4);
   border:1px solid var(--line);border-radius:var(--r-2);background:var(--paper-raise);font-size:var(--fs-3);
@@ -4495,6 +4501,42 @@ function probeHistoryFloor() {
   next(0);
 }
 
+function buildInboxTrace(details, msgId) {
+  var trace = el('div', 'inbox-trace');
+  trace.setAttribute('aria-live', 'polite');
+  var steps = {
+    noise_filter: '入站过滤', hash_dedupe: '正文去重', history_dedupe: '历史去重',
+    extract: '要素抽取', candidate: '通知判定', promote: '转为待办'
+  };
+  var outcomes = {pass: '通过', reject: '拦截', pending: '待确认'};
+  function loadTrace() {
+    if (!details.open) return;
+    details.removeEventListener('toggle', loadTrace);
+    trace.textContent = '正在读取步骤记录…';
+    var query = new URLSearchParams({msg_id: String(msgId)});
+    api('/api/inbox/trace?' + query.toString()).then(function (result) {
+      if (!result || result.ok !== true || !Array.isArray(result.steps)) throw new Error('步骤记录无效');
+      if (!result.steps.length) {
+        trace.textContent = '暂无步骤记录';
+        return;
+      }
+      var list = el('ol');
+      result.steps.forEach(function (item) {
+        if (!item || !Object.hasOwn(steps, item.step) || !Object.hasOwn(outcomes, item.outcome)) {
+          throw new Error('步骤记录无效');
+        }
+        var reason = typeof item.reason === 'string' && item.reason ? ' · ' + item.reason : '';
+        list.appendChild(el('li', '', steps[item.step] + '：' + outcomes[item.outcome] + reason));
+      });
+      trace.replaceChildren(list);
+    }).catch(function () {
+      trace.textContent = '步骤记录暂不可用';
+    });
+  }
+  details.addEventListener('toggle', loadTrace);
+  return trace;
+}
+
 function renderInboxItem(item) {
   // 结构按原型 .inbox-row：左边「标题 + 元信息行」，右边一组动作靠右。
   var row = el('li', 'inbox-item');
@@ -4514,6 +4556,7 @@ function renderInboxItem(item) {
   details.appendChild(el('summary', '', '查看消息正文与判定依据'));
   details.appendChild(el('p', 'inbox-reason', '判定理由：' + String(item.reason || '未提供')));
   details.appendChild(el('p', 'inbox-reason', '来源：' + (methods[item.method] || '来源未提供')));
+  details.appendChild(buildInboxTrace(details, item.msg_id));
   details.appendChild(el('p', '', content));
   main.appendChild(details);
   // 缩略图挂在卡片上、不进上面那个默认收起的折叠块：不展开也要看得见图。
@@ -5453,24 +5496,81 @@ function renderStep2(){
     st.textContent=parts.length?parts.join(''):'都配置好了。';
   }).catch(function(e){st.textContent='检查失败：'+e.message;});
 }
-// 体检详情弹窗：列表复用 renderCheckupRow（行内「去配置 / 帮我连上 / 看怎么弄」都保留）。
+function buildRunMetrics(){
+  var section=el('section','run-metrics');
+  section.appendChild(el('h3','','运行指标'));
+  var result=el('div','','正在读取运行指标…');
+  result.setAttribute('aria-live','polite');
+  section.appendChild(result);
+  api('/api/config/audit',{cache:'no-store'}).then(function(reply){
+    if(!reply||reply.ok!==true)throw Error('指标读取失败');
+    result.textContent='';
+    var metrics=reply.pipeline_metrics;
+    if(!metrics||metrics.available===false){
+      result.appendChild(el('p','','指标读取失败，稍后重试'));
+    }else{
+      [
+        ['gate_filter_rate','闸门过滤率',100,'%'],
+        ['promotion_rate','晋级率',100,'%'],
+        ['model_calls_per_thousand','每千条模型调用数',1,' 次']
+      ].forEach(function(field){
+        var metric=metrics[field[0]]||{};
+        var value=Number.isFinite(metric.value)
+          ? (metric.value*field[2]).toFixed(2)+field[3]
+          : (typeof metric.reason==='string'&&metric.reason||'暂无指标数据');
+        var row=el('p');
+        row.appendChild(el('strong','',field[1]+'：'));
+        row.appendChild(document.createTextNode(value));
+        result.appendChild(row);
+      });
+    }
+    result.appendChild(el('h3','','判定记录'));
+    var summary=reply.decision_trace_summary;
+    if(!summary||summary.available!==true){
+      result.appendChild(el('p','','还没有判定记录，收件箱处理过消息后会出现在这里。'));
+    }else if(summary.count===0){
+      result.appendChild(el('p','','暂无判定记录'));
+    }else if(Number.isInteger(summary.count)&&summary.count>0){
+      result.appendChild(el('p','','已有 '+summary.count+' 条消息记录了判定步骤'));
+      var recent=el('ul');
+      if(Array.isArray(summary.recent))summary.recent.forEach(function(item){
+        if(!item||typeof item.msg_id!=='string'||!Number.isInteger(item.steps))return;
+        var recordedAt=Number.isFinite(item.last_at)?fmt(item.last_at*1000):'时间未知';
+        recent.appendChild(el('li','',item.msg_id+' · '+item.steps+' 步 · '+recordedAt));
+      });
+      result.appendChild(recent);
+    }else{
+      result.appendChild(el('p','','判定记录暂不可用'));
+    }
+  }).catch(function(){result.textContent='指标读取失败，稍后重试';});
+  return section;
+}
+// 体检详情弹窗：保留未配置平台的动作，运行指标每次打开时重新读取。
 function openCheckupModal(){
+  var body=el('div');
+  body.appendChild(buildRunMetrics());
   var list=document.createElement('ul');
   list.className='setup-checkup';
   list.setAttribute('aria-label','配置体检');
+  body.appendChild(list);
   checkup=list;
   renderCheckup(setupRows);
   NHNotify.openModal({
-    title:'还有 '+setupRows.length+' 项没配好',
-    bodyNode:list,
-    actions:[
-      // 原来点横幅会就地展开列表、点「稍后配置」后再点横幅回到向导；横幅没了，两个入口都放进弹窗。
+    title:setupRows.length?'还有 '+setupRows.length+' 项没配好':'配置体检',
+    bodyNode:body,
+    actions:setupRows.length?[
       {label:'继续配置',primary:true,onClick:function(){openWizard(1);}},
       {label:'去设置里配',onClick:function(){var tab=document.getElementById('tab-settings-button');if(tab)tab.click();}},
       {label:'先不管'}
-    ]
+    ]:[{label:'关闭'}]
   });
 }
+// 提醒会在所有平台配好后消失，服务自检里的入口始终可用。
+var auditButton=el('button','btn','配置体检');
+auditButton.type='button';
+auditButton.id='rail-config-audit';
+auditButton.addEventListener('click',openCheckupModal);
+document.getElementById('rail-recheck').after(auditButton);
 // 名字沿用 refreshBanner：向导关闭、体检动作成功后都会调它，调用点不必改。
 function refreshBanner(){
   if(!window.NHNotify)return;

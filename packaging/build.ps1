@@ -54,7 +54,7 @@ foreach ($file in $wikiFiles) {
     Copy-Item -LiteralPath $file.FullName -Destination $dest -Force
 }
 $copiedCount = @(Get-ChildItem -Path $wikiDest -Recurse -File -Filter '*.md').Count
-if ($copiedCount -ne $wikiFiles.Count) { throw "文档复制不完整：源 $($wikiFiles.Count) 份，目标 $copiedCount 份" }
+if ($copiedCount -ne $wikiFiles.Count) { throw "Doc copy incomplete: source $($wikiFiles.Count) files, target $copiedCount files" }
 # Tray/icon assets: the launcher reads <exe dir>\assets\icon-256.png and only falls back to drawing.
 $assetsRoot = Join-Path $appRoot 'assets'
 New-Item -ItemType Directory -Path (Join-Path $appRoot 'assets') -Force | Out-Null
@@ -76,12 +76,14 @@ foreach ($item in @('watchdog-task.ps1', 'run-hidden.vbs', 'cleanup-install.ps1'
 }
 # LICENSE must ship with every distribution (PolyForm requires the notice).
 # C-05: this used to `if (Test-Path) { Copy }`, so a missing file was silently
-# skipped and the build still "succeeded" -- a fresh clone would ship a zip with
+# skipped and the build still 'succeeded' -- a fresh clone would ship a zip with
 # no license at all. Fail loudly instead.
-foreach ($item in @('LICENSE')) {
+foreach ($item in @('LICENSE', 'NOTICE', 'LICENSE-UPSTREAM', 'LICENSE-NAPCAT')) {
     $source = Join-Path $root $item
     if (-not (Test-Path -LiteralPath $source)) {
-        throw ("Missing license file: {0}. It must ship with every build (PolyForm requires" -f $source) + " the notice). If it is missing from git, `git add` it before building."
+        $msg = "Missing license file: {0}. It must ship with every build (PolyForm requires the notice)." -f $source
+        $msg += " If it is missing from git, git add it before building."
+        throw $msg
     }
     Copy-Item -LiteralPath $source -Destination (Join-Path $appRoot $item) -Force
 }

@@ -9,7 +9,7 @@
 
 from __future__ import annotations
 
-APP_VERSION = "1.1.0"
+APP_VERSION = "1.2.0"
 # "stable" | "beta"：决定检查 /releases/latest 还是 /releases 列表。
 # 1.1.0 起转正式版，默认走 stable：正式版用户只看到正式发布，测试版要自己切通道。
 APP_CHANNEL = "stable"

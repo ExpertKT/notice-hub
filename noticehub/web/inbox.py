@@ -5,6 +5,7 @@ import logging
 from types import SimpleNamespace
 from typing import Any
 from noticehub.ingest.attachments import chat_completion
+from noticehub.application.decision_trace import record_step
 from noticehub.platform.llm_json import parse_json
 from noticehub.ingest.summarizer import is_notice_item, is_quiet_group_item
 from noticehub.qq.group_suggest import _local_model
@@ -45,6 +46,7 @@ _VERDICT_LLM_SCHEMA = {
 def _call(client, settings, rows):
     prompt = "将消息分类为 notice/suspect/noise，返回 JSON 数组，每项含 msg_id,verdict,reason。\n" + json.dumps([{"msg_id":r["msg_id"],"content":r["content"]} for r in rows], ensure_ascii=False)
     if client: return client(prompt)
+    msg_ids = [str(row["msg_id"] or "") for row in rows]
     backend = str(getattr(settings, "llm_backend", "auto") or "auto").strip().lower()
     if backend not in {"auto", "ollama", "openai", "codebuddy"}:
         raise RuntimeError(f"不支持的 LLM backend: {backend}")
@@ -54,14 +56,15 @@ def _call(client, settings, rows):
         backend == "auto" and bool(getattr(settings, "llm_enabled", False))
     )
     if try_codebuddy:
-        import qq_digest
-        schema = getattr(qq_digest, "_CODEBUDDY_SCHEMA", '{"type":"array"}')
+        from noticehub.ingest import codebuddy_cli
+        schema = getattr(codebuddy_cli, "_CODEBUDDY_SCHEMA", '{"type":"array"}')
         try:
-            data = qq_digest.run_codebuddy(
+            data = codebuddy_cli.run_codebuddy(
                 prompt,
                 schema,
                 cli=str(getattr(settings, "codebuddy_cli", "") or ""),
                 timeout=int(getattr(settings, "llm_timeout", 120) or 120),
+                msg_ids=msg_ids,
             )
         except RuntimeError:
             if backend == "codebuddy":
@@ -82,6 +85,7 @@ def _call(client, settings, rows):
             max_tokens=max(900, len(rows) * 140),
             thinking_fallback=True,
             response_format=_VERDICT_LLM_SCHEMA,
+            msg_ids=msg_ids,
         )
     except Exception as exc:  # 调用方只看异常文本与状态，统一成 RuntimeError
         raise RuntimeError(str(exc)) from exc
@@ -166,7 +170,9 @@ def _classify_batches(settings, rows, *, store=None, client=None, progress=None,
         if use_llm and not llm_down:
             for _ in range(2):
                 if cancel and cancel(): return _cancelled()
-                try: parsed=parse_json(_call(client,settings,batch), expect="array"); break
+                try:
+                    parsed = parse_json(_call(client, settings, batch), expect="array")
+                    break
                 except Exception as exc:
                     LOGGER.warning("LLM 判定第 %d 批失败，本批回退关键词判定：%s", start//20+1, exc)
                     if not llm_error: llm_error = str(exc) or exc.__class__.__name__
@@ -202,7 +208,9 @@ def _classify_batches(settings, rows, *, store=None, client=None, progress=None,
                 results.append((str(row["msg_id"]), verdict, reason))
         for msg_id, verdict, reason in results:
             if verdict not in counts: verdict="suspect"
-            if store is not None: store.save_mark(msg_id,verdict,reason,methods[-1])
+            if store is not None:
+                store.save_mark(msg_id,verdict,reason,methods[-1])
+                record_step(store, msg_id, "candidate", {"notice": "pass", "suspect": "pending", "noise": "reject"}[verdict], {"notice": "已有通知判定命中", "suspect": "疑似通知，需人工确认", "noise": "安静群或短闲聊"}[verdict])
             marks.append((msg_id,verdict,reason,methods[-1])); counts[verdict]+=1
         if progress: progress(len(batch),len(rows))
     return {"ok":True,"classified":sum(counts.values()),"counts":counts,"method":_method(),"error":"","llm_error":llm_error,"marks":marks}
@@ -218,4 +226,5 @@ def promote(settings, store, msg_id, *, title=None, due=None):
     # 先被自动建任务、再 promote 会生成第二条任务。
     task_id=store.upsert_task(task_key=str(msg_id),summary=title or row["content"],deadline=due or "",groups=[row["group_name"]],sender=row["sender_name"],evidence=row["content"],source="inbox")
     store.save_mark(msg_id,row["verdict"],row["reason"],row["method"],task_id)
+    if task_id: record_step(store, msg_id, "promote", "pass", "")
     return {"ok":bool(task_id),"task_id":task_id,"error":"" if task_id else "任务创建失败"}

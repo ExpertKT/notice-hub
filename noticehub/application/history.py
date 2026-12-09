@@ -9,6 +9,7 @@ from typing import Any, Callable
 from noticehub.adapters.qq.onebot import flatten_message, onebot_record
 from noticehub.domain.message import MessageEvent
 from noticehub.domain.time import iso, parse_iso
+from noticehub.application.ingest import is_ingest_noise
 from noticehub.infrastructure.clock import SystemClock
 
 LOGGER = logging.getLogger("noticehub.ingest.catchup")
@@ -53,7 +54,7 @@ def history_to_record(
     content = flatten_message(message.get("message"))
     if not content:
         content = flatten_message(message.get("raw_message"))
-    if not content:
+    if not content or is_ingest_noise(content):
         return None
 
     message_id = str(message.get("message_id") or message.get("real_id") or "")

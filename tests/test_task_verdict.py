@@ -107,6 +107,13 @@ class Fw02TaskVerdictTests(unittest.TestCase):
         self.assertEqual(miss["action"], "new")
         self.assertIsNone(miss["target"])
 
+    def test_match_boundaries(self):
+        self.assertTrue(tv._similar_text(" A\u200d_\u00a0B! ", "a b"))
+        self.assertFalse(tv._similar_text("！", ""))
+        self.assertFalse(tv._similar_text("abcdefghijk", "abcdefghijl", 0.5))
+        self.assertTrue(tv._similar_text("abcdefghijklmn", "abcdefghijklmnuvwxyz", 1.0))
+        self.assertFalse(tv._similar_text("abcdefghijklm", "abcdefghijklmnopqrst", 1.0))
+
     # ---- model_available / decide_verdict 降级边 ----
 
     def test_model_disabled_skips_layer_entirely(self):
@@ -136,6 +143,39 @@ class Fw02TaskVerdictTests(unittest.TestCase):
         self.assertEqual(verdict["action"], "new")
         self.assertEqual(verdict["reason"], "budget exhausted")
 
+    def test_expired_deadline_skips_retrieval_and_model_with_error(self):
+        tid = self.store.upsert_task(task_key="k1", summary="周五下午三点在体育馆北门集合体测")
+        with mock.patch.object(self.store, "list_open_tasks", side_effect=AssertionError("must not retrieve")), mock.patch.object(tv, "chat_completion_lc") as chat, mock.patch.object(tv.time, "monotonic", return_value=10.0):
+            verdict = tv.decide_verdict(
+                self.settings, self.store,
+                {"summary": "周五下午三点在体育馆北门集合体测"},
+                model_budget=20.0, deadline=9.0, now=NOW,
+            )
+        chat.assert_not_called()
+        self.assertEqual(verdict["action"], "new")
+        self.assertIn("budget exhausted", verdict["error"])
+        self.assertGreater(tid, 0)
+
+    def test_slow_retrieval_exhausts_deadline_and_degrades_with_error(self):
+        tid = self.store.upsert_task(task_key="k1", summary="周五下午三点在体育馆北门集合体测")
+        original = self.store.list_open_tasks
+        clock = [10.0]
+        def slow_list(**kwargs):
+            rows = original(**kwargs)
+            clock[0] = 12.0
+            return rows
+        with mock.patch.object(self.store, "list_open_tasks", side_effect=slow_list) as retrieve, mock.patch.object(tv.time, "monotonic", side_effect=lambda: clock[0]), mock.patch.object(tv, "chat_completion_lc") as chat, mock.patch.object(tv, "_graph") as graph:
+            verdict = tv.decide_verdict(
+                self.settings, self.store,
+                {"summary": "周五下午三点体育馆北门集合参加体测"},
+                model_budget=20.0, deadline=11.0, now=NOW,
+            )
+        retrieve.assert_called_once_with(limit=800)
+        chat.assert_not_called()
+        graph.assert_not_called()
+        self.assertEqual((verdict["action"], verdict["target"]), ("merge", tid))
+        self.assertEqual(verdict["error"], "budget exhausted after retrieve")
+
     def test_empty_prior_returns_new_without_model(self):
         with mock.patch.object(tv, "chat_completion_lc") as chat:
             verdict = tv.decide_verdict(self.settings, self.store, {"summary": "领文化衫"}, model_budget=20.0, now=NOW)
@@ -163,6 +203,51 @@ class Fw02TaskVerdictTests(unittest.TestCase):
             )
         self.assertEqual(verdict["action"], "new")
         self.assertTrue(verdict["reason"].startswith("degraded:"))
+
+    def test_deadline_retry_calls_again_then_stops_at_retry_limit(self):
+        client = mock.Mock()
+        client.invoke.side_effect = [LLMRequestError("temporary", status=0), SimpleNamespace(content="ok")]
+        settings = settings_for(llm_max_retries=1, llm_retry_backoff=0)
+        fake_modules = {
+            "langchain_openai": SimpleNamespace(ChatOpenAI=mock.Mock(return_value=client)),
+            "httpx": SimpleNamespace(HTTPError=type("HTTPError", (Exception,), {})),
+            "openai": SimpleNamespace(APIStatusError=type("APIStatusError", (Exception,), {}), APIConnectionError=type("APIConnectionError", (Exception,), {}), APITimeoutError=type("APITimeoutError", (Exception,), {})),
+        }
+        with mock.patch.dict(sys.modules, fake_modules), mock.patch.object(tv.time, "monotonic", return_value=10.0), mock.patch.object(tv.time, "sleep") as sleep:
+            result = tv.chat_completion_lc(settings, [], response_format=tv._VERDICT_SCHEMA, deadline=100.0)
+        self.assertEqual(result, "ok")
+        self.assertEqual(client.invoke.call_count, 2)
+        sleep.assert_not_called()
+
+    def test_retry_limit_stops_after_retries_plus_one_requests(self):
+        client = mock.Mock()
+        client.invoke.side_effect = LLMRequestError("temporary", status=0)
+        settings = settings_for(llm_max_retries=1, llm_retry_backoff=0)
+        fake_modules = {
+            "langchain_openai": SimpleNamespace(ChatOpenAI=mock.Mock(return_value=client)),
+            "httpx": SimpleNamespace(HTTPError=type("HTTPError", (Exception,), {})),
+            "openai": SimpleNamespace(APIStatusError=type("APIStatusError", (Exception,), {}), APIConnectionError=type("APIConnectionError", (Exception,), {}), APITimeoutError=type("APITimeoutError", (Exception,), {})),
+        }
+        with mock.patch.dict(sys.modules, fake_modules), mock.patch.object(tv.time, "monotonic", return_value=10.0), mock.patch.object(tv.time, "sleep") as sleep:
+            with self.assertRaises(LLMRequestError):
+                tv.chat_completion_lc(settings, [], deadline=100.0)
+        self.assertEqual(client.invoke.call_count, 2)
+        sleep.assert_not_called()
+
+    def test_deadline_retry_limit_and_expiry_do_not_sleep_or_request_again(self):
+        client = mock.Mock()
+        client.invoke.side_effect = LLMRequestError("temporary", status=0)
+        settings = settings_for(llm_max_retries=1, llm_retry_backoff=1)
+        fake_modules = {
+            "langchain_openai": SimpleNamespace(ChatOpenAI=mock.Mock(return_value=client)),
+            "httpx": SimpleNamespace(HTTPError=type("HTTPError", (Exception,), {})),
+            "openai": SimpleNamespace(APIStatusError=type("APIStatusError", (Exception,), {}), APIConnectionError=type("APIConnectionError", (Exception,), {}), APITimeoutError=type("APITimeoutError", (Exception,), {})),
+        }
+        with mock.patch.dict(sys.modules, fake_modules), mock.patch.object(tv.time, "monotonic", return_value=10.0), mock.patch.object(tv.time, "sleep") as sleep:
+            with self.assertRaises(LLMRequestError):
+                tv.chat_completion_lc(settings, [], deadline=10.5)
+        self.assertEqual(client.invoke.call_count, 1)
+        sleep.assert_not_called()
 
     def test_401_maps_to_request_error_and_never_retries(self):
         err = LLMRequestError("大模型 HTTP 401: invalid key", status=401)
@@ -263,6 +348,16 @@ class Fw02TaskVerdictTests(unittest.TestCase):
         )
         self.assertEqual(result, tid)
         self.assertEqual(self.store.get_task(tid)["deadline"], "2026-11-28T09:30:00")
+
+    def test_apply_dismiss_failure_returns_none_for_fallback(self):
+        store = mock.Mock()
+        store.apply_task_action.return_value = False
+        result = tv.apply_verdict(
+            store, {"action": "dismiss", "target": 77, "reason": "取消"},
+            task_key="k-new", upsert_kwargs=self._kwargs("新通知"),
+        )
+        self.assertIsNone(result)
+        store.apply_task_action.assert_called_once_with(77, "dismiss", detail="取消")
 
     def test_apply_dismiss_closes_target(self):
         tid = self.store.upsert_task(task_key="k-old", summary="周日晚八点宿舍楼下水房取快递")

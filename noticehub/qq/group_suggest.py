@@ -115,7 +115,7 @@ def _result(items: list[dict[str, Any]], source: str, error: str = "") -> dict[s
 
 
 def _llm(settings: Any, groups: list[dict[str, Any]], sample: dict[str, list[str]] | None) -> list[dict[str, Any]]:
-    import qq_digest
+    from noticehub.ingest import codebuddy_cli
     prompt = {"groups": [{"group_id": str(g.get("group_id") or g.get("id") or ""), "name": str(g.get("group_name") or g.get("name") or ""), "sample": (sample or {}).get(str(g.get("group_id") or g.get("id") or ""), [])[:3]} for g in groups]}
     instruction = ('仅输出严格 JSON 对象 {"groups":[{"group_id":"","category":"course|activity|market|chat|other","reason":""}]}。'
                    '只按群名和样本分类，不要猜测；course/activity 建议订阅。输入：' + json.dumps(prompt, ensure_ascii=False))
@@ -125,13 +125,13 @@ def _llm(settings: Any, groups: list[dict[str, Any]], sample: dict[str, list[str
     if backend in {"auto", "codebuddy"}:
         schema = {"type": "object", "properties": {"groups": {"type": "array", "items": {"type": "object"}}}, "required": ["groups"]}
         try:
-            data = qq_digest.run_codebuddy(instruction, json.dumps(schema, ensure_ascii=False), cli=getattr(settings, "codebuddy_cli", ""), timeout=settings.llm_timeout)
+            data = codebuddy_cli.run_codebuddy(instruction, json.dumps(schema, ensure_ascii=False), cli=getattr(settings, "codebuddy_cli", ""), timeout=settings.llm_timeout)
             if not isinstance(data, dict) or not isinstance(data.get("groups"), list):
                 raise ValueError("CodeBuddy 返回缺少 groups")
         except Exception as exc:
             if backend == "codebuddy":
                 raise
-            codebuddy_error = f"CodeBuddy: {exc}"
+            codebuddy_error = "CodeBuddy 请求失败，请检查 CLI 配置后重试"
             data = None
     if backend not in {"codebuddy"} and data is None:
         merged = []
@@ -168,7 +168,10 @@ def _llm(settings: Any, groups: list[dict[str, Any]], sample: dict[str, list[str
                     raise last_error
             data = {"groups": merged}
         except Exception as exc:
-            raise RuntimeError(f"{codebuddy_error}; 本机模型: {exc}" if codebuddy_error else f"本机模型: {exc}") from exc
+            raise RuntimeError(
+                "%s; 本机模型请求失败，请检查模型端点或稍后重试" % codebuddy_error
+                if codebuddy_error else "本机模型请求失败，请检查模型端点或稍后重试"
+            ) from exc
     raw = data.get("groups") if isinstance(data, dict) else None
     if not isinstance(raw, list):
         raise ValueError("LLM 返回缺少 groups")

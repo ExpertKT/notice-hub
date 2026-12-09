@@ -22,11 +22,13 @@ import copy
 import datetime as dt
 import difflib
 import json
+import math
 import logging
 import re
 import time
-from typing import Any
+from typing import Any, Mapping, Sequence
 
+from noticehub.application.event_cost import mark_uncacheable, normalize_text, run_request
 from noticehub.ingest.attachments import chat_completion
 from noticehub.platform import tracing
 from noticehub.platform.jsonutil import first_json_array
@@ -35,6 +37,115 @@ from noticehub.platform.timeutil import now_local, parse_iso
 LOGGER = logging.getLogger(__name__)
 
 CONFIDENCE_RANK = {"low": 0, "medium": 1, "high": 2}
+
+# 可解释的证据分，不是校准后的概率。档间差为 0.35。
+LEVEL_WEIGHTS = {"low": 0.10, "medium": 0.45, "high": 0.80}  # 置信档是主信号。
+TIME_WEIGHT = 0.10  # 时间能安排截止，权重高于地点。
+PLACE_WEIGHT = 0.05  # 地点让事项更易执行。
+SHORT_PENALTY = 0.05  # what 过短，正文证据较弱。
+MIN_BODY_LENGTH = 8  # 沿用原有正文长度门槛。
+ABS_DATE_WEIGHT = 0.10  # 月日明示，日期证据最强。
+WEEK_DATE_WEIGHT = 0.05  # 星期需要参考周，日期证据次之。
+CLOCK_DATE_WEIGHT = 0.0  # 只有钟点或未识别的日期模式不加分。
+NEAR_DEADLINE_WEIGHT = 0.05  # 截止动词靠近要素时关系更明确。
+DEADLINE_MAX_GAP = 12  # 两个命中之间最多隔 12 字。
+OUTSIDE_TIME_PENALTY = 0.10  # 过远时间仍可留作候选，但证据降权。
+INBOX_WEIGHTS = {"notice": 0.05, "suspect": 0.0, "noise": -0.10}  # 只认显式收件箱裁决。
+# A=0.15+0.30×0.20=0.21，B=0.05+0.30×0.20=0.11；总跨度 0.32 < 0.35。
+SIGNAL_SCALE = 0.30  # 缩放新增四路信号，保证相邻档位不交叉。
+
+
+def score_event(
+    event: Mapping[str, Any], text: str = "", *, now: dt.datetime | None = None, verdict: str = "",
+) -> float:
+    """用事件及可用上下文打分，原始五键不变。"""
+    level = str(event.get("confidence") or "low").lower()
+    score = LEVEL_WEIGHTS.get(level, LEVEL_WEIGHTS["low"])
+    start, end = event.get("when_start"), event.get("when_end")
+    what = str(event.get("what") or "").strip()
+    score += TIME_WEIGHT * bool(start or end)
+    score += PLACE_WEIGHT * bool(str(event.get("where") or "").strip())
+    score -= SHORT_PENALTY * (len(what) < MIN_BODY_LENGTH)
+    signals = INBOX_WEIGHTS.get(verdict, 0.0)
+    if text:
+        signals += _date_weight(bool(start or end), text)
+        if _near_deadline(text, what, bool(start or end)):
+            signals += NEAR_DEADLINE_WEIGHT
+    if start or end:
+        reference = now_local() if now is None else now
+        if reference.tzinfo is not None:
+            reference = reference.astimezone().replace(tzinfo=None)
+        for raw in (start, end):
+            when = parse_iso(raw) if raw else None
+            if when is not None and not reference - 2 * _LLM_TIME_WINDOW <= when <= reference + _LLM_TIME_WINDOW:
+                signals -= OUTSIDE_TIME_PENALTY
+                break
+    return round(min(1.0, max(0.0, score + SIGNAL_SCALE * signals)), 4)
+
+
+def score_events(
+    events: Sequence[Mapping[str, Any]], text: str = "", *,
+    now: dt.datetime | None = None, verdict: str = "",
+) -> list[dict[str, Any]]:
+    """复制候选事件并附分，顺序与长度不变。"""
+    if not events:
+        return []
+    reference = now_local() if now is None else now
+    return [dict(event, score=score_event(event, text, now=reference, verdict=verdict)) for event in events]
+
+
+def _date_weight(has_time: bool, text: str) -> float:
+    """按日期证据强度给分：月日明示 > 星期 > 只有钟点。"""
+    if not has_time:
+        return 0.0
+    if _MONTH_DAY_RE.search(text):
+        return ABS_DATE_WEIGHT
+    if _WEEK_RE.search(text):
+        return WEEK_DATE_WEIGHT
+    return CLOCK_DATE_WEIGHT
+
+
+def _near_deadline(text: str, what: str, has_time: bool) -> bool:
+    """保留事项锚点，并按时间词与截止动词之间的字数判近。"""
+    if not what and not has_time:
+        return False
+    deadline = next((pos for word in _DEADLINE_WORDS if (pos := text.find(word)) >= 0), None)
+    if deadline is None:
+        return False
+    anchor = text.find(what) if what else -1
+    if anchor >= 0 and abs(anchor - deadline) <= DEADLINE_MAX_GAP:
+        return True
+    if not has_time:
+        return False
+
+    spans = [(start, end) for _, _, start, end in _clocks(text)]
+    for pattern in (_MONTH_DAY_RE, _WEEK_RE, _RELATIVE_RE, _BARE_DAY_RE):
+        spans.extend(hit.span() for hit in pattern.finditer(text))
+    for start, end in spans:
+        token = text[start:end]
+        start += len(token) - len(token.lstrip())
+        end -= len(token) - len(token.rstrip())
+        for word in _DEADLINE_WORDS:
+            left = max(0, start - DEADLINE_MAX_GAP - len(word))
+            right = end + DEADLINE_MAX_GAP + len(word)
+            if text.find(word, left, right) >= 0:
+                return True
+    return False
+
+
+def _unit_score(value: float) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError("分值和阈值必须是 0 到 1 的有限数字")
+    if not math.isfinite(value) or not 0.0 <= value <= 1.0:
+        raise ValueError("分值和阈值必须是 0 到 1 的有限数字")
+    return float(value)
+
+
+def promotion_rate(scores: Sequence[float], threshold: float) -> float:
+    """给定分值集合中 score >= threshold 的比例；空集合返回 0。"""
+    threshold = _unit_score(threshold)
+    values = [_unit_score(score) for score in scores]
+    return sum(score >= threshold for score in values) / len(values) if values else 0.0
 
 _CN_DIGITS = {
     "零": 0, "〇": 0, "一": 1, "二": 2, "两": 2, "三": 3, "四": 4,
@@ -689,7 +800,7 @@ def _llm_reject_reason(entry: Any) -> str:
 
 
 def _llm_event(
-    entry: Any, *, reference: dt.datetime, source: str
+    entry: Any, *, reference: dt.datetime, source: str, snap_clock: bool = True
 ) -> tuple[dict[str, Any] | None, list[str]]:
     """把模型给的一条事件规整成 extract_events 的同一形状；不合规返回 (None, 原因)。"""
     if not isinstance(entry, dict):
@@ -700,7 +811,7 @@ def _llm_event(
     if confidence not in CONFIDENCE_RANK:
         return None, []
     when_start, start_note = plausible_llm_time(
-        entry.get("when_start"), reference, source, snap_clock=True
+        entry.get("when_start"), reference, source, snap_clock=snap_clock
     )
     when_end, end_note = plausible_llm_time(
         entry.get("when_end"), reference, source, snap_clock=False
@@ -805,6 +916,7 @@ def extract_events_llm_status(
     *,
     now: dt.datetime | None = None,
     model_budget: float | None = None,
+    deadline: float | None = None,
 ) -> tuple[list[dict[str, Any]], str]:
     """问一次模型抽候选事件，并告诉调用方「模型到底答没答」。
 
@@ -823,10 +935,12 @@ def extract_events_llm_status(
     ``model_budget`` 是本次调用还剩多少秒（None = 不限），第二发前按已耗时重算，
     不够就不发——修复不许突破调用方给的总预算。
     """
-    source = str(text or "").strip()
+    source = normalize_text(str(text or ""))
     if not source:
         return [], ""
     started = time.monotonic()
+    if deadline is None and model_budget is not None:
+        deadline = started + max(0.0, float(model_budget))
     reference = now or now_local()
     rule_events = extract_events(source, now=reference, min_level="low")
     messages = [
@@ -837,11 +951,30 @@ def extract_events_llm_status(
             + _anchor_prompt_suffix(rule_events),
         },
     ]
+    return run_request(
+        "single", settings, reference,
+        (_EVENT_LLM_PROMPT, _EVENT_LLM_SCHEMA, _EVENT_REPAIR_SCHEMA),
+        [(source, rule_events)], deadline,
+        lambda: _request_events(source, settings, reference, rule_events, messages, deadline), [],
+    )
+
+
+def _request_events(source, settings, reference, rule_events, messages, deadline):
+    # urllib timeout 只限制单次 socket 操作，不能硬中断完整模型调用；预算路径
+    # 将每次请求压到剩余额度，并在调用返回后再次检查绝对 deadline。
+    first_timeout = 30
+    if deadline is not None:
+        first_remaining = deadline - time.monotonic()
+        if first_remaining <= 0:
+            return [], "模型抽事件预算已耗尽"
+        first_timeout = max(1, min(30, math.ceil(first_remaining)))
     try:
         reply = chat_completion(
             settings,
             messages,
-            timeout=30,
+            timeout=first_timeout,
+            min_timeout=0 if deadline is not None else 15,
+            deadline=deadline,
             max_tokens=600,
             response_format=_EVENT_LLM_SCHEMA,
             thinking_fallback=True,
@@ -849,6 +982,8 @@ def extract_events_llm_status(
     except Exception as error:  # noqa: BLE001 —— 模型故障只影响这一条，摘要流程不能跟着挂
         LOGGER.warning("模型抽事件失败，按规则结果处理：%s", error)
         return [], "模型抽事件失败：%s" % error
+    if deadline is not None and time.monotonic() >= deadline:
+        return [], "模型抽事件预算耗尽（首答返回时已超时）"
     payload = _llm_json_array(reply)
     if payload is None:
         LOGGER.warning("模型抽事件返回的不是 JSON 数组，按规则结果处理：%s", str(reply)[:200])
@@ -868,11 +1003,13 @@ def extract_events_llm_status(
             bad_entries.append(entry)
             continue
         events.append(event)
+    if bad_entries:
+        mark_uncacheable()
     repair_note = ""
     if bad_entries and bool(getattr(settings, "llm_events_repair_enabled", True)):
         remaining = None
-        if model_budget is not None:
-            remaining = model_budget - (time.monotonic() - started)
+        if deadline is not None:
+            remaining = deadline - time.monotonic()
         # 第二发内部还有 llm_max_retries 次重试和退避等待，光压 urlopen 超时兜不住总预算：
         # 剩余额度连一次修复调用（15 秒）都放不下就不发，坏条目照旧丢弃。
         if remaining is None or remaining >= 15:
@@ -882,7 +1019,11 @@ def extract_events_llm_status(
                 reference=reference,
                 source=source,
                 timeout=min(15, int(remaining)) if remaining is not None else 15,
+                deadline=deadline,
             )
+            if deadline is not None and time.monotonic() >= deadline:
+                repaired = []
+                repair_note = "模型抽事件预算耗尽（修复答复返回时已超时）"
             events.extend(repaired)
             if len(repaired) < len(bad_entries):
                 still_bad = len(bad_entries) - len(repaired)
@@ -895,12 +1036,17 @@ def extract_events_llm_status(
                     if part
                 )
     _override_model_times(events, rule_events, source)
+    # W258：拆掉逐条模糊时间模型回路（原 W254 接线）。C 语义改由规则或 A3 批级
+    # 补抽的同一次请求完成（_BATCH_SUPPLEMENT_PROMPT 已含截止/晚自习后/绝对日期
+    # 优先规则），这里不再为单条消息追加第二次模型调用。
     events.sort(key=lambda item: (item["when_start"] is None, item["when_start"] or ""))
     if payload and not events:
         # 答了但一条都不合规：跟「说没有事件」不是一回事，得让页面看到。
+        # 闸门剥时间的原因（如「离现在太远」）也要带上，不许整体丢掉。
         reason = "模型返回的 %d 条事件都不合规范" % len(payload)
-        if repair_note:
-            reason = "%s（%s）" % (reason, repair_note)
+        details = "；".join(dict.fromkeys(notes + ([repair_note] if repair_note else [])))
+        if details:
+            reason = "%s（%s）" % (reason, details)
         return [], reason
     all_notes = notes + ([repair_note] if repair_note else [])
     if all_notes:
@@ -964,6 +1110,7 @@ def _repair_bad_entries(
     reference: dt.datetime,
     source: str,
     timeout: int,
+    deadline: float | None = None,
 ) -> tuple[list[dict[str, Any]], str]:
     """只把首答里不合规的条目发回去重问一次；任何失败都静默降级回首答结果。
 
@@ -980,6 +1127,7 @@ def _repair_bad_entries(
     with tracing.span("events.repair", bad_n=len(bad_entries), timeout=timeout):
         return _repair_bad_entries_inner(
             settings, bad_entries, reference=reference, source=source, timeout=timeout,
+            deadline=deadline,
         )
 
 
@@ -990,6 +1138,7 @@ def _repair_bad_entries_inner(
     reference: dt.datetime,
     source: str,
     timeout: int,
+    deadline: float | None = None,
 ) -> tuple[list[dict[str, Any]], str]:
     messages = [
         {"role": "system", "content": _EVENT_LLM_PROMPT},
@@ -999,6 +1148,9 @@ def _repair_bad_entries_inner(
                 "当前时间：%s\n消息原文：%s\n"
                 "下面这些条目是从这条消息里抽出来但不合规范的，只修这几条，"
                 "输出同样 schema 的 JSON 数组，不要新增别的事件。\n"
+                "必须逐条处理下面数组中的每一个条目：每个条目都要返回一个结果，"
+                "不能遗漏、合并或只返回其中一条；如果确实无法修好，也要为该条目返回结果，"
+                "不得用省略来代替处理。\n"
                 "下面数组里第 N 个元素（从 1 开始数）的 entry_id 是字符串 \"N\"："
                 "每条都要把它的 entry_id 原样带回，返回顺序可以不同，编号不许改、不许重复：\n%s"
             )
@@ -1018,6 +1170,7 @@ def _repair_bad_entries_inner(
             response_format=_EVENT_REPAIR_SCHEMA,
             thinking_fallback=True,
             min_timeout=0,
+            deadline=deadline,
         )
     except Exception as error:  # noqa: BLE001 —— 修复是锦上添花，失败不能连累首答的好条目
         LOGGER.warning("模型修复事件条目失败，保留首答结果：%s", error)
@@ -1133,11 +1286,451 @@ def merge_model_events(
     return merged
 
 
+# ---------------------------------------------------------------------------
+# A3：批级补抽（W175）。整批低置信表达一次问模型，跨表达归并；失败静默回规则结果。
+
+_BATCH_SUPPLEMENT_PROMPT = (
+    "给你同一时间窗口内的一条或多条中文群消息（每条带编号 entry_id），以及规则引擎已抽出的"
+    "事件锚点（可能是低置信事件，也可能是空列表 []，表示规则什么都没抽到）。"
+    "请结合整批上下文补全这些事件缺的时间/地点，把不同消息里说的**同一件事**归并成一条输出；"
+    "锚点为空的消息，若原文确实写了待办/活动，也要抽出事件。\n"
+    "只输出 JSON 数组，不要解释、不要代码块围栏；没有可补充的就输出 []。\n"
+    "每个元素的格式："
+    '{"entry_id": "1", "when_start": "2026-11-26T14:00:00", "when_end": null, '
+    '"where": "A楼302", "what": "交实验报告", "confidence": "high"}\n'
+    "规则：\n"
+    "1. entry_id 必须原样取自输入锚点里的编号，不许编新编号；同一件事出现在多条消息时，"
+    "选信息最全的那条的编号输出一次。不同消息即使正文相同也按各自编号独立处理。\n"
+    "2. when_start / when_end 是本机本地时间的 ISO 8601（秒级）。「下周找个时间」「月底前」"
+    "「尽快」「下周五之前」「明天晚自习后」「周日22:00前」这类模糊说法，按下面给的当前时间"
+    "换算成具体时刻；推不出来写 null，不许瞎猜年份。\n"
+    "   - 「…之前/…前」是截止语义：写进 when_end；原文没给钟点就取当天 23:59:00，"
+    "给了钟点（如「周日22:00前」）就用该钟点；此时 when_start 留 null，除非原文另写了开始时刻。\n"
+    "   - 「晚自习后」按当天 21:30:00 作为开始时刻。\n"
+    "   - 原文写了绝对日期（如「11月30日」「12月5号」）时以绝对日期为准，不要再用模糊推算覆盖。\n"
+    "   - 「老地方」「下班前」这类无法确定具体时刻的说法，时间写 null，不许猜。\n"
+    "3. where 只写原文里出现过的地点，没有写空串。原文没写的时间和地点一律不要编。\n"
+    "4. confidence 只能取 low / medium / high：时间地点都有写 high，只有时间写 medium，只有地点写 low。\n"
+    "5. what 一句话说清要做什么，不超过 40 字，不要带时间短语。"
+)
+
+_BATCH_SUPPLEMENT_SCHEMA = copy.deepcopy(_EVENT_REPAIR_SCHEMA)
+_BATCH_SUPPLEMENT_SCHEMA["json_schema"]["name"] = "batch_event_list"
+
+
+def fuzzy_batch_text(source: str) -> bool:
+    if _MONTH_DAY_RE.search(source) or _BARE_DAY_RE.search(source):
+        return False
+    return fuzzy_time_hit(source) or any(phrase in source for phrase in _FUZZY_UNRESOLVABLE)
+
+
+def _fuzzy_batch_error(
+    event: dict[str, Any], source: str, reference: dt.datetime
+) -> str:
+    """只接受三个已定义短语对应的精确时刻；未知模糊说法不得被模型猜定。"""
+    supported = (
+        "明天晚自习后", "下周五之前", "周日22:00前", "月底前", "月底之前",
+    )
+    matched = [phrase for phrase in supported if phrase in source]
+    if len(matched) != 1 or any(
+        phrase in source for phrase in _FUZZY_TIME_WORDS if phrase not in supported
+    ) or any(phrase in source for phrase in _FUZZY_UNRESOLVABLE):
+        return "模糊时间缺少可核对的参考"
+    target, _, _, _ = _find_date(source, reference)
+    if target is None:
+        return "模糊时间缺少可核对的参考"
+    if matched[0] == "明天晚自习后":
+        field, clock = "when_start", dt.time(21, 30)
+    elif matched[0] in {"下周五之前", "周日22:00前", "月底前", "月底之前"}:
+        field = "when_end"
+        clock = dt.time(22) if matched[0] == "周日22:00前" else dt.time(23, 59)
+    expected = dt.datetime.combine(target, clock).isoformat(timespec="seconds")
+    other = "when_end" if field == "when_start" else "when_start"
+    if event[field] != expected or event[other] is not None:
+        return "模糊时间与原文日期、时刻或起止含义不一致"
+    return ""
+
+
+def merge_fuzzy_model_events(
+    rule_events: list[dict[str, Any]], modeled: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """把已通过短语校验的单个时刻覆盖到规则事件，允许清除规则猜测的时刻。"""
+    if not modeled or len(modeled) != 1:
+        return rule_events
+    if not rule_events:
+        return modeled
+    if len(rule_events) != 1:
+        return rule_events
+    merged = dict(rule_events[0])
+    candidate = modeled[0]
+    merged["when_start"] = candidate.get("when_start")
+    merged["when_end"] = candidate.get("when_end")
+    for field in ("where", "what"):
+        if not merged.get(field) and candidate.get(field):
+            merged[field] = candidate[field]
+    if CONFIDENCE_RANK.get(str(candidate.get("confidence") or "low"), 0) > CONFIDENCE_RANK.get(
+        str(merged.get("confidence") or "low"), 0
+    ):
+        merged["confidence"] = candidate["confidence"]
+    return [merged]
+
+
+def batch_supplement_events(
+    entries: list[tuple[str, list[dict[str, Any]]]],
+    settings: Any,
+    *,
+    now: dt.datetime | None = None,
+    deadline: float | None = None,
+) -> tuple[dict[int, list[dict[str, Any]]], str]:
+    """A3 批级补抽：整批待补表达经统一预算调度**一次**完成补抽+跨表达归并。
+
+    ``entries`` 是 ``[(原文, 规则事件)]``，规则事件可以为空列表（规则没抽到也要问）。
+    返回 ``(supplements, error)``：supplements 的键是 **1-based entry_id**（该条在原始
+    entries 中的位置；空正文会被跳过但不会重编号），同正文不同记录各自独立对齐，
+    不再按原文字符串合并；值是可直接交给 :func:`merge_model_events` 的模型事件列表。
+    单条也发请求；任何失败（无条目、预算耗尽、抛错、非 JSON、条目不合规）都返回
+    ``({}, 原因)``，调用方保持规则结果不变。禁止在这里逐条调模型——整批只发一次请求。
+    """
+    usable = {
+        str(index): (index, normalize_text(str(text or "")), events)
+        for index, (text, events) in enumerate(entries, start=1)
+        if str(text or "").strip()
+    }
+    if not usable:
+        return {}, ""
+    reference = now if now is not None else now_local()
+    if not isinstance(reference, dt.datetime):
+        return {}, "批级补抽缺少有效的当前时间参考"
+    anchor_lines = []
+    for entry_id, (_, text, events) in usable.items():
+        anchors = json.dumps(events, ensure_ascii=False)
+        anchor_lines.append("entry_id=%s 原文：%s\n规则锚点：%s" % (entry_id, text, anchors))
+    messages = [
+        {"role": "system", "content": _BATCH_SUPPLEMENT_PROMPT},
+        {
+            "role": "user",
+            "content": "当前时间：%s\n\n%s"
+            % (reference.strftime("%Y-%m-%d %H:%M"), "\n\n".join(anchor_lines)),
+        },
+    ]
+    return run_request(
+        "batch", settings, reference, (_BATCH_SUPPLEMENT_PROMPT, _BATCH_SUPPLEMENT_SCHEMA),
+        [(normalize_text(str(text or "")), anchors) for text, anchors in entries], deadline,
+        lambda: _request_batch(usable, settings, reference, messages, deadline), {},
+    )
+
+
+def _request_batch(usable, settings, reference, messages, deadline):
+    timeout = 30
+    if deadline is not None:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return {}, "批级补抽预算已耗尽"
+        timeout = max(1, min(30, math.ceil(remaining)))
+    with tracing.span("events.batch_supplement", entry_n=len(usable), timeout=timeout):
+        try:
+            reply = chat_completion(
+                settings,
+                messages,
+                timeout=timeout,
+                min_timeout=0,
+                deadline=deadline,
+                max_tokens=600,
+                response_format=_BATCH_SUPPLEMENT_SCHEMA,
+                thinking_fallback=True,
+            )
+        except Exception as error:  # noqa: BLE001 —— 补抽是锦上添花，失败不能连累规则底座
+            LOGGER.warning("批级补抽失败，保留规则结果：%s", error)
+            return {}, "批级补抽失败：%s" % error
+        if deadline is not None and time.monotonic() >= deadline:
+            return {}, "批级补抽预算耗尽（答复返回时已超时）"
+        payload = _llm_json_array(reply)
+        if payload is None:
+            LOGGER.warning("批级补抽返回的不是 JSON 数组，保留规则结果：%s", str(reply)[:200])
+            return {}, "批级补抽返回的不是 JSON 数组：%s" % (str(reply).strip()[:120] or "空回复")
+        supplements: dict[int, list[dict[str, Any]]] = {}
+        seen_ids: set[str] = set()
+        notes: list[str] = []
+        for entry in payload:
+            if not isinstance(entry, dict):
+                mark_uncacheable()
+                continue
+            raw_id = entry.get("entry_id")
+            if not isinstance(raw_id, str) or raw_id not in usable:
+                notes.append("批级补抽返回了无效条目编号")
+                continue
+            entry_id, text, rule_events = usable[raw_id]
+            if raw_id in seen_ids:
+                supplements.pop(entry_id, None)
+                notes.append("批级补抽返回了重复条目编号")
+                continue
+            seen_ids.add(raw_id)
+            fuzzy = fuzzy_batch_text(text)
+            event, entry_notes = _llm_event(entry, reference=reference, source=text, snap_clock=not fuzzy)
+            notes.extend(entry_notes)
+            if event is None:
+                LOGGER.warning(
+                    "批级补抽条目不合规（%s），丢弃：%s",
+                    _llm_reject_reason(entry),
+                    str(entry)[:200],
+                )
+                continue
+            if fuzzy:
+                fuzzy_error = _fuzzy_batch_error(event, text, reference)
+                if fuzzy_error:
+                    notes.append(fuzzy_error)
+                if fuzzy_error or entry_notes:
+                    continue
+            else:
+                if entry_notes:
+                    continue
+                _override_model_times([event], rule_events, text)
+            supplements[entry_id] = [event]
+        tracing.annotate(supplement_n=len(supplements))
+        if payload and not supplements:
+            notes.insert(0, "批级补抽返回的 %d 条都不合规范" % len(payload))
+        return supplements, "；".join(dict.fromkeys(notes))
+
+
+# ---------------------------------------------------------------------------
+# C：模糊时间解析（W175 建、W254 接线、W258 改由批响应承担）。规则抽不到/抽不准的
+# 模糊说法不再逐条问模型：生产路径上由 A3 批级补抽的同一次请求完成（prompt 已含
+# 截止/晚自习后/绝对日期优先语义），resolve_fuzzy_time/_apply_fuzzy_time 保留为
+# 可单独调用的工具函数与测试对象，失败回退现状。
+
+_FUZZY_TIME_WORDS = (
+    "下周找个时间", "找个时间", "月底前", "月底之前", "尽快", "最近", "抽空",
+    "回头", "改天", "过两天", "过几天", "这两天", "择日", "另约", "晚些时候",
+    # W254 固定覆盖的三个短语。「下周五之前」「周日22:00前」规则能算出日期，但
+    # 「周X+前」不在截止词表里，钟点会落成开始时刻而不是截止；「晚自习后」规则
+    # 只会按「晚」给 19:00，丢掉「自习结束后」的语义——都交给模型换算。
+    "下周五之前", "明天晚自习后", "周日22:00前",
+)
+
+# 「老地方/下班前」这类没有可核对依据的说法不许猜成具体字段：命中即拒收模型结果。
+_FUZZY_UNRESOLVABLE = ("老地方", "下班前")
+
+_FUZZY_TIME_PROMPT = (
+    "用户消息里有一个模糊的时间说法（如「月底前」「尽快」「下周找个时间」"
+    "「下周五之前」「明天晚自习后」「周日22:00前」）。"
+    "按给定的当前时间把它换算成一个具体的本机本地时间，只输出 JSON 数组，"
+    "不要解释、不要代码块围栏；实在推不出来就输出 []。\n"
+    "每个元素的格式："
+    '{"original": "月底前", "resolved": "2026-11-30T23:59:00", "basis": "当前11月，月底即11月30日，截止语境取23:59"}\n'
+    "规则：resolved 是 ISO 8601 秒级；相对星期（下周X/周X）必须按给定当前时间推算，"
+    "不许沿用示例里的日期；「之前/前」是截止语义，无钟点时取当天 23:59；"
+    "「晚自习后」这类校园作息按最合理的结束时刻（如 21:30）给出并在 basis 写明依据；"
+    "「尽快/抽空/回头」这类没有确定日期的，"
+    "按最合理的近期默认（如当天或次日截止）给出并在 basis 里写明依据；"
+    "basis 一句话说明推算依据，original 原样抄回模糊说法。不许编造原文没有的日期约束。"
+)
+
+_FUZZY_TIME_SCHEMA = {
+    "type": "json_schema",
+    "json_schema": {
+        "name": "fuzzy_time_list",
+        "strict": True,
+        "schema": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "original": {"type": "string"},
+                    "resolved": {"type": ["string", "null"]},
+                    "basis": {"type": "string"},
+                },
+                "required": ["original", "resolved", "basis"],
+                "additionalProperties": False,
+            },
+        },
+    },
+}
+
+
+def fuzzy_time_hit(text: str) -> bool:
+    """原文是否含规则引擎覆盖不了的模糊时间说法。"""
+    source = str(text or "")
+    return any(word in source for word in _FUZZY_TIME_WORDS)
+
+
+# W254：模糊说法换算出的时间落在事件的哪个字段。原文有钟点（「周日22:00前」）时
+# 规则已把钟点抽成 when_start，fuzzy 结果只补截止；没有钟点（「下周五之前」「明天
+# 晚自习后」）时规则给的是时段默认值，不可信，fuzzy 结果直接当开始时间。
+def _fuzzy_target_field(source: str) -> str:
+    return "when_end" if _CLOCK_RE.search(source) else "when_start"
+
+
+def _apply_fuzzy_time(
+    events: list[dict[str, Any]],
+    source: str,
+    settings: Any,
+    *,
+    reference: dt.datetime,
+    deadline: float | None,
+) -> tuple[list[dict[str, Any]], str]:
+    """W254 生产接线：resolve_fuzzy_time 的结果并进事件列表。
+
+    - 只在命中模糊词表、且原文没有绝对月日写法时问模型（绝对日期优先）。
+    - 「老地方/下班前」这类没有可核对依据的说法一律拒收，保持 unresolved。
+    - 模型/规则任何异常都静默回退到现有事件，原因写进返回的 error，不抛异常。
+    """
+    if not source or not fuzzy_time_hit(source):
+        return events, ""
+    if any(word in source for word in _FUZZY_UNRESOLVABLE):
+        # 「老地方/下班前」没有可核对依据：不猜、也不额外花一次模型调用，
+        # 但把原因写进状态，页面能解释为什么这条没时间。
+        return events, "含无法确定时间的说法（老地方/下班前），保持未解析"
+    if _MONTH_DAY_RE.search(source) or _BARE_DAY_RE.search(source):
+        # 绝对日期优先：原文写了「11月30日」「二十八号」这类硬日期就不让模糊解析改写。
+        return events, ""
+    try:
+        when, basis, note = resolve_fuzzy_time(
+            source, settings, now=reference, deadline=deadline
+        )
+    except Exception as exc:  # noqa: BLE001 —— 兜底：解析器自身缺陷也不许炸主流程
+        LOGGER.warning("模糊时间解析异常，回退规则结果：%s", exc)
+        return events, "模糊时间解析失败：%s" % exc
+    if when is None:
+        return events, note
+    field = _fuzzy_target_field(source)
+    iso = when.strftime("%Y-%m-%dT%H:%M:%S")
+    merged = [dict(event) for event in events]
+    # 「之前/前」是截止语义：换算出的时间是终点不是起点。无钟点短语
+    # （「下周五之前」）开始留空，免得页面显示成「下周五23:59开始」；
+    # 有钟点短语（「周日22:00前」）规则已把钟点抽成开始，只补截止。
+    deadline_semantics = bool(re.search(r"(?:之?前)(?![后头])", source))
+    if not merged:
+        start = None if (field == "when_start" and deadline_semantics) else (
+            iso if field == "when_start" else None
+        )
+        end = iso if (field == "when_end" or deadline_semantics) else None
+        merged.append(
+            {
+                "when_start": start,
+                "when_end": end,
+                "where": "",
+                "what": source.strip()[:80],
+                "confidence": "medium",
+            }
+        )
+    elif field == "when_start":
+        if deadline_semantics:
+            merged[0]["when_end"] = iso
+            # 「下周五之前」：规则/锚点给的开始是时段默认值（9:00），不可信，清掉。
+            # 原文没有钟点写法时模型给的钟点同样无依据（snap 不动它但也是编的），
+            # 一并清掉；有钟点写法走 when_end 分支，不会到这里。
+            merged[0]["when_start"] = None
+        else:
+            # 「明天晚自习后」：fuzzy 给的是事件时刻，规则/模型按「晚」猜的
+            # 19:00 不可信；若已带截止且新起点晚于它，截止一并作废（不猜）。
+            merged[0]["when_start"] = iso
+            old_end = merged[0].get("when_end")
+            if old_end and old_end < iso:
+                merged[0]["when_end"] = None
+    else:
+        for event in merged:
+            if not event.get("when_end"):
+                event["when_end"] = iso
+                break
+        else:
+            merged[0]["when_end"] = iso
+    # 截止不得早于开始：先做与规则路径同款的 +12h 口语修正（「9点到5点」的5点
+    # 指下午），修完仍倒挂才视为不可信，整段放弃并写明原因。
+    for event in merged:
+        start_value = event.get("when_start")
+        end_value = event.get("when_end")
+        if start_value and end_value and end_value < start_value:
+            try:
+                end_dt = dt.datetime.fromisoformat(end_value)
+            except ValueError:
+                end_dt = None
+            if end_dt is not None and end_dt.hour < 12:
+                shifted = (end_dt + dt.timedelta(hours=12)).strftime("%Y-%m-%dT%H:%M:%S")
+                if shifted >= start_value:
+                    event["when_end"] = shifted
+                    continue
+            LOGGER.warning(
+                "模糊时间解析结果早于开始时间（%s < %s），按没写时间处理",
+                end_value, start_value,
+            )
+            return events, "模糊时间解析给出的截止早于开始，已丢弃"
+    if basis:
+        LOGGER.info("模糊时间解析命中：%s → %s（%s）", source[:40], iso, basis[:60])
+    return merged, note
+
+
+def resolve_fuzzy_time(
+    text: str,
+    settings: Any,
+    *,
+    now: dt.datetime | None = None,
+    deadline: float | None = None,
+) -> tuple[dt.datetime | None, str, str]:
+    """C：把模糊时间说法解析成绝对时间；返回 ``(时间, 依据, error)``。
+
+    不含模糊词、预算耗尽、模型失败、返回不合规、超窗一律 ``(None, "", 原因或空)``，
+    调用方保持现状（该没时间还是没时间）。时间过 :func:`plausible_llm_time` 同一闸门。
+    """
+    source = str(text or "").strip()
+    if not source or not fuzzy_time_hit(source):
+        return None, "", ""
+    reference = now or now_local()
+    messages = [
+        {"role": "system", "content": _FUZZY_TIME_PROMPT},
+        {
+            "role": "user",
+            "content": "当前时间：%s\n消息原文：%s" % (reference.strftime("%Y-%m-%d %H:%M"), source),
+        },
+    ]
+    timeout = 30
+    if deadline is not None:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return None, "", "模糊时间解析预算已耗尽"
+        timeout = max(1, min(30, math.ceil(remaining)))
+    with tracing.span("events.fuzzy_time", timeout=timeout):
+        try:
+            reply = chat_completion(
+                settings,
+                messages,
+                timeout=timeout,
+                min_timeout=0,
+                deadline=deadline,
+                max_tokens=300,
+                response_format=_FUZZY_TIME_SCHEMA,
+                thinking_fallback=True,
+            )
+        except Exception as error:  # noqa: BLE001 —— 解析失败回退现状，不抛给调用方
+            LOGGER.warning("模糊时间解析失败，按没写时间处理：%s", error)
+            return None, "", "模糊时间解析失败：%s" % error
+        if deadline is not None and time.monotonic() >= deadline:
+            return None, "", "模糊时间解析预算耗尽（答复返回时已超时）"
+        payload = _llm_json_array(reply)
+        if payload is None:
+            return None, "", "模糊时间解析返回的不是 JSON 数组：%s" % (str(reply).strip()[:120] or "空回复")
+        for entry in payload:
+            if not isinstance(entry, dict):
+                continue
+            when, note = plausible_llm_time(
+                entry.get("resolved"), reference, source, snap_clock=True
+            )
+            if when is None:
+                if note:
+                    LOGGER.warning("模糊时间解析结果被闸门拦下：%s", note)
+                continue
+            basis = str(entry.get("basis") or "").strip()[:120]
+            return when, basis, note
+        return None, "", "模糊时间解析没有给出可用时间"
+
+
 __all__ = [
     "CONFIDENCE_RANK",
+    "batch_supplement_events",
     "extract_events",
     "extract_events_llm",
     "extract_events_llm_status",
+    "fuzzy_time_hit",
     "merge_model_events",
     "plausible_llm_time",
+    "resolve_fuzzy_time",
 ]

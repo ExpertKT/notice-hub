@@ -176,8 +176,27 @@ class CatchupTest(unittest.TestCase):
     def test_history_record_keeps_segment_labels_and_origin_time(self) -> None:
         message = history_message("m6", message=[{"type": "image", "data": {"file": "a.png"}}])
         record = history_to_record(message, self.settings)
+        self.assertIsNone(record)
+
+    def test_image_and_emoji_noise_is_skipped_by_both_backfills(self) -> None:
+        image = history_message("image", message=[{"type": "image", "data": {"file": "a.png"}}])
+        emoji = history_message("emoji", text="😀👍")
+        client = FakeNapCat([image, emoji])
+        self.assertEqual(self.backfill_with(client), 0)
+        self.assertEqual(self.store.counts()["messages"], 0)
+
+        ranged_image = history_message("range-image", message=[{"type": "image", "data": {"file": "b.png"}}], message_seq=10)
+        ranged_emoji = history_message("range-emoji", text="😂✨", message_seq=9)
+        result = backfill_range(self.settings, self.store, groups=["g1"], client=PagedNapCat([[ranged_image, ranged_emoji], []]))
+        self.assertEqual(result["inserted"], 0)
+        self.assertEqual(self.store.counts()["messages"], 0)
+
+    def test_history_iso_received_at_is_normalized_for_dedupe_window(self) -> None:
+        from noticehub.application.ingest import _time_value
+        from noticehub.domain.time import iso
+
+        record = history_to_record(history_message("iso"), self.settings, received_at=NOW)
         self.assertIsNotNone(record)
         assert record is not None
-        self.assertEqual(record["content"], "[图片]")
-        self.assertEqual(record["group_name"], "学院通知群")
-        self.assertEqual(record["sender_name"], "辅导员")
+        self.assertEqual(record["received_at"], iso(NOW))
+        self.assertEqual(_time_value(record["received_at"]), NOW.timestamp())

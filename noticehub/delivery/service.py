@@ -12,35 +12,50 @@ from __future__ import annotations
 
 import datetime as dt
 import html as html_module
+import json
 import logging
+import os
 import sqlite3
 import threading
-from concurrent.futures import ThreadPoolExecutor
+import time
+from concurrent.futures import Future, ThreadPoolExecutor, wait
+from contextvars import ContextVar
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
 from noticehub.application import ingest, schedule
 from noticehub.application.attachments import AttachmentWorker
-from noticehub.ingest.attachments import cleanup_files
+from noticehub.application.daily_copy import rewrite_daily_copy
+from noticehub.application.event_cost import EventCost, bind_request, source_fingerprint
+from noticehub.application.pipeline_metrics import save_metrics_snapshot
+from noticehub.application.pipeline_metrics import save_metrics_snapshot
+from noticehub.ingest.attachments import chat_completion, cleanup_files
 from noticehub.qq.bot import BotRunner
 from noticehub.ingest.catchup import NapCatClient, backfill
 from noticehub.receivers.chaoxing_receiver import ChaoxingReader
 from noticehub.platform.config import Settings, ensure_dirs
 from noticehub.platform import tracing
 from noticehub.receivers.dingtalk_receiver import DingTalkLocalReader
-from noticehub.domain.events import event_level_blocks, merge_extracted_event
+from noticehub.domain.events import merge_extracted_event
 from noticehub.domain.message import MessageEvent
 from noticehub.ingest.event_extract import (
     CONFIDENCE_RANK,
+    batch_supplement_events,
     extract_events,
     extract_events_llm_status,
+    fuzzy_batch_text,
+    merge_fuzzy_model_events,
     merge_model_events,
+    score_event,
+    score_events,
 )
 from noticehub.infrastructure.notify import PushManager
 from noticehub.delivery.push import build_pushers
 from noticehub.receivers.receiver import OneBotReceiver
 from noticehub.infrastructure.sqlite.store import Store
-from noticehub.ingest.summarizer import Digest, html_push_text, record_to_message
+from noticehub.ingest.summarizer import (
+    Digest, classify_task_item, html_push_text, is_task_eligible, payload_to_item, record_to_message,
+)
 from noticehub.platform.timeutil import iso, now_local, parse_iso
 from noticehub.web.webapp import TaskWebServer
 from noticehub.web.weburl import build_web_url
@@ -70,6 +85,9 @@ TEXT_LIMIT = 60
 PREFETCHED_EVENTS = "_prefetched_events"
 # 预取事件最多开几个线程：本机 Ollama 常驻并发有限，再多人就是在服务端排队。
 EVENT_PREFETCH_WORKERS = 4
+_EVENT_DIGEST: ContextVar[int] = ContextVar("event_digest", default=0)
+_EVENT_REPLAY_LIMIT = 2
+_EVENT_REPLAY_SECONDS = 5.0
 
 
 def _as_int(value: Any, default: int = 0) -> int:
@@ -140,6 +158,16 @@ class DigestService:
         self._catchup_thread: threading.Thread | None = None
         self._catchup_failures = 0
         self._catchup_lock = threading.Lock()
+        self._events_state_lock = threading.Lock()
+        self._event_cost = EventCost(self.store.path, settings)
+        self._events_sequence = 0
+        self._metrics_interval = _as_int(os.getenv("NOTICEHUB_METRICS_INTERVAL_SECONDS"), 300)
+        if self._metrics_interval <= 0:
+            self._metrics_interval = 300
+        self._metrics_at: float | None = None
+        self._daily_copy_executor: ThreadPoolExecutor | None = None
+        self._daily_copy_pending: dict[str, tuple[Future[str], float]] = {}
+        self._daily_copy_results: dict[str, str] = {}
         self._warned: dict[str, tuple[str, dt.datetime]] = {}
 
         # 公开状态：测试与健康检查直接读，必须是能 JSON 序列化的原样值。
@@ -494,6 +522,12 @@ class DigestService:
         self._wechat_reader = None
         self._chaoxing_reader = None
 
+        self._daily_copy_pending.clear()
+        self._daily_copy_results.clear()
+        if self._daily_copy_executor is not None:
+            self._daily_copy_executor.shutdown(wait=False, cancel_futures=True)
+            self._daily_copy_executor = None
+
         self.started_at = None
         self.logger.info("服务已停止。")
 
@@ -557,7 +591,23 @@ class DigestService:
 
     def tick(self, now: dt.datetime | None = None) -> list[Digest]:
         """跑一轮调度；返回本轮真正产出的摘要（含静默归档那一条）。"""
-        return schedule.tick(now, service=self)
+        produced = schedule.tick(now, service=self)
+        if self.settings.event_cost_enabled and self._events_model_available():
+            self._run_event_jobs()
+        self._save_metrics(now)
+        return produced
+
+    def _save_metrics(self, now: dt.datetime | None) -> None:
+        clock = time.monotonic()
+        if self._metrics_at is not None and clock - self._metrics_at < self._metrics_interval:
+            return
+        self._metrics_at = clock  # 失败也等到下一间隔再试，避免每轮重试刷日志。
+        try:
+            end = now if now is not None else self.now()
+            start = end - dt.timedelta(seconds=self._metrics_interval)
+            save_metrics_snapshot(self.store, start=start, end=end)
+        except Exception as error:  # noqa: BLE001 - 指标失败不影响调度
+            LOGGER.warning("实时指标快照写入失败（%s）", type(error).__name__)
 
     def import_existing_tasks(self, *, days: int = 7) -> int:
         return schedule.import_existing_tasks(days, service=self, now=self.now)
@@ -745,8 +795,14 @@ class DigestService:
 
     # ---------------------------------------------------------------- 待办同步
 
-    def _sync_tasks(self, digest: Digest) -> list[dict[str, Any]]:
-        return schedule.sync_tasks(self, digest)
+    def _sync_tasks(
+        self, digest: Digest, *, deadline: float | None = None
+    ) -> list[dict[str, Any]]:
+        token = _EVENT_DIGEST.set(int(digest.id or 0))
+        try:
+            return schedule.sync_tasks(self, digest, deadline=deadline)
+        finally:
+            _EVENT_DIGEST.reset(token)
 
     def _events_model_available(self) -> bool:
         """模型兜底是否可用：开关开着、LLM 通道启用、并且真的配了密钥。
@@ -761,15 +817,39 @@ class DigestService:
         return bool(str(getattr(settings, "dashscope_api_key", "") or "").strip())
 
     def _events_for_text(
-        self, text: str, *, model_budget: float | None = None, model_available: bool | None = None
+        self,
+        text: str,
+        *,
+        model_budget: float | None = None,
+        deadline: float | None = None,
+        model_available: bool | None = None,
     ) -> list[dict[str, Any]]:
-        """抽事件：先走规则（不联网）；规则没抽到、或者只抽到「有地点没时间」的 low 时，
-        模型可用才问一次模型补时间。只算不写，条目由调用方合并。
+        with self._events_state_lock:
+            self._events_sequence += 1
+            sequence = self._events_sequence
+        events, error = self._events_for_text_status(
+            text,
+            model_budget=model_budget,
+            deadline=deadline,
+            model_available=model_available,
+        )
+        if error is not None:
+            with self._events_state_lock:
+                if sequence == self._events_sequence and (
+                    deadline is None or time.monotonic() < deadline
+                ):
+                    self._note_events_error(error)
+        return events
 
-        ``model_budget`` 是本轮还剩多少秒能花在问模型上（None = 不限）。额度用完就不再发
-        请求，规则结果照用；剩余额度由调用方按 monotonic 截止时间重算，这里不算账。
-        ``model_available`` 给并发路径用：池外先算一次，免得 worker 里各自读设置。
-        """
+    def _events_for_text_status(
+        self,
+        text: str,
+        *,
+        model_budget: float | None = None,
+        deadline: float | None = None,
+        model_available: bool | None = None,
+    ) -> tuple[list[dict[str, Any]], str | None]:
+        """抽事件并返回可选状态；不写共享状态，供并发预取采纳结果后记账。"""
         events = extract_events(text, min_level="low")
         # 规则只抽到「有地点没时间」的 low 时也别急着定稿：这种句子模型往往能补出
         # 「下周」「当天」这类时间，规则抢答会让待办少一个截止时间。
@@ -778,20 +858,21 @@ class DigestService:
         )
         if not events or place_only:
             if model_budget is not None and model_budget <= 0:
-                return events
+                return events, None
             if model_available is None:
                 model_available = self._events_model_available()
             if model_available:
                 modeled, error = extract_events_llm_status(
-                    text, self.settings, model_budget=model_budget
+                    text,
+                    self.settings,
+                    model_budget=model_budget,
+                    deadline=deadline,
                 )
-                # 模型答没答、答成什么样，记一处给页面看：合法空数组算「模型说没有事件」，
-                # 不记原因；只有真没答上来才留一条解释。
-                self._note_events_error(error)
                 # 问模型只为补字段：规则结果是底座，模型只补充/覆盖它确实给了的字段，
                 # 配不上的模型条目追加，一条都不许丢（含已经抽到的地点）。
                 events = merge_model_events(events, modeled)
-        return events
+                return events, error
+        return events, None
 
     def _note_events_error(self, error: str) -> None:
         """把「模型没答上来」的原因写进 meta；成功（含「模型说没有事件」）时清空。
@@ -806,41 +887,131 @@ class DigestService:
             LOGGER.warning("事件失败原因写入失败", exc_info=True)
 
     def _prefetch_events(
-        self, items: Sequence[dict[str, Any]]
+        self,
+        items: Sequence[dict[str, Any]],
+        *,
+        model_budget: float | None = None,
+        deadline: float | None = None,
     ) -> dict[int, list[dict[str, Any]]]:
-        """只把「拿事件」这一步并发跑完，结果挂到条目上并返回 ``{id(item): events}``。
-
-        历史回填一次几百条，串行问模型太慢；并发只限这一步——合并、判门槛、写库仍在
-        调用方按原顺序串行做，所以结果与逐条跑逐字相同。单条抛异常当「没抽到」，
-        不能因为一条消息把整批回填拖垮。
-        """
+        """并发预取事件；截止后不再采纳模型结果，未完成条目只用规则结果。"""
         queue = list(items)
         if not queue:
             return {}
+        with self._events_state_lock:
+            self._events_sequence += 1
+            sequence = self._events_sequence
         model_available = self._events_model_available()
-        # KS-T5 埋点：worker 线程不继承 ContextVar，提交前在主线程取 parent，
-        # take() 内 bind_parent 显式接上；关闭态 current_run_id() 为 None，零开销。
-        pool_parent = tracing.current_run_id()
-
-        def take(item: dict[str, Any]) -> list[dict[str, Any]]:
+        def take(item: dict[str, Any]) -> tuple[list[dict[str, Any]], str | None, float]:
             with tracing.bind_parent(pool_parent):
                 with tracing.span("events.prefetch.item"):
-                    # 取文本也一并纳入兜底：任何一条取不到文本都不该拖垮整批回填。
                     try:
                         text = str(getattr(item.get("message"), "text", "") or "")
                         if not text.strip():
-                            return []
-                        return self._events_for_text(text, model_available=model_available)
+                            return [], "", time.monotonic()
+                        # A3：预取阶段只跑规则底座；模型请求统一由下面的一次批补抽承担，
+                        # 避免每条先单独请求再叠加批请求（N+1）。
+                        events, error = self._events_for_text_status(
+                            text,
+                            model_budget=model_budget,
+                            deadline=deadline,
+                            model_available=False,
+                        )
+                        return events, error, time.monotonic()
                     except Exception:  # noqa: BLE001 - 单条失败只少这条的时间/地点，回填照走
                         LOGGER.warning("历史摘要取事件失败，本条按规则结果处理", exc_info=True)
-                        return []
+                        return [], "", time.monotonic()
 
-        with tracing.span("events.prefetch", queue_n=len(queue),
-                          workers=min(EVENT_PREFETCH_WORKERS, len(queue))):
-            with ThreadPoolExecutor(max_workers=min(EVENT_PREFETCH_WORKERS, len(queue))) as pool:
-                results = list(pool.map(take, queue))
+        workers = min(EVENT_PREFETCH_WORKERS, len(queue))
+        pool = ThreadPoolExecutor(max_workers=workers)
+        results = {}
+        futures = []
+        try:
+            with tracing.span("events.prefetch", queue_n=len(queue), workers=workers) as pool_parent:
+                futures = [pool.submit(take, item) for item in queue]
+                try:
+                    timeout = None if deadline is None else max(0.0, deadline - time.monotonic())
+                    done, _ = wait(futures, timeout=timeout)
+                    for future in done:
+                        if future.cancelled():
+                            continue
+                        try:
+                            events, error, finished_at = future.result()
+                        except Exception:  # noqa: BLE001 - 单条 worker 异常隔离
+                            LOGGER.warning("历史摘要预取结果读取失败", exc_info=True)
+                            continue
+                        with self._events_state_lock:
+                            accepted = sequence == self._events_sequence and (
+                                deadline is None or finished_at < deadline
+                            )
+                            if accepted and error is not None:
+                                self._note_events_error(error)
+                        if accepted:
+                            results[future] = events
+                finally:
+                    for future in futures:
+                        if not future.done():
+                            future.cancel()
+        finally:
+            pool.shutdown(wait=False, cancel_futures=True)
+
+        # A3 批级补抽（W175 建、W258 扩）：模型可用时，整批里「规则没抽到事件」或
+        # 「任一事件置信度不是 high」的条目都入批，单条也发；整批均达标（全部 high）
+        # 才零调用。同正文不同记录按 entry_id（1-based 位置）各自对齐，不再按原文
+        # 字符串合并。C 模糊时间语义由同一批响应完成（prompt 已含截止/晚自习后/
+        # 绝对日期优先规则），不再逐条追加模糊时间模型调用。失败静默保留上面的
+        # 规则/逐条结果并把原因写进 meta。代际与 deadline 口径与逐条采纳一致。
+        if model_available:
+            supplement_entries: list[tuple[str, list[dict[str, Any]]]] = []
+            entry_items = []
+            entry_targets: list[tuple[Any, bool]] = []
+            for item, future in zip(queue, futures):
+                events = results.get(future)
+                try:
+                    text = str(getattr(item.get("message"), "text", "") or "")
+                except Exception:  # noqa: BLE001 - 取不到文本的条目不参与补抽
+                    continue
+                fuzzy_needs_batch = fuzzy_batch_text(text)
+                if events and not fuzzy_needs_batch and all(
+                    str(event.get("confidence") or "low") == "high" for event in events
+                ):
+                    continue
+                if text.strip():
+                    supplement_entries.append((text, events or []))
+                    entry_items.append((str(item.get("msg_id") or ""), text))
+                    entry_targets.append((future, fuzzy_needs_batch))
+            if supplement_entries and (
+                deadline is None or time.monotonic() < deadline
+            ):
+                with bind_request(self._event_cost) as request:
+                    supplements, supplement_error = batch_supplement_events(
+                        supplement_entries, self.settings, deadline=deadline
+                    )
+                self._save_event_job("batch", request, entry_items)
+                with self._events_state_lock:
+                    still_current = sequence == self._events_sequence and (
+                        deadline is None or time.monotonic() < deadline
+                    )
+                    if still_current and supplement_error:
+                        self._note_events_error(supplement_error)
+                if still_current and supplements:
+                    for entry_id, (future, fuzzy) in enumerate(entry_targets, start=1):
+                        extra = supplements.get(entry_id)
+                        if extra:
+                            base = results.get(future) or []
+                            merger = merge_fuzzy_model_events if fuzzy else merge_model_events
+                            results[future] = merger(base, extra)
+
         prefetched: dict[int, list[dict[str, Any]]] = {}
-        for item, events in zip(queue, results):
+        for item, future in zip(queue, futures):
+            events = results.get(future)
+            if events is None:
+                try:
+                    events = extract_events(
+                        str(getattr(item.get("message"), "text", "") or ""), min_level="low"
+                    )
+                except Exception:  # noqa: BLE001 - 单条规则兜底失败不得中断整批回填
+                    LOGGER.warning("历史摘要规则兜底取事件失败，本条按无事件处理", exc_info=True)
+                    events = []
             item[PREFETCHED_EVENTS] = events
             prefetched[id(item)] = events
         return prefetched
@@ -851,6 +1022,7 @@ class DigestService:
         *,
         not_before: dt.datetime | None = None,
         model_budget: float | None = None,
+        deadline: float | None = None,
     ) -> str:
         """把抽出来的时间/地点并进条目；返回最高置信度（无事件给空串）。
 
@@ -863,13 +1035,140 @@ class DigestService:
             return ""
         events = item.get(PREFETCHED_EVENTS)
         if events is None:
-            events = self._events_for_text(text, model_budget=model_budget)
+            with bind_request(self._event_cost) as request:
+                events = self._events_for_text(
+                    text, model_budget=model_budget, deadline=deadline
+                )
+            self._save_event_job(
+                "single", request, [(str(item.get("msg_id") or ""), text)], digest_id=_EVENT_DIGEST.get(),
+            )
+        return self._apply_events(item, events, not_before=not_before)
+
+    def _apply_events(self, item, events, *, not_before=None) -> str:
+        # 批补抽、逐条模型和规则兜底都已结束；此处统一重算，避免字段补全后分数过期。
+        events = score_events(events, str(item["message"].text or ""))
+        item["event_score"] = max((event["score"] for event in events), default=0.0)
         return merge_extracted_event(
             item, events, not_before=not_before, confidence_rank=CONFIDENCE_RANK
         )
 
+    def _save_event_job(self, kind, request, entries, *, digest_id=0) -> None:
+        if request.ready_at is None or not entries:
+            return
+        try:
+            ids, texts = zip(*entries)
+            inputs = self._event_cost.list_inputs(ids, texts, digest_id=digest_id)
+            self._event_cost.save_job(kind, request, inputs)
+        except sqlite3.Error:
+            self.logger.warning("事件待补记录暂时写不进去，本轮保留规则结果")
+
+    def _run_event_jobs(self) -> None:
+        deadline = time.monotonic() + _EVENT_REPLAY_SECONDS
+        for _ in range(_EVENT_REPLAY_LIMIT):
+            if time.monotonic() >= deadline:
+                return
+            try:
+                job = self._event_cost.claim_job()
+                if job is None:
+                    return
+                try:
+                    self._replay_event_job(job, deadline)
+                except Exception:  # noqa: BLE001 - 补跑失败不能中断调度
+                    self._event_cost.finish_job(job, time.time() + 60)
+                    self.logger.warning("事件补跑失败，已留待下一轮")
+                    return
+            except sqlite3.Error:
+                self.logger.warning("事件补跑队列暂时无法访问")
+                return
+
+    def _replay_event_job(self, job, deadline) -> None:
+        reference = dt.datetime.fromisoformat(job["reference"])
+        archive = {}
+        items = []
+        entries = []
+        for digest_id, msg_id, fingerprint in json.loads(job["inputs"]):
+            if time.monotonic() >= deadline:
+                self._event_cost.finish_job(job, time.time() + 60)
+                return
+            if digest_id not in archive:
+                digest = self.store.get_digest(digest_id) or {}
+                archive[digest_id] = {
+                    (str(row.get("msg_id") or ""), source_fingerprint(str(row.get("text") or ""))): row
+                    for row in digest.get("items", []) if isinstance(row, dict)
+                }
+            row = archive[digest_id].get((msg_id, fingerprint))
+            if row is None:
+                # 批编号依赖全部有序输入；源记录删了或内容变了，就废止原任务。
+                self.logger.info("事件补跑源归档已不存在或正文已变更")
+                self._event_cost.finish_job(job, deadline=deadline)
+                return
+            item = payload_to_item(row)
+            text = item["message"].text
+            items.append((digest_id, item))
+            entries.append((text, extract_events(text, now=reference, min_level="low")))
+        if not entries:
+            self._event_cost.finish_job(job, deadline=deadline)
+            return
+        with bind_request(self._event_cost) as request:
+            if job["kind"] == "batch":
+                supplements, error = batch_supplement_events(
+                    entries, self.settings, now=reference, deadline=deadline,
+                )
+            else:
+                events, error = extract_events_llm_status(
+                    entries[0][0], self.settings, now=reference, deadline=deadline,
+                )
+                supplements = {1: events} if events else {}
+        if request.ready_at is not None or error:
+            self._event_cost.finish_job(job, request.ready_at or (time.time() + 60))
+            return
+        tasks = []
+        for index, ((digest_id, item), (text, rules)) in enumerate(zip(items, entries), start=1):
+            extra = supplements.get(index)
+            if extra:
+                fuzzy = job["kind"] == "batch" and fuzzy_batch_text(text)
+                merger = merge_fuzzy_model_events if fuzzy else merge_model_events
+                task = self._event_replay_task(digest_id, item, merger(rules, extra))
+                if task is not None:
+                    tasks.append(task)
+        self._event_cost.finish_job(job, tasks=tasks, deadline=deadline)
+
+    def _event_replay_task(self, digest_id, item, events):
+        level = self._apply_events(item, events, not_before=self.now())
+        due = item.get("deadline_dt")
+        stamp = self.now()
+        if not isinstance(due, dt.datetime) or due < stamp:
+            return None
+        if not is_task_eligible(item, self.settings) or self._event_level_blocks(level, item):
+            return None
+        message = item["message"]
+        summary = str(item.get("summary") or message.text[:60])
+        if "链路自测" in summary or "链路自测" in message.text:
+            return None
+        classification = classify_task_item(item, self.settings)
+        status = str(classification.get("status") or "open")
+        confidence = min(float(classification.get("confidence") or 0.0),
+                         schedule.EVENT_CONFIDENCE_CAP.get(level, 1.0))
+        return {
+            "key": item["msg_id"], "digest_id": digest_id, "summary": summary,
+            "action": str(item.get("action") or ""), "audience": str(item.get("audience") or ""),
+            "condition": str(item.get("condition") or ""), "category": item["category"],
+            "importance": item["importance"], "details": json.dumps(item["details"], ensure_ascii=False),
+            "deadline": iso(due), "stamp": iso(stamp), "sender": str(message.sender or ""),
+            "groups": json.dumps([item["group_name"]] if item["group_name"] else [], ensure_ascii=False),
+            "evidence": str(item.get("evidence") or ""), "status": status, "confidence": confidence,
+            "source": str(classification.get("source") or "qq_message"),
+            "event_detail": json.dumps({"status": status, "confidence": confidence,
+                                         "reason": classification.get("reason", "")}, ensure_ascii=False),
+        }
+
     def _event_level_blocks(self, event_level: str, item: Mapping[str, Any]) -> bool:
-        return event_level_blocks(event_level, item)
+        # 保留调用签名；只替换原来「靠抽取时间晋级的纯信息」门槛，明确行动仍照旧。
+        if not item.get("event_deadline") or str(item.get("action") or ""):
+            return False
+        if str(item.get("category") or "info") in {"urgent", "action"}:
+            return False
+        return _as_float(item.get("event_score")) < self.settings.event_min_score
 
     def _task_url(self, task_id: Any) -> str:
         base = str(self.store.meta_get("web_base_url", "") or "")
@@ -978,6 +1277,47 @@ class DigestService:
         self._warned[text] = (signature, now)
         self.logger.warning(text)
 
+    def _daily_copy_worker(
+        self, digest: Digest, tasks: Sequence[Mapping[str, Any]], now: dt.datetime
+    ) -> str:
+        deadlines = [task.get("_deadline") for task in tasks]
+
+        def submit(messages: list[dict[str, str]], *, deadline: float) -> Future[str]:
+            result: Future[str] = Future()
+            try:
+                result.set_result(
+                    chat_completion(
+                        self.settings,
+                        messages,
+                        timeout=45,
+                        max_tokens=16,
+                        deadline=deadline,
+                    )
+                )
+            except Exception as error:
+                result.set_exception(error)
+            return result
+
+        body = digest.body
+        rewritten = rewrite_daily_copy(
+            body,
+            today=now.date(),
+            deadlines=deadlines,
+            titles=[str(task.get("summary") or task.get("action") or "") for task in tasks],
+            submit=submit,
+            budget=45,
+        )
+        if rewritten == body:
+            return ""
+        _, separator, remainder = rewritten.partition("\n\n")
+        lead = remainder.partition("\n\n")[0] if separator else ""
+        # 开场白里出现标题或数字就整句弃用：编错时间比没有开场白更糟。
+        if not lead or any(title and title in lead for title in (
+            str(task.get("summary") or task.get("action") or "") for task in tasks
+        )) or any(char.isdigit() for char in lead):
+            return ""
+        return lead
+
     def _maybe_deadline_reminders(self, now: dt.datetime | None = None) -> None:
         stamp = now or self.now()
         if not self.settings.deadline_reminders_enabled:
@@ -1009,6 +1349,45 @@ class DigestService:
                 continue
             title = "今日截止" if kind == "morning" else "截止提醒"
             digest = self._reminder_digest(kind, items, stamp)
+            if kind == "morning" and self.settings.daily_copy_enabled and self.settings.llm_active:
+                event_ids = ",".join(sorted(str(task.get("id") or task.get("task_key") or "") for task in items))
+                copy_key = "%s:%s:%s" % (key, event_ids, stamp.date().isoformat())
+                copy_line = self._daily_copy_results.get(copy_key)
+                if copy_line is None:
+                    pending = self._daily_copy_pending.get(copy_key)
+                    if pending is None:
+                        try:
+                            if self._daily_copy_executor is None:
+                                self._daily_copy_executor = ThreadPoolExecutor(
+                                    max_workers=1, thread_name_prefix="daily-copy"
+                                )
+                            future = self._daily_copy_executor.submit(
+                                self._daily_copy_worker, digest, items, stamp
+                            )
+                            self._daily_copy_pending[copy_key] = (future, time.monotonic() + 50)
+                            continue
+                        except Exception:
+                            self.logger.warning("截止提醒文案任务无法启动，改用原模板。", exc_info=True)
+                            self._daily_copy_results[copy_key] = ""
+                    else:
+                        future, deadline = pending
+                        if not future.done() and time.monotonic() < deadline:
+                            continue
+                        if not future.done():
+                            future.cancel()
+                            self.logger.info("截止提醒文案超时，改用原模板。")
+                        else:
+                            try:
+                                copy_line = future.result()
+                            except Exception:
+                                self.logger.warning("截止提醒文案任务失败，改用原模板。", exc_info=True)
+                        self._daily_copy_results[copy_key] = copy_line or ""
+                        self._daily_copy_pending.pop(copy_key, None)
+                copy_line = self._daily_copy_results.get(copy_key, copy_line or "")
+                if copy_line:
+                    header, separator, items_text = digest.body.partition("\n\n")
+                    if separator:
+                        digest.body = "%s\n\n%s\n\n%s" % (header, copy_line, items_text)
             if not self._deliver_digest(digest, dedupe_key="deadline:%s:%s" % (kind, stamp.strftime("%Y-%m-%d")), now=stamp):
                 self.logger.warning("截止提醒投递失败，保留待下次重试。")
                 continue

@@ -7,11 +7,11 @@
 
 from __future__ import annotations
 
-import base64
 import hashlib
 import ipaddress
 import json
 import logging
+import time
 import os
 import re
 import socket
@@ -23,9 +23,11 @@ import urllib.request
 import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Iterable
+from typing import Any, Mapping, Callable, Iterable, Sequence
 from xml.etree import ElementTree
 
+from noticehub.application.event_cost import reserve_attempt
+from noticehub.application.pipeline_metrics import record_model_call
 from noticehub.domain.time import iso
 from noticehub.infrastructure.clock import SystemClock
 from noticehub.platform.retry import (
@@ -36,7 +38,53 @@ from noticehub.platform.retry import (
 )
 from noticehub.platform import tracing
 
+_SECRET_FIELD = (
+    r"(?:(?:noticehub|qq_digest|dashscope|openai|deepseek|anthropic|access|refresh|client|web|bot|user|db)[_-]?)*"
+    r"(?:token|secret|password|passwd|pwd|cookie|set[-_]cookie|api[-_]?key|auth|"
+    r"session(?:[-_]?id)?|signature|private[-_]?key)"
+    r"|(?:[a-z0-9_.-]*[-_.])?authorization|x[-_]api[-_]key"
+)
+_LLM_SECRET_KEY = re.compile(_SECRET_FIELD, re.IGNORECASE)
+_VISION_NOTE = "图片未发送到模型：为保护隐私，当前版本不支持视觉模型外发；请复制图片文字后重试。"
+_LLM_HEADER = re.compile(
+    r"(?im)^(\s*(?:cookie|set-cookie|authorization|proxy-authorization|x-api-key)[ \t]*:[ \t]*)[^\r\n]+"
+)
+_LLM_AUTH_FIELD = re.compile(
+    r'''(?i)(?<![a-z0-9_.-])(["']?(?:[a-z0-9_.-]*[-_.])?authorization["']?[^\S\r\n]*[:=：][^\S\r\n]*)'''
+    r'''(?:"(?:\\[^\r\n]|[^"\\\r\n])*"|'(?:\\[^\r\n]|[^'\\\r\n])*'|[^\r\n,;，；]+)'''
+)
+_LLM_SECRET_PAIR = re.compile(
+    rf'''(?i)(?<![\w.-])(["']?(?:{_SECRET_FIELD})["']?[ \t]*[:=：][ \t]*)'''
+    r'''("(?:\\[^\r\n]|[^"\\\r\n])*"|'(?:\\[^\r\n]|[^'\\\r\n])*'|'''
+    r'''(?:(?:bearer|basic|token)[ \t]+)?[^\s,;&"'<>]+)'''
+)
+_LLM_AUTH = re.compile(r"(?i)\b(bearer|basic)[ \t]+[A-Za-z0-9._~+/=\-]{6,}")
+
+
+def _redact_llm_text(text: str) -> str:
+    text = _LLM_HEADER.sub(r"\g<1>***", text)
+    text = _LLM_AUTH_FIELD.sub(r"\g<1>***", text)
+    text = _LLM_SECRET_PAIR.sub(r"\g<1>***", text)
+    return _LLM_AUTH.sub(r"\g<1> ***", text)
+
 LOGGER = logging.getLogger(__name__)
+
+
+def sanitize_llm_value(value: Any, *, key: str = "") -> Any:
+    """只在模型出站前打码，不改变业务对象和模型返回。"""
+    if _LLM_SECRET_KEY.search(key):
+        return "***"
+    if isinstance(value, dict):
+        return {str(name): sanitize_llm_value(item, key=str(name)) for name, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [sanitize_llm_value(item, key=key) for item in value]
+    if isinstance(value, str):
+        return _redact_llm_text(value)
+    return value
+
+
+def sanitize_llm_messages(messages: list[dict]) -> list[dict]:
+    return sanitize_llm_value(messages)
 
 # ---------------------------------------------------------------- 对外常量
 TEXT_EXTS = frozenset({".txt", ".md", ".csv", ".json", ".log", ".htm", ".html"})
@@ -826,6 +874,30 @@ def download(
 
 
 # ---------------------------------------------------------------- 模型调用
+def post_chat(
+    endpoint: str, body: Mapping[str, Any], key: str, timeout: float, *, deadline: float | None = None,
+    msg_ids: Sequence[str] = (),
+) -> bytes:
+    headers = {"Content-Type": "application/json"}
+    if key:
+        headers["Authorization"] = "Bearer %s" % key
+    request = urllib.request.Request(
+        endpoint,
+        data=json.dumps(body, ensure_ascii=False).encode("utf-8"),
+        headers=headers,
+        method="POST",
+    )
+    reserve_attempt()
+    if deadline is not None:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise LLMRequestError("大模型请求预算已耗尽")
+        timeout = min(timeout, remaining)
+    record_model_call(stage="attachments", msg_ids=msg_ids)
+    with urllib.request.urlopen(request, timeout=timeout) as response:  # noqa: S310
+        return response.read()
+
+
 def chat_completion(
     settings: Any,
     messages: list[dict],
@@ -837,6 +909,8 @@ def chat_completion(
     temperature: float = 0.1,
     thinking_fallback: bool = False,
     min_timeout: int = 15,
+    deadline: float | None = None,
+    msg_ids: Sequence[str] = (),
 ) -> str:
     """调一次 OpenAI 兼容的 chat/completions。
 
@@ -855,42 +929,39 @@ def chat_completion(
         # 有的推理模型（本机 Ollama 的 qwen3.5 等）不认 enable_thinking，
         # 会把 max_tokens 全花在 reasoning 上、content 返回空串；这一档必须带上。
         "reasoning_effort": "none",
-        "messages": messages,
+        "messages": sanitize_llm_messages(messages),
     }
-    if max_tokens is not None:
-        payload["max_tokens"] = int(max_tokens)
     if name.lower().startswith("qwen3"):
         payload["enable_thinking"] = False
     if response_format:
         payload["response_format"] = response_format
+    payload = sanitize_llm_value(payload)
+    # max_tokens 是整数预算，不是凭据；不改变共享脱敏器对 token 字段的保护。
+    if max_tokens is not None:
+        payload["max_tokens"] = int(max_tokens)
     budget = max(int(min_timeout), int(timeout))
-    headers = {"Content-Type": "application/json"}
-    if key:
-        headers["Authorization"] = "Bearer %s" % key
 
     def _post(body: dict[str, Any]) -> str:
-        request = urllib.request.Request(
-            endpoint,
-            data=json.dumps(body, ensure_ascii=False).encode("utf-8"),
-            headers=dict(headers),
-            method="POST",
-        )
+        limit = budget
+        if deadline is not None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise LLMRequestError("大模型请求预算已耗尽")
+            limit = min(limit, remaining)
         # KS-T5 埋点：只包裹 urlopen+read，不改业务逻辑；attempt 由 _attempt 闭包计数。
-        with tracing.span("llm.http", transport="urllib", budget=budget, attempt=attempt_no) as _rid:
+        with tracing.span("llm.http", transport="urllib", budget=limit, attempt=attempt_no) as _rid:
             try:
-                with urllib.request.urlopen(request, timeout=budget) as response:
-                    raw = response.read().decode("utf-8", errors="replace")
+                raw = post_chat(endpoint, body, key, limit, deadline=deadline, msg_ids=msg_ids).decode("utf-8", errors="replace")
             except urllib.error.HTTPError as error:
-                detail = error.read().decode("utf-8", errors="replace")[:300]
                 raise LLMRequestError(
-                    "大模型 HTTP %s: %s" % (error.code, detail), status=int(error.code)
+                    "大模型 HTTP %s，请检查模型端点或稍后重试" % error.code, status=int(error.code)
                 ) from error
             except (urllib.error.URLError, TimeoutError, OSError) as error:
-                raise LLMRequestError("大模型请求失败：%s" % error) from error
+                raise LLMRequestError("大模型连接失败，请检查模型端点或稍后重试") from error
         try:
             body = json.loads(raw)
         except json.JSONDecodeError as error:
-            raise LLMResponseError("大模型返回非 JSON：%s" % error) from error
+            raise LLMResponseError("大模型返回非 JSON，请稍后重试") from error
         try:
             message = body["choices"][0]["message"]
         except (KeyError, IndexError, TypeError) as error:
@@ -917,12 +988,22 @@ def chat_completion(
             LOGGER.warning("模型不支持 response_format（HTTP %s），去掉后重试一次", error.status)
             return _post({key: value for key, value in payload.items() if key != "response_format"})
 
+    backoff = float(getattr(settings, "llm_retry_backoff", 1.5) or 0.0)
+
+    def should_retry(error: BaseException) -> bool:
+        if deadline is not None:
+            # 重试器的最大抖动等于 backoff；没空间退避，就交给下轮调度。
+            remaining = deadline - time.monotonic()
+            if remaining <= max(0.0, backoff) * (2 ** max(0, attempt_no - 1) + 1):
+                return False
+        return llm_should_retry(error)
+
     try:
         return call_with_retries(
             _attempt,
             retries=int(getattr(settings, "llm_max_retries", 2) or 0),
-            backoff=float(getattr(settings, "llm_retry_backoff", 1.5) or 0.0),
-            should_retry=llm_should_retry,
+            backoff=backoff,
+            should_retry=should_retry,
             logger=LOGGER,
             label="视觉/文档模型",
         )
@@ -967,7 +1048,7 @@ def _format_document_reply(reply: str) -> str:
     return "\n".join(lines).strip() or raw
 
 
-def summarize_document(text: str, settings: Any, name: str) -> str:
+def summarize_document(text: str, settings: Any, name: str, *, msg_id: str = "") -> str:
     body = str(text or "")
     prompt = DOC_PROMPT.format(name=name or "未知文件", body=body)
     reply = chat_completion(
@@ -980,45 +1061,21 @@ def summarize_document(text: str, settings: Any, name: str) -> str:
         timeout=int(getattr(settings, "llm_timeout", 60) or 60),
         max_tokens=2400,
         thinking_fallback=True,   # 本机推理模型会把正文放进 thinking，别让摘要变成空串
+        msg_ids=(msg_id,) if msg_id else (),
     )
     return _format_document_reply(reply)
 
 
-def _image_media_type(suffix: str) -> tuple[str, str]:
-    cleaned = (suffix or "").lower().lstrip(".")
-    if cleaned == "jpg":
-        cleaned = "jpeg"
-    return cleaned, "image/%s" % cleaned
-
-
 def image_bytes_text(raw: bytes, suffix: str, settings: Any) -> str:
+    """图片不发送到模型；不可识别时返回空串，提示只写日志。"""
     if not raw:
         return ""
-    media, mime = _image_media_type(suffix)
-    data_url = "data:%s;base64,%s" % (mime, base64.b64encode(raw).decode("ascii"))
-    messages = [
-        {"role": "system", "content": SUMMARY_SYSTEM_PROMPT},
-        {
-            "role": "user",
-            "content": [
-                {"type": "text", "text": IMAGE_PROMPT},
-                {"type": "image_url", "image_url": {"url": data_url}},
-            ],
-        },
-    ]
-    return chat_completion(
-        settings,
-        messages,
-        model=str(getattr(settings, "vision_model", "") or ""),
-        timeout=max(15, int(getattr(settings, "http_timeout", 15) or 15) * 5),
-        max_tokens=2000,
-        thinking_fallback=True,   # 同上：视觉模型也可能只把正文写进 thinking
-    )
+    LOGGER.info("%s", _VISION_NOTE)
+    return ""
 
 
 def image_text(path: Path, settings: Any) -> str:
-    raw = Path(path).read_bytes()
-    return image_bytes_text(raw, Path(path).suffix, settings)
+    return image_bytes_text(Path(path).read_bytes(), Path(path).suffix, settings)
 
 
 def is_meaningful_text(text: str) -> bool:
@@ -1030,6 +1087,7 @@ def is_meaningful_text(text: str) -> bool:
 
 def pdf_ocr_text(path: Path, settings: Any) -> str:
     if not getattr(settings, "vision_active", False):
+        LOGGER.info("%s 扫描 PDF 不进入视觉识别。", _VISION_NOTE)
         return ""
     try:
         import pypdfium2  # noqa: PLC0415 - 可选依赖

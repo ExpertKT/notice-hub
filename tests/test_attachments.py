@@ -396,6 +396,32 @@ class WorkerTest(WorkerCase):
         self.assertIn("扫描件要求", record["source_text"])
         self.assertIn("截止时间：11月21日", record["content"])
 
+    def test_scan_without_vision(self) -> None:
+        attachment = file_attachment("扫描通知.pdf", 2048)
+        patcher, _ = self.download_stub(lambda dest: dest.write_bytes(b"%PDF-1.4"))
+        with (
+            patcher,
+            mock.patch.object(Settings, "vision_active", new_callable=mock.PropertyMock, return_value=False),
+            mock.patch.object(att, "extract_text", return_value=""),
+            mock.patch.object(att, "summarize_document") as summarize,
+            self.assertLogs(att.__name__, level="INFO") as logs,
+        ):
+            record = self.worker().process(attachment)
+
+        summarize.assert_not_called()
+        pdf_note = "扫描 PDF 不进入视觉识别。"
+        self.assertIn(pdf_note, "\n".join(logs.output))
+        self.assertEqual([record], self.records)
+        self.assertEqual("", record["source_text"])
+        self.assertIn("未能解析出文字", record["content"])
+        self.assertNotIn("扫描 PDF 未识别", record["content"])
+        note = "图片未发送到模型：为保护隐私，当前版本不支持视觉模型外发；请复制图片文字后重试。"
+        self.assertIn(note, "\n".join(logs.output))
+        self.assertNotIn(note, self.records[0]["content"])
+        self.assertNotIn(note, self.records[0]["source_text"])
+        self.assertNotIn(pdf_note, self.records[0]["content"])
+        self.assertNotIn(pdf_note, self.records[0]["source_text"])
+
     def test_image_record_uses_vision_text(self) -> None:
         attachment = image_attachment(group_name="电气学院2026级群")
         patcher, saved = self.download_stub(lambda dest: dest.write_bytes(b"\xff\xd8\xff"))
@@ -584,10 +610,75 @@ class CrossGroupDedupeTest(TempDirCase):
         self.assertEqual(1, len(kept))
         self.assertEqual([], suppressed)
 
+    def test_history_matching_skips_empty_keys_and_preserves_first_metadata(self) -> None:
+        text = "请大家今天17:00前提交纸质材料"
+        candidate = self.item(text, "A群")
+        history = [
+            dict(text="!!!", summary="", group="空记录", ts="bad"),
+            dict(text="", summary=text, group="首条命中", ts="t1"),
+            dict(text=text, summary="后续记录", group="后续命中", ts="t2"),
+        ]
+        kept, suppressed = filter_recent_duplicates([candidate], history, self.settings)
+        self.assertEqual([], kept)
+        self.assertEqual("首条命中", suppressed[0]["suppressed_duplicate"]["group"])
+        self.assertEqual(text, suppressed[0]["suppressed_duplicate"]["summary"])
+        self.assertEqual("t1", suppressed[0]["suppressed_duplicate"]["ts"])
+
+    def test_short_similar_text_is_not_suppressed(self) -> None:
+        candidate = self.item("临时通知甲乙丙丁", "A群")
+        history = [dict(text="临时通知甲乙丙戊", group="B群", ts="t1")]
+        kept, suppressed = filter_recent_duplicates([candidate], history, self.settings)
+        self.assertEqual([candidate], kept)
+        self.assertEqual([], suppressed)
+
+    def test_invalid_dedupe_hours_disable_history(self) -> None:
+        settings = settings_for(self.root, dedupe_hours="bad")
+        text = "请大家今天17:00前提交材料"
+        kept, suppressed = filter_recent_duplicates([self.item(text, "A群")], [dict(text=text)], settings)
+        self.assertEqual(1, len(kept))
+        self.assertEqual([], suppressed)
+
     def test_similar_text_helper(self) -> None:
         self.assertIs(True, similar_text("abcdef", "abcdef"))
         self.assertIs(False, similar_text("abcdef", "zzzzzz"))
         self.assertIs(True, similar_text("a" * 30 + "通知", "a" * 30 + "通知（重复）"))
+
+
+class DedupeItemsFaultToleranceTest(TempDirCase):
+    """dedupe_items 异常入参容错：坏条目跳过不抛，好条目照常合并。"""
+
+    def item(self, text: str, group: str) -> dict:
+        analysis = analyze_message(Message(timestamp=None, sender="班长", text=text, source=group))
+        analysis["group_name"] = group
+        return analysis
+
+    def test_non_iterable_items_returns_empty(self) -> None:
+        self.assertEqual([], dedupe_items(None))  # type: ignore[arg-type]
+        self.assertEqual([], dedupe_items(12345))  # type: ignore[arg-type]
+
+    def test_non_mapping_entries_are_skipped(self) -> None:
+        good = self.item("请国家助学金公示名单中的同学今天17:00前交纸质材料", "group-A")
+        merged = dedupe_items([None, 42, "not-a-mapping", good])  # type: ignore[list-item]
+        self.assertEqual(1, len(merged))
+        self.assertEqual(["group-A"], merged[0]["duplicate_groups"])
+
+    def test_malformed_duplicate_groups_normalized(self) -> None:
+        text = "请国家助学金公示名单中的同学今天17:00前交纸质材料"
+        first = self.item(text, "group-A")
+        first["duplicate_groups"] = "bad-groups"
+        second = self.item(text, "group-B")
+        merged = dedupe_items([first, second])
+        self.assertEqual(1, len(merged))
+        self.assertEqual(["group-A", "group-B"], merged[0]["duplicate_groups"])
+
+    def test_duplicate_groups_int_does_not_raise(self) -> None:
+        text = "请国家助学金公示名单中的同学今天17:00前交纸质材料"
+        first = self.item(text, "group-A")
+        first["duplicate_groups"] = 7
+        second = self.item(text, "group-B")
+        merged = dedupe_items([first, second])
+        self.assertEqual(1, len(merged))
+        self.assertEqual(["group-A", "group-B"], merged[0]["duplicate_groups"])
 
 
 class ConfigTest(unittest.TestCase):
@@ -722,6 +813,73 @@ class AiPayloadTest(unittest.TestCase):
         self.assertEqual("none", captured["payload"]["reasoning_effort"])
         self.assertNotIn("enable_thinking", captured["payload"])
 
+    def test_prefixed_auth_body(self) -> None:
+        text = (
+            '原文：X-Proxy-Authorization: wrapper Token fixture-secret-a; 截止周三\n'
+            '原文："X-Forwarded-Authorization": "wrapper secret=fixture-secret-b, suffix"\n'
+            '附件Authorization: wrapper Token fixture-secret-c; 周四复核\n'
+            '转发X-Proxy-Authorization: wrapper Token fixture-secret-d; 周五提交\n'
+            '转发：X-Proxy-Authorization　：　wrapper Token fixture-secret-e; 周六确认\n'
+            '请交材料'
+        )
+        reply = mock.MagicMock()
+        reply.__enter__.return_value = reply
+        reply.read.return_value = b'{"choices":[{"message":{"content":"ok"}}]}'
+        for limit in (2400, None):
+            with (
+                self.subTest(max_tokens=limit),
+                mock.patch.object(att.urllib.request, "urlopen", return_value=reply) as urlopen,
+            ):
+                att.chat_completion(
+                    Settings(dashscope_api_key="key"), [{"role": "user", "content": text}], max_tokens=limit
+                )
+
+                payload = json.loads(urlopen.call_args.args[0].data)
+                content = payload["messages"][0]["content"]
+                self.assertNotIn("fixture-secret-a", content)
+                self.assertNotIn("fixture-secret-b", content)
+                self.assertNotIn("fixture-secret-c", content)
+                self.assertNotIn("fixture-secret-d", content)
+                self.assertNotIn("fixture-secret-e", content)
+                self.assertIn("周六确认", content)
+                self.assertIn("截止周三", content)
+                self.assertIn("周四复核", content)
+                self.assertIn("周五提交", content)
+                self.assertIn("请交材料", content)
+                if limit is None:
+                    self.assertNotIn("max_tokens", payload)
+                else:
+                    self.assertIs(type(payload["max_tokens"]), int)
+                    self.assertEqual(limit, payload["max_tokens"])
+
+    def test_quoted_secrets(self) -> None:
+        plain = "课程 token 用法与 password 示例，截止周五；authorization 和 x-api-key 只是字段名。"
+        rows = (
+            ("password='fixture secret'; 明天交材料", "password=***; 明天交材料"),
+            ('"access_token": "fixture token"; 周五复核', '"access_token": ***; 周五复核'),
+            ('原文：Authorization: "fixture auth"; 截止周三', '原文：Authorization: ***; 截止周三'),
+            ("原文：x-api-key='fixture key'; 周六确认", "原文：x-api-key=***; 周六确认"),
+            (r'''db_password='fixture \'quoted\' secret'; 下周提交''', "db_password=***; 下周提交"),
+            (plain, plain),
+        )
+        for text, expected in rows:
+            with self.subTest(text=text):
+                source = {"content": text, "metadata": {"api_key": "fixture structured", "count": 2}}
+                cleaned = att.sanitize_llm_value(source)
+                self.assertEqual(cleaned, {"content": expected, "metadata": {"api_key": "***", "count": 2}})
+                self.assertEqual(source, {"content": text, "metadata": {"api_key": "fixture structured", "count": 2}})
+
+        messages = [{"role": "user", "content": "\n".join(text for text, _expected in rows)}]
+        reply = mock.MagicMock()
+        reply.__enter__.return_value = reply
+        reply.read.return_value = b'{"choices":[{"message":{"content":"ok"}}]}'
+        with mock.patch.object(att.urllib.request, "urlopen", return_value=reply) as urlopen:
+            self.assertEqual(att.chat_completion(Settings(dashscope_api_key="key"), messages), "ok")
+        payload = json.loads(urlopen.call_args.args[0].data)
+        self.assertEqual(payload["messages"], [{"role": "user", "content": "\n".join(expected for _text, expected in rows)}])
+        self.assertEqual(payload["max_tokens"], 600)
+        self.assertEqual(messages[0]["content"], "\n".join(text for text, _expected in rows))
+
     def test_missing_key_sends_no_authorization_header(self) -> None:
         """本机 Ollama 不需要 key：没有 key 也要照发，只是不带 Authorization。"""
         captured: dict = {}
@@ -815,22 +973,25 @@ class AiPayloadTest(unittest.TestCase):
 
         self.assertIn("文件要点：下周三交", got)
 
-    def test_image_text_falls_back_to_thinking(self) -> None:
-        """视觉模型同理：content 空、正文在 thinking 里，也要取到文字。"""
-
-        def fake_urlopen(request, timeout=0):
-            reply = mock.MagicMock()
-            reply.__enter__.return_value = reply
-            reply.read.return_value = json.dumps(
-                {"choices": [{"message": {"content": "", "thinking": "周五交表"}}]}
-            ).encode("utf-8")
-            return reply
-
-        settings = Settings(dashscope_api_key="key")
-        with mock.patch.object(att.urllib.request, "urlopen", side_effect=fake_urlopen):
+    def test_image_stays_local(self) -> None:
+        settings = Settings(dashscope_api_key="key", vision_model="vision")
+        with (
+            mock.patch.object(att.urllib.request, "urlopen") as urlopen,
+            self.assertLogs(att.__name__, level="INFO") as logs,
+        ):
             got = att.image_bytes_text(b"\x89PNG\r\n\x1a\n", ".png", settings)
 
-        self.assertEqual("周五交表", got)
+        urlopen.assert_not_called()
+        self.assertEqual("", got)
+        self.assertIn("图片未发送到模型", "\n".join(logs.output))
+
+    def test_empty_image(self) -> None:
+        settings = Settings(dashscope_api_key="key", vision_model="vision")
+        with mock.patch.object(att.urllib.request, "urlopen") as urlopen:
+            got = att.image_bytes_text(b"", ".png", settings)
+
+        urlopen.assert_not_called()
+        self.assertEqual("", got)
 
 
 def user_turn() -> dict:

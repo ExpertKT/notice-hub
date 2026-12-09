@@ -171,8 +171,18 @@ def build_settings(
         deadline_reminders_enabled=parse_bool(
             env_value(source, "DEADLINE_REMINDERS", "1"), True
         ),
+        daily_copy_enabled=(
+            env_value(source, "DAILY_COPY_ENABLED", "false").strip().lower() in {"1", "true", "yes", "on"}
+        ),
         deadline_morning=env_value(source, "DEADLINE_MORNING", "07:30").strip() or "07:30",
         deadline_evening=env_value(source, "DEADLINE_EVENING", "21:00").strip() or "21:00",
+        event_min_score=min(
+            1.0, max(0.0, parse_float(env_value(source, "EVENT_MIN_SCORE", "0.75"), 0.75))
+        ),
+        event_cost_enabled=parse_bool(env_value(source, "EVENT_COST_ENABLED", "1"), True),
+        event_cache_seconds=max(0, parse_int(env_value(source, "EVENT_CACHE_SECONDS", "600"), 600)),
+        event_window_seconds=max(1, parse_int(env_value(source, "EVENT_WINDOW_SECONDS", "3600"), 3600)),
+        event_call_limit=max(0, parse_int(env_value(source, "EVENT_CALL_LIMIT", "60"), 60)),
         candidate_push_enabled=parse_bool(env_value(source, "CANDIDATE_PUSH", "1"), True),
         candidate_min_confidence=min(
             1.0, max(0.0, parse_float(env_value(source, "CANDIDATE_MIN_CONFIDENCE", "0.55"), 0.55))

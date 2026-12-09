@@ -10,7 +10,8 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-from qq_digest import Message
+from noticehub.application.pipeline_metrics import bind_store
+from noticehub.ingest.core import Message
 from noticehub.ingest.attachments import IMAGE_EXTS, Attachment
 from noticehub.platform.config import Settings, ensure_dirs
 from noticehub.platform.logging_setup import setup_logging
@@ -40,7 +41,9 @@ def load_settings(args: argparse.Namespace) -> Settings:
 def build_service(settings: Settings, *, console: bool = True) -> DigestService:
     ensure_dirs(settings)
     setup_logging(settings.log_dir, level=logging.INFO, console=console)
-    return DigestService(settings)
+    service = DigestService(settings)
+    bind_store(service.store)
+    return service
 
 
 def command_run(args: argparse.Namespace) -> int:

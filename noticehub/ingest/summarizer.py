@@ -1,9 +1,9 @@
 """消息摘要：把一批群消息筛成可推送的重点，并渲染成推送正文。
 
 设计上分三层：
-- 分析内核在 `qq_digest`（分词打分、中文时间解析、本地摘要、相似度、链接抽取），本模块只调用它。
+- 分析内核在 `noticehub.ingest.core`（分词打分、中文时间解析、本地摘要、相似度），本模块只调用它。
 - 本模块负责「哪些值得推」「跨群去重」「要不要问模型」「怎么排版」。
-- 除了调用模型和读配置，其余都是纯计算：同样输入必得同样输出，不写库、不写文件。
+- 默认除调用模型和读配置外均为纯计算；显式传入 store 时另记语义归并追溯，写入失败不改分类结果。
 
 分类与重要度的换算表只有一份，在 `store` 里；这里从那边取用同一个对象，不复制字面量。
 """
@@ -15,11 +15,15 @@ import html as html_module
 import logging
 import re
 from dataclasses import dataclass, field
+from difflib import SequenceMatcher
 from typing import Any, Iterable, Mapping, Sequence
 
-import qq_digest
+from noticehub.ingest import core as digest_core
 
 from noticehub.domain.eligibility import is_notice_item, is_quiet_group_item, is_task_eligible
+from noticehub.ingest.attachments import chat_completion
+from noticehub.ingest import llm_refine
+from noticehub.platform.jsonutil import first_json_array
 from noticehub.platform.retry import llm_should_retry
 from noticehub.infrastructure.sqlite.store import IMPORTANCE_BY_CATEGORY
 from noticehub.platform.timeutil import iso, now_local
@@ -29,6 +33,7 @@ __all__ = [
     "IMPORTANCE_BY_CATEGORY",
     "analyse_records",
     "build_digest",
+    "classify_boundary_pairs",
     "classify_task_item",
     "evidence_sentence",
     "filter_recent_duplicates",
@@ -93,6 +98,18 @@ PUSH_TEXT_LIMIT = 4500
 PUSH_SEGMENT_HEADER = 10
 
 
+_LINK_PATTERN = re.compile(r'''https?://[^\s<>"'\])）】]+''', re.IGNORECASE)
+
+
+def _extract_links(text: str) -> list[str]:
+    matches = _LINK_PATTERN.findall(text)
+    if len(matches) == 1:
+        return [matches[0].rstrip(".,;:!?")]
+    if not matches:
+        return matches
+    return list(dict.fromkeys([link.rstrip(".,;:!?") for link in matches]))
+
+
 def _first_text(*values: Any) -> str:
     """按顺序取第一个非空值并转成字符串。"""
     for value in values:
@@ -125,7 +142,7 @@ def _as_float(value: Any, default: float = 0.0) -> float:
 
 def _clock(value: dt.datetime | None) -> str:
     """把时间点格式成 `YYYY-MM-DD HH:MM`（无时分时省掉后半段）。"""
-    return qq_digest.format_deadline(value)
+    return digest_core.format_deadline(value)
 
 
 def _day_label(value: dt.datetime, now: dt.datetime) -> str:
@@ -205,14 +222,14 @@ class Digest:
                     "category": category,
                     "importance": _as_int(item.get("importance"), IMPORTANCE_BY_CATEGORY.get(category, 3)),
                     "score": _as_int(item.get("score"), 0),
-                    "summary": str(item.get("summary") or "").strip() or qq_digest.local_summary(text, None),
+                    "summary": str(item.get("summary") or "").strip() or digest_core.local_summary(text, None),
                     "audience": str(item.get("audience") or "").strip(),
                     "condition": str(item.get("condition") or "").strip(),
                     "details": details,
-                    "action": str(item.get("action") or "").strip() or qq_digest.local_action(text, None),
+                    "action": str(item.get("action") or "").strip() or digest_core.local_action(text, None),
                     "evidence": str(item.get("evidence") or "").strip(),
                     "deadline": _clock(item.get("deadline_dt")),
-                    "group": qq_digest.item_group(item),
+                    "group": digest_core.item_group(item),
                     "group_id": str(item.get("group_id") or ""),
                     "sender": str(getattr(message, "sender", "") or ""),
                     "text": text,
@@ -222,14 +239,14 @@ class Digest:
         return result
 
 
-def record_to_message(record: Mapping[str, Any]) -> qq_digest.Message:
+def record_to_message(record: Mapping[str, Any]) -> digest_core.Message:
     """库里的消息行 → 内核认的消息值对象。时间按 ts、received_at 依次回退。"""
-    stamp = qq_digest.parse_timestamp(record.get("ts"))
+    stamp = digest_core.parse_timestamp(record.get("ts"))
     if stamp is None:
-        stamp = qq_digest.parse_timestamp(record.get("received_at"))
+        stamp = digest_core.parse_timestamp(record.get("received_at"))
     if stamp is None:
         stamp = now_local()
-    return qq_digest.Message(
+    return digest_core.Message(
         timestamp=stamp,
         sender=_first_text(record.get("sender_name"), record.get("sender_id"), "群成员"),
         text=str(record.get("content") or ""),
@@ -241,8 +258,8 @@ def payload_to_item(entry: Mapping[str, Any]) -> dict[str, Any]:
     """归档条目 → 可再次渲染的条目（历史摘要回看时用）。"""
     item = dict(entry)
     text = str(entry.get("text") or "")
-    stamp = qq_digest.parse_timestamp(entry.get("created_at"))
-    item["message"] = qq_digest.Message(
+    stamp = digest_core.parse_timestamp(entry.get("created_at"))
+    item["message"] = digest_core.Message(
         timestamp=stamp,
         sender=str(entry.get("sender") or ""),
         text=text,
@@ -254,7 +271,7 @@ def payload_to_item(entry: Mapping[str, Any]) -> dict[str, Any]:
     item["category"] = category
     item["importance"] = _as_int(entry.get("importance"), IMPORTANCE_BY_CATEGORY.get(category, 3))
     item["score"] = _as_int(entry.get("score"), 0)
-    item["deadline_dt"] = qq_digest.parse_timestamp(entry.get("deadline"))
+    item["deadline_dt"] = digest_core.parse_timestamp(entry.get("deadline"))
     item["group_name"] = _first_text(entry.get("group"))
     item["group_id"] = str(entry.get("group_id") or "")
     item["msg_id"] = str(entry.get("msg_id") or "")
@@ -270,7 +287,7 @@ def analyse_records(records: Iterable[Mapping[str, Any]]) -> list[dict[str, Any]
     analyses: list[dict[str, Any]] = []
     for record in records:
         message = record_to_message(record)
-        analysis = qq_digest.analyze_message(message)
+        analysis = digest_core.analyze_message(message)
         analysis["msg_id"] = str(record.get("msg_id") or "")
         analysis["group_id"] = str(record.get("group_id") or "")
         analysis["group_name"] = _first_text(record.get("group_name"), record.get("group_id"))
@@ -399,13 +416,38 @@ def classify_task_item(item: Mapping[str, Any], settings: Any) -> dict[str, Any]
     }
 
 
+def _history_key(text: str) -> str:
+    retained = (char for char in text.lower() if char.isalnum() or char.isspace())
+    return " ".join("".join(retained).split())
+
+
+# ponytail: 历史比对仅取前3000字以封顶相似度代价，尾段差异暂不区分；需区分时改为分段比对。
+HISTORY_TEXT_LIMIT = 3000
+
+
+def _history_match(text: str, known: str) -> bool:
+    text, known = text[:HISTORY_TEXT_LIMIT], known[:HISTORY_TEXT_LIMIT]
+    if not text or not known:
+        return False
+    if text == known:
+        return True
+    short, long = sorted((text, known), key=len)
+    if len(short) < 12:
+        return False
+    if short in long and len(short) / len(long) >= 0.7:
+        return True
+    return SequenceMatcher(None, text, known).ratio() >= 0.88
+
+
 def filter_recent_duplicates(
     analyses: Sequence[dict[str, Any]],
     history: Sequence[Mapping[str, Any]],
     settings: Any,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """和最近已推过的内容比一遍，把重复的挑出来单独返回。"""
-    hours = _as_int(getattr(settings, "dedupe_hours", 6), 6)
+    # 回退默认值取 0 而不是 6：配置读不懂（非数字、None）时按「关掉历史去重」办，
+    # 宁可多推一条，也不要拿一个猜出来的窗口把用户的新通知吞掉。
+    hours = _as_int(getattr(settings, "dedupe_hours", 6), 0)
     if hours <= 0 or not history:
         return list(analyses), []
 
@@ -414,8 +456,9 @@ def filter_recent_duplicates(
         if not isinstance(entry, Mapping):
             continue
         candidate_text = _first_text(entry.get("text"), entry.get("summary"))
-        if candidate_text:
-            remembered.append((qq_digest.normalize_for_match(candidate_text), entry))
+        key = _history_key(candidate_text)
+        if key:
+            remembered.append((key, entry))
     if not remembered:
         return list(analyses), []
 
@@ -423,9 +466,9 @@ def filter_recent_duplicates(
     suppressed: list[dict[str, Any]] = []
     for analysis in analyses:
         message = analysis.get("message")
-        text = qq_digest.normalize_for_match(str(getattr(message, "text", "") or ""))
+        text = _history_key(str(getattr(message, "text", "") or ""))
         match = next(
-            (entry for known, entry in remembered if qq_digest.similar_text(text, known)),
+            (entry for known, entry in remembered if _history_match(text, known)),
             None,
         )
         if match is None:
@@ -529,9 +572,9 @@ def _complete_item(item: dict[str, Any], now: dt.datetime) -> dict[str, Any]:
         category = "info"
     item["category"] = category
     if not str(item.get("summary") or "").strip():
-        item["summary"] = qq_digest.local_summary(text, None)
+        item["summary"] = digest_core.local_summary(text, None)
     if not str(item.get("action") or "").strip():
-        item["action"] = qq_digest.local_action(text, None)
+        item["action"] = digest_core.local_action(text, None)
     item.setdefault("audience", "")
     item.setdefault("condition", "")
     details = item.get("details")
@@ -586,7 +629,7 @@ def _refine_with_model(
 
     notes: list[str] = []
     try:
-        refined = qq_digest.refine_with_dashscope(
+        refined = llm_refine.refine_with_dashscope(
             items,
             api_key,
             str(getattr(settings, "dashscope_model", "qwen-plus") or "qwen-plus"),
@@ -604,6 +647,197 @@ def _refine_with_model(
     return list(refined), True, "；".join(dict.fromkeys(notes)), False
 
 
+# ---------------------------------------------------------------------------
+# B：语义边界三分类（W175）。只有词面判定拿不准的「边界对」才问一次模型。
+
+_BOUNDARY_PROMPT = (
+    "给你若干对中文群消息（每对带 left_index / right_index，从 0 开始），"
+    "它们字面相似但不完全相同。逐对判断语义关系，只输出 JSON 数组，"
+    "不要解释、不要代码块围栏。每个元素的格式："
+    '{"left_index": 0, "right_index": 1, "verdict": "duplicate_merge"}\n'
+    "verdict 只能取三种：\n"
+    "- duplicate_merge：两条说的是同一件事（重发/转述），应合并成一条；\n"
+    "- reminder_keep_latest：后一条是对前一条的催办/更新，保留时间新的那条；\n"
+    "- distinct_keep_both：字面像但实际是不同事项，两条都保留。\n"
+    "每一对都必须给出一个 verdict，不许遗漏。"
+)
+
+_BOUNDARY_SCHEMA = {
+    "type": "json_schema",
+    "json_schema": {
+        "name": "boundary_verdicts",
+        "strict": True,
+        "schema": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "left_index": {"type": "integer"},
+                    "right_index": {"type": "integer"},
+                    "verdict": {
+                        "type": "string",
+                        "enum": ["duplicate_merge", "reminder_keep_latest", "distinct_keep_both"],
+                    },
+                },
+                "required": ["left_index", "right_index", "verdict"],
+                "additionalProperties": False,
+            },
+        },
+    },
+}
+
+_BOUNDARY_VERDICTS = frozenset({"duplicate_merge", "reminder_keep_latest", "distinct_keep_both"})
+
+
+def _boundary_pair(left: str, right: str) -> bool:
+    """词面去重拿不准的边界样本：ratio∈[0.6,0.88) 或包含但短侧占比<0.7。
+
+    与 digest_core.similar_text 同一归一化口径；已被它判同（相等/高相似）或
+    明显不同（ratio<0.6 且不含）的对都不进这里——那些不需要模型。
+    """
+    a = digest_core.normalize_for_match(left)
+    b = digest_core.normalize_for_match(right)
+    if not a or not b or a == b:
+        return False
+    if len(a) < 12 or len(b) < 12:
+        return False
+    if a in b or b in a:
+        shorter = min(len(a), len(b))
+        return shorter < 0.7 * max(len(a), len(b))
+    ratio = SequenceMatcher(None, a, b).ratio()
+    return 0.6 <= ratio < 0.88
+
+
+def _trace_semantic(store: Any, items: list[dict[str, Any]], results: Mapping[tuple[int, int], str], outcome: str) -> None:
+    if store is None or not results:
+        return
+    try:
+        from noticehub.application.decision_trace import record_step
+
+        reasons: dict[str, list[str]] = {}
+        for (left, right), reason in results.items():
+            for index, other in ((left, right), (right, left)):
+                msg_id = str(items[index].get("msg_id") or "")
+                if msg_id:
+                    reasons.setdefault(msg_id, []).append(f"{items[other].get('msg_id') or other}:{reason}")
+        for msg_id, entries in reasons.items():
+            record_step(store, msg_id, "semantic_merge", outcome, ";".join(entries))
+    except Exception as error:  # noqa: BLE001 - 可选追溯失败不改变分类，也不回显异常中的凭据
+        LOGGER.warning("语义归并追溯写入失败（%s）", type(error).__name__)
+
+
+def classify_boundary_pairs(
+    items: list[dict[str, Any]],
+    settings: Any,
+    *,
+    moment: dt.datetime | None = None,
+    store: Any = None,
+    deadline: float | None = None,
+) -> list[dict[str, Any]]:
+    """B：对词面去重后的边界样本做一次三分类，按裁决合并/保留。
+
+    没有边界对、模型不可用或调用失败时原样返回 ``items``（旧词面判定结果），
+    失败只 warning，不写 digest.llm_error——那是精炼线的字段，两条线各记各的。
+    整批边界对只发**一次**模型请求，走统一 chat_completion 出口。
+    deadline 沿用出口的绝对预算；store=None 不写追溯，旧调用行为不变。
+    """
+    if len(items) < 2:
+        return items
+    backend = str(getattr(settings, "llm_backend", "auto") or "auto").strip().lower() or "auto"
+    reason = ""
+    if not bool(getattr(settings, "llm_enabled", True)):
+        reason = "model_disabled"
+    elif backend not in LLM_BACKENDS:
+        reason = "unsupported_backend"
+    elif not str(getattr(settings, "dashscope_api_key", "") or "").strip() and backend not in KEYLESS_BACKENDS:
+        reason = "missing_api_key"
+    if reason and store is None:
+        return items
+
+    texts = [digest_core._item_text(item) for item in items]
+    pairs: list[tuple[int, int]] = []
+    for i in range(len(items)):
+        for j in range(i + 1, len(items)):
+            if texts[i] and texts[j] and _boundary_pair(texts[i], texts[j]):
+                pairs.append((i, j))
+    if not pairs:
+        return items
+    if reason:
+        _trace_semantic(store, items, dict.fromkeys(pairs, reason), "skip")
+        return items
+
+    lines = [
+        "left_index=%d：%s\nright_index=%d：%s" % (i, texts[i][:300], j, texts[j][:300])
+        for i, j in pairs
+    ]
+    messages = [
+        {"role": "system", "content": _BOUNDARY_PROMPT},
+        {"role": "user", "content": "\n\n".join(lines)},
+    ]
+    try:
+        reply = chat_completion(
+            settings,
+            messages,
+            timeout=30,
+            max_tokens=400,
+            response_format=_BOUNDARY_SCHEMA,
+            thinking_fallback=True,
+            deadline=deadline,
+            msg_ids=[str(items[index].get("msg_id") or "") for index in dict.fromkeys(
+                index for pair in pairs for index in pair
+            )],
+        )
+    except Exception as error:  # noqa: BLE001 —— 分类失败回旧词面判定，摘要流程不能挂
+        LOGGER.warning("边界语义分类失败，保留词面去重结果：%s", error)
+        _trace_semantic(store, items, dict.fromkeys(pairs, type(error).__name__), "skip")
+        return items
+    payload = first_json_array(reply)
+    if payload is None:
+        LOGGER.warning("边界语义分类返回的不是 JSON 数组，保留词面去重结果：%s", str(reply)[:200])
+        _trace_semantic(store, items, dict.fromkeys(pairs, "invalid_response"), "skip")
+        return items
+
+    pair_set = set(pairs)
+    verdicts: dict[tuple[int, int], str] = {}
+    for entry in payload:
+        if not isinstance(entry, dict):
+            continue
+        try:
+            key = (int(entry.get("left_index")), int(entry.get("right_index")))
+        except (TypeError, ValueError):
+            continue
+        verdict = str(entry.get("verdict") or "").strip()
+        if key in pair_set and verdict in _BOUNDARY_VERDICTS:
+            verdicts[key] = verdict
+
+    results = {pair: verdicts.get(pair, "missing_verdict") for pair in pairs}
+    _trace_semantic(store, items, results, "accept" if verdicts else "skip")
+    drop: set[int] = set()
+    for (i, j), verdict in verdicts.items():
+        if i in drop or j in drop:
+            continue
+        if verdict == "duplicate_merge":
+            kept = items[i]
+            names = digest_core._norm_groups(kept.get("duplicate_groups"))
+            for name in digest_core._norm_groups(items[j].get("duplicate_groups")) + [
+                digest_core._item_group(items[j])
+            ]:
+                if name and name not in names:
+                    names.append(name)
+            kept["duplicate_groups"] = names
+            drop.add(j)
+        elif verdict == "reminder_keep_latest":
+            stamp_i = getattr(items[i].get("message"), "timestamp", None)
+            stamp_j = getattr(items[j].get("message"), "timestamp", None)
+            if isinstance(stamp_i, dt.datetime) and isinstance(stamp_j, dt.datetime):
+                drop.add(i if stamp_i <= stamp_j else j)
+            else:
+                drop.add(i)  # 没有时间可比时保守留后一条（列表序即到达序）
+    if not drop:
+        return items
+    return [item for index, item in enumerate(items) if index not in drop]
+
+
 def build_digest(
     settings: Any,
     records: Iterable[Mapping[str, Any]],
@@ -613,6 +847,8 @@ def build_digest(
     history: Sequence[Mapping[str, Any]] | None = None,
     group_names: Mapping[str, Any] | None = None,
     verdicts: Mapping[str, Any] | None = None,
+    store: Any = None,
+    deadline: float | None = None,
 ) -> Digest:
     """把一批消息做成一份摘要：筛、去重、可选精炼、排序、补齐字段。
 
@@ -630,7 +866,8 @@ def build_digest(
     candidates = [analysis for analysis in analyses if is_candidate(analysis, settings, verdicts)]
     if history:
         candidates, _suppressed = filter_recent_duplicates(candidates, history, settings)
-    candidates = qq_digest.dedupe_items(candidates)
+    candidates = digest_core.dedupe_items(candidates)
+    candidates = classify_boundary_pairs(candidates, settings, moment=moment, store=store, deadline=deadline)
     candidates.sort(key=lambda value: _as_int(value.get("score"), 0), reverse=True)
 
     max_items = max(0, _as_int(getattr(settings, "max_items", 30), 30))
@@ -655,7 +892,7 @@ def build_digest(
 
     selected.sort(key=_order_key)
     for item in selected:
-        label = _display_group(qq_digest.item_group(item), names)
+        label = _display_group(digest_core.item_group(item), names)
         if label:
             item["group_name"] = label
 
@@ -665,7 +902,7 @@ def build_digest(
         name = _display_group(_first_text(record.get("group_name"), record.get("group_id")), names)
         if name and name not in groups:
             groups.append(name)
-    first_stamp = qq_digest.parse_timestamp(rows[0].get("received_at")) if rows else None
+    first_stamp = digest_core.parse_timestamp(rows[0].get("received_at")) if rows else None
     digest = Digest(
         kind=str(kind),
         window_start=first_stamp or moment,
@@ -811,7 +1048,7 @@ def _push_body(
                 parts.append("需做：%s" % action)
         senders = list(item.get("duplicate_senders") or [])
         others = list(item.get("duplicate_groups") or [])
-        group = qq_digest.item_group(item)
+        group = digest_core.item_group(item)
         if len(others) > 1:
             group_text = "、".join(_display_group(name, names) for name in others)
         else:
@@ -824,11 +1061,11 @@ def _push_body(
             lines.append("   " + " · ".join(parts))
 
         text = str(getattr(item.get("message"), "text", "") or "")
-        links = qq_digest.extract_links(text)
+        links = _extract_links(text)
         if links:
             lines.append("   链接：%s" % links[0])
         if include_raw and text:
-            raw = qq_digest.short_summary(text, 80)
+            raw = digest_core.short_summary(text, 80)
             if raw and raw not in summary:
                 lines.append("   原文：%s" % raw)
         lines.append("")
@@ -874,7 +1111,7 @@ def push_summary(digest: Digest, limit: int = 26) -> str:
         label = _day_label(deadline, moment)
         if deadline.hour or deadline.minute:
             label += deadline.strftime("%H:%M")
-    summary = qq_digest.short_summary(str(first.get("summary") or ""), 14)
+    summary = digest_core.short_summary(str(first.get("summary") or ""), 14)
     line = " ".join(part for part in (label, summary) if part)
     if len(digest.items) > 1:
         line += " +%d条" % (len(digest.items) - 1)
@@ -886,7 +1123,7 @@ def _html_item(item: Mapping[str, Any]) -> str:
     status = str(item.get("category") or "info")
     accent = "#d93025" if status == "urgent" else "#f29900"
     name = "紧急" if status == "urgent" else "待办"
-    summary = qq_digest.short_summary(str(item.get("summary") or ""), 46)
+    summary = digest_core.short_summary(str(item.get("summary") or ""), 46)
     deadline_text = _clock(item.get("deadline_dt"))
     title = "%s 截止 · %s" % (deadline_text, summary) if deadline_text else summary
     blocks = [
@@ -895,11 +1132,11 @@ def _html_item(item: Mapping[str, Any]) -> str:
         '<div style="font-size:12px;color:%s;font-weight:600">%s</div>' % (accent, html_module.escape(name)),
         '<div style="font-size:14px;line-height:1.5;color:#1f1f1f">%s</div>' % html_module.escape(title),
     ]
-    action = qq_digest.short_summary(str(item.get("action") or ""), 30)
+    action = digest_core.short_summary(str(item.get("action") or ""), 30)
     if action:
         blocks.append('<div style="font-size:13px;color:#444">需做：%s</div>' % html_module.escape(action))
     meta: list[str] = []
-    group = qq_digest.item_group(item)
+    group = digest_core.item_group(item)
     if group:
         meta.append(group)
     sender = str(getattr(item.get("message"), "sender", "") or "")
@@ -927,7 +1164,7 @@ def _html_item(item: Mapping[str, Any]) -> str:
             '<div style="font-size:12px;color:#999">原文：%s</div>' % html_module.escape(evidence[:40])
         )
     text = str(getattr(item.get("message"), "text", "") or "")
-    links = qq_digest.extract_links(text)
+    links = _extract_links(text)
     if links:
         blocks.append(
             '<div style="font-size:12px"><a href="%s">相关链接</a></div>' % html_module.escape(links[0])
@@ -956,7 +1193,7 @@ def html_push_text(
 
     rest = [item for item in digest.items if item not in prominent]
     if rest:
-        heads = [qq_digest.short_summary(str(item.get("summary") or ""), 22) for item in rest[:5]]
+        heads = [digest_core.short_summary(str(item.get("summary") or ""), 22) for item in rest[:5]]
         line = "其余 %d 条：%s" % (len(rest), " · ".join(heads))
         if len(rest) > 5:
             line += " 等 %d 条" % len(rest)

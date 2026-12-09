@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import threading
 import time
 import uuid
@@ -18,7 +19,10 @@ from contextvars import ContextVar
 from pathlib import Path
 from typing import Any, Iterator
 
-__all__ = ["configure", "span", "current_run_id", "read_spans", "bind_parent", "annotate"]
+__all__ = [
+    "configure", "span", "current_run_id", "read_spans", "bind_parent", "annotate",
+    "aggregate_spans",
+]
 
 LOGGER = logging.getLogger(__name__)
 
@@ -146,3 +150,61 @@ def read_spans(path: Path) -> list[dict[str, Any]]:
     except OSError:
         pass
     return records
+
+
+def _is_number(value: Any) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def _percentile(ordered: list[float], pct: float) -> float:
+    """最近秩法：小样本下比线性插值更可解释，n=1 时恒等于该值。"""
+    index = math.ceil(pct / 100.0 * len(ordered)) - 1
+    return ordered[max(0, min(index, len(ordered) - 1))]
+
+
+def aggregate_spans(path: Path) -> dict[str, dict[str, float]]:
+    """离线聚合：按 name 汇总次数、耗时（ms）、失败数/率及业务降级次数。
+
+    非空字符串 meta.degraded 单独计数；失败仍只看 error 是否为 None。
+    纯 stdlib、不起 span、不写盘。坏行、非 dict、缺 name/start/end、非数字、
+    NaN/Inf、end < start 一律跳过；文件不存在或为空返回 {}。
+    """
+    groups: dict[str, list[float]] = {}
+    failed: dict[str, int] = {}
+    degraded: dict[str, int] = {}
+    for record in read_spans(path):
+        name = record.get("name")
+        if not isinstance(name, str) or not name:
+            continue
+        start, end = record.get("start"), record.get("end")
+        if not _is_number(start) or not _is_number(end):
+            continue
+        start, end = float(start), float(end)
+        if not (math.isfinite(start) and math.isfinite(end)) or end < start:
+            continue
+        groups.setdefault(name, []).append((end - start) * 1000.0)
+        if record.get("error") is not None:
+            failed[name] = failed.get(name, 0) + 1
+        meta = record.get("meta")
+        reason = meta.get("degraded") if isinstance(meta, dict) else None
+        if isinstance(reason, str) and reason:
+            degraded[name] = degraded.get(name, 0) + 1
+
+    summary: dict[str, dict[str, float]] = {}
+    for name in sorted(groups):
+        ordered = sorted(groups[name])
+        count = len(ordered)
+        total = sum(ordered)
+        bad = failed.get(name, 0)
+        summary[name] = {
+            "count": count,
+            "total": round(total, 3),
+            "mean": round(total / count, 3),
+            "p50": round(_percentile(ordered, 50.0), 3),
+            "p95": round(_percentile(ordered, 95.0), 3),
+            "max": round(ordered[-1], 3),
+            "failed": bad,
+            "failure_rate": round(bad / count, 4),
+            "degraded": degraded.get(name, 0),
+        }
+    return summary

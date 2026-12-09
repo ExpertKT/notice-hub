@@ -164,6 +164,16 @@ CREATE TABLE IF NOT EXISTS dingtalk_sync (
     value TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS pipeline_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    kind TEXT NOT NULL,
+    msg_id TEXT NOT NULL DEFAULT '',
+    detail TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_pipeline_events_kind ON pipeline_events(kind, created_at);
+CREATE INDEX IF NOT EXISTS idx_pipeline_events_created ON pipeline_events(created_at);
 """
 
 _BROKEN_MARKERS = ("not a database", "malformed", "corrupt", "encrypted")
@@ -1057,6 +1067,96 @@ class Store:
             )
             removed = cursor.rowcount
         return max(0, int(removed or 0))
+
+    # -------------------------------------------------------- 处理线事件
+
+    def add_pipeline_event(self, kind: str, msg_id: str = "", detail: Any = "", at: Any = None) -> int:
+        """记一条处理线事件（模型调用、决策溯源等），返回行 id。只增不改。"""
+        stamp = iso(at) if at is not None else ""
+        if not stamp:
+            stamp = iso(now_local())
+        with self._connect() as connection:
+            cursor = connection.execute(
+                "INSERT INTO pipeline_events (kind, msg_id, detail, created_at)"
+                " VALUES (?, ?, ?, ?)",
+                (str(kind or ""), str(msg_id or ""), _detail_text(detail), stamp),
+            )
+            return int(cursor.lastrowid or 0)
+
+    def first_pipeline_event(self, kinds: Sequence[str], *, detail: str) -> str:
+        """返回指定事件的最早处理时间，缺席返回空串。"""
+        marks = ", ".join("?" for _ in kinds)
+        with self._connect() as connection:
+            row = connection.execute(
+                "SELECT MIN(created_at) AS first FROM pipeline_events"
+                " WHERE kind IN (%s) AND detail = ?" % marks,
+                (*kinds, detail),
+            ).fetchone()
+        return str(row["first"] or "")
+
+    def pipeline_event_counts(
+        self, start: Any = None, end: Any = None, *, detail: str | None = None,
+    ) -> dict[str, int]:
+        """按 kind 数处理线事件；时间窗 [start, end)，两端可省表示不设界。"""
+        clauses: list[str] = []
+        params: list[Any] = []
+        begin = iso(start)
+        finish = iso(end)
+        if begin:
+            clauses.append("created_at >= ?")
+            params.append(begin)
+        if finish:
+            clauses.append("created_at < ?")
+            params.append(finish)
+        if detail is not None:
+            clauses.append("detail = ?")
+            params.append(detail)
+        sql = "SELECT kind, COUNT(*) AS amount FROM pipeline_events"
+        if clauses:
+            sql += " WHERE " + " AND ".join(clauses)
+        sql += " GROUP BY kind"
+        with self._connect() as connection:
+            rows = connection.execute(sql, params).fetchall()
+        return {str(row["kind"] or ""): _as_int(row["amount"]) for row in rows}
+
+    def messages_received_count(self, *, start: Any = None, end: Any = None) -> int:
+        """入库消息条数，时间窗 [start, end) 按 received_at；两端可省表示不设界。"""
+        clauses: list[str] = []
+        params: list[Any] = []
+        begin = iso(start)
+        finish = iso(end)
+        if begin:
+            clauses.append("received_at >= ?")
+            params.append(begin)
+        if finish:
+            clauses.append("received_at < ?")
+            params.append(finish)
+        sql = "SELECT COUNT(*) AS amount FROM messages"
+        if clauses:
+            sql += " WHERE " + " AND ".join(clauses)
+        with self._connect() as connection:
+            row = connection.execute(sql, params).fetchone()
+        return _as_int(row["amount"]) if row is not None else 0
+
+    def verdict_counts(self, *, start: Any = None, end: Any = None) -> dict[str, int]:
+        """按 verdict 数已判定条数，时间窗 [start, end) 按 classified_at；两端可省。"""
+        clauses: list[str] = []
+        params: list[Any] = []
+        begin = iso(start)
+        finish = iso(end)
+        if begin:
+            clauses.append("classified_at >= ?")
+            params.append(begin)
+        if finish:
+            clauses.append("classified_at < ?")
+            params.append(finish)
+        sql = "SELECT verdict, COUNT(*) AS amount FROM inbox_marks"
+        if clauses:
+            sql += " WHERE " + " AND ".join(clauses)
+        sql += " GROUP BY verdict"
+        with self._connect() as connection:
+            rows = connection.execute(sql, params).fetchall()
+        return {str(row["verdict"] or ""): _as_int(row["amount"]) for row in rows}
 
     # -------------------------------------------------------- 待办：写入
 

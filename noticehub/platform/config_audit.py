@@ -15,6 +15,7 @@ PowerShell 窗口。
 from __future__ import annotations
 
 import os
+import sqlite3
 from pathlib import Path
 from typing import Any, Callable, Iterable
 
@@ -262,6 +263,76 @@ def _attachments_item(settings: Settings, env_file: _EnvFile, snapshot: Any) -> 
     )
 
 
+def _pipeline_events_item(settings: Settings, env_file: _EnvFile, snapshot: Any) -> dict[str, Any]:
+    """处理线事件表：只读探一次库文件，不起子进程、不建库、不写任何东西。"""
+    path = Path(settings.data_dir) / "digest.sqlite3"
+    if not path.is_file():
+        return _entry(
+            "pipeline_events",
+            "处理线事件记录",
+            UNSET,
+            "unset",
+            note="还没有数据库文件；程序收到第一批消息后会自动建好。",
+        )
+    try:
+        connection = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=5)
+        try:
+            row = connection.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name='pipeline_events'"
+            ).fetchone()
+        finally:
+            connection.close()
+    except sqlite3.Error as error:
+        return _entry(
+            "pipeline_events",
+            "处理线事件记录",
+            UNSET,
+            "unknown",
+            note="数据库暂时读不出来：%s。稍后再看这一项。" % error,
+        )
+    if row is None:
+        return _entry(
+            "pipeline_events",
+            "处理线事件记录",
+            UNSET,
+            "unset",
+            note="老版本数据库还没有这张表；重启一次程序会自动补上。",
+        )
+    return _entry(
+        "pipeline_events",
+        "处理线事件记录",
+        SET,
+        "auto",
+        note="用于统计入站拒收和已接入的模型传输。事件抽取每次传输单独计数，缓存命中和限额拦截不计。",
+    )
+
+
+def _event_cost_item(settings: Settings, env_file: _EnvFile, snapshot: Any) -> dict[str, Any]:
+    enabled = settings.event_cost_enabled
+    limit = settings.event_call_limit
+    window = settings.event_window_seconds
+    ttl = settings.event_cache_seconds
+    quota = f"每 {window} 秒最多 {limit} 次传输" if limit else "传输不限次"
+    cache = f"缓存 {ttl} 秒" if ttl else "关闭缓存"
+    return _plain(
+        env_file, key="event_cost_enabled", label="事件模型额度", env_key="EVENT_COST_ENABLED",
+        value=f"{quota}，{cache}" if enabled else "关闭",
+        note="只管事件抽取。限额后保留规则结果，待额度恢复再补待办。调整配置："
+             "NOTICEHUB_EVENT_CACHE_SECONDS、NOTICEHUB_EVENT_WINDOW_SECONDS、NOTICEHUB_EVENT_CALL_LIMIT。",
+    )
+
+
+def _decision_trace_item(settings: Settings, env_file: _EnvFile, snapshot: Any) -> dict[str, Any]:
+    """决策溯源开关：目前产品里没有这个开关，如实报，不装作有。"""
+    return _entry(
+        "decision_trace_switch",
+        "决策溯源开关",
+        "未实现开关",
+        "unset",
+        note="收到消息、候选判定和转待办的步骤会记录在判定链里。目前没有独立开关。",
+    )
+
+
 _BUILDERS: tuple[Callable[[Settings, _EnvFile, Any], dict[str, Any]], ...] = (
     _port_item,
     _napcat_item,
@@ -291,11 +362,19 @@ _BUILDERS: tuple[Callable[[Settings, _EnvFile, Any], dict[str, Any]], ...] = (
     _update_item,
     _llm_item,
     _attachments_item,
+    _pipeline_events_item,
+    _decision_trace_item,
+    _event_cost_item,
+    lambda settings, env_file, snapshot: _plain(
+        env_file, key="daily_copy_enabled", label="晨间截止提醒文案",
+        env_key="DAILY_COPY_ENABLED", value=_flag(settings.daily_copy_enabled),
+        note="模型可用时，为当天的截止提醒选一句开场白，任务及截止时间保持原样。",
+    ),
 )
 
 
 def audit_config(settings: Settings, snapshot: dict[str, Any] | None = None) -> list[dict[str, Any]]:
-    """列出 10 项配置的实际值与来源；纯读，无副作用。
+    """列出配置的实际值与来源；纯读，无副作用。
 
     ``snapshot`` 是调用方**已经算好**的少数探测结果，目前只认
     ``wechat_storage``（实际定位到的目录）与 ``napcat_api_url``（探测/写回的地址）：

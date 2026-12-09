@@ -147,5 +147,116 @@ class TracingTest(unittest.TestCase):
         self.assertEqual(len(seen), n_workers * per_worker)
 
 
+class AggregateSpansTest(unittest.TestCase):
+    """离线聚合：按 name 出 count/total/mean/p50/p95/max 与失败率，脏行不毒化结果。"""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.path = Path(self._tmp.name) / "agg.jsonl"
+        tracing.configure(enabled=False, path=None)  # 聚合不该依赖 span 是否开着
+
+    def _write(self, *lines: str) -> None:
+        self.path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    def _record(self, name: str, start: float, end: float, error=None) -> str:
+        return json.dumps(
+            {"run_id": "r", "parent_run_id": None, "name": name, "start": start,
+             "end": end, "wall_start": 0, "error": error, "meta": {}},
+            ensure_ascii=False,
+        )
+
+    def test_groups_by_name_with_percentiles(self) -> None:
+        # 秒 -> 毫秒：0.10/0.20/0.30/0.40 四个样本。
+        self._write(
+            self._record("a", 0.0, 0.10),
+            self._record("a", 0.0, 0.20),
+            self._record("a", 0.0, 0.30),
+            self._record("a", 0.0, 0.40),
+            self._record("b", 0.0, 2.0),
+        )
+        out = tracing.aggregate_spans(self.path)
+        self.assertEqual(sorted(out), ["a", "b"])
+        a = out["a"]
+        self.assertEqual(a["count"], 4)
+        self.assertAlmostEqual(a["total"], 1000.0)
+        self.assertAlmostEqual(a["mean"], 250.0)
+        self.assertAlmostEqual(a["p50"], 200.0)   # ceil(0.5*4)-1 = 1 -> 第 2 小
+        self.assertAlmostEqual(a["p95"], 400.0)   # ceil(0.95*4)-1 = 3 -> 最大
+        self.assertAlmostEqual(a["max"], 400.0)
+        self.assertEqual(a["failed"], 0)
+        self.assertEqual(a["failure_rate"], 0.0)
+        self.assertAlmostEqual(out["b"]["p50"], 2000.0)
+        self.assertAlmostEqual(out["b"]["p95"], 2000.0)
+
+    def test_failures_counted_per_name(self) -> None:
+        self._write(
+            self._record("a", 0.0, 0.1, error="ValueError: 炸了"),
+            self._record("a", 0.0, 0.1),
+            self._record("a", 0.0, 0.1),
+            self._record("a", 0.0, 0.1),
+            self._record("b", 0.0, 0.1, error="TimeoutError: x"),
+        )
+        out = tracing.aggregate_spans(self.path)
+        self.assertEqual(out["a"]["failed"], 1)
+        self.assertAlmostEqual(out["a"]["failure_rate"], 0.25)
+        self.assertEqual(out["a"]["count"], 4)
+        self.assertEqual(out["b"]["failed"], 1)
+        self.assertAlmostEqual(out["b"]["failure_rate"], 1.0)
+
+    def test_counts_degraded(self) -> None:
+        record = json.loads(self._record("verdict.decide", 0.0, 0.1))
+        self._write(
+            json.dumps({**record, "meta": {"degraded": "模型超时"}}, ensure_ascii=False),
+            json.dumps({**record, "meta": {"degraded": None}}),
+            json.dumps({**record, "meta": {"degraded": ""}}),
+            json.dumps({**record, "meta": ["degraded"]}),
+            self._record("llm.http", 0.0, 0.1, error="TimeoutError"),
+        )
+
+        out = tracing.aggregate_spans(self.path)
+        self.assertEqual(out["verdict.decide"]["count"], 4)
+        self.assertEqual(out["verdict.decide"]["degraded"], 1)
+        self.assertEqual(out["verdict.decide"]["failed"], 0)
+        self.assertEqual(out["verdict.decide"]["failure_rate"], 0.0)
+        self.assertEqual(out["llm.http"]["degraded"], 0)
+        self.assertEqual(out["llm.http"]["failed"], 1)
+
+    def test_bad_lines_and_bad_values_skipped(self) -> None:
+        self._write(
+            "{坏行不是json",
+            "[]",                                              # 非 dict
+            json.dumps({"start": 0.0, "end": 1.0}),             # 缺 name
+            self._record("ok", 0.0, 0.5),
+            json.dumps({"name": "ok", "start": "0", "end": 1.0}),   # 非数字
+            json.dumps({"name": "ok", "start": 0.0, "end": True}),  # bool 不算数字
+            json.dumps({"name": "ok", "start": 0.0}),                # 缺 end
+            '{"name": "ok", "start": NaN, "end": 1.0}',              # NaN
+            '{"name": "ok", "start": 0.0, "end": Infinity}',         # Inf
+            self._record("rev", 1.0, 0.5),                      # 反向时间
+            "",
+        )
+        out = tracing.aggregate_spans(self.path)
+        self.assertEqual(sorted(out), ["ok"])  # rev 全被跳过 -> 不出现
+        self.assertEqual(out["ok"]["count"], 1)
+        self.assertAlmostEqual(out["ok"]["max"], 500.0)
+
+    def test_missing_or_empty_file_is_empty_dict(self) -> None:
+        self.assertEqual(tracing.aggregate_spans(self.path), {})
+        self.path.write_text("", encoding="utf-8")
+        self.assertEqual(tracing.aggregate_spans(self.path), {})
+        self.path.write_text("\n\n  \n", encoding="utf-8")
+        self.assertEqual(tracing.aggregate_spans(self.path), {})
+        self.assertEqual(tracing.aggregate_spans(Path(self._tmp.name) / "no" / "such.jsonl"), {})
+
+    def test_aggregate_does_not_emit_spans(self) -> None:
+        # 聚合是纯读：即便 tracing 开着也不能往文件里追加。
+        self._write(self._record("a", 0.0, 0.1))
+        tracing.configure(enabled=True, path=self.path)
+        self.addCleanup(tracing.configure, enabled=False, path=None)
+        tracing.aggregate_spans(self.path)
+        self.assertEqual(len(tracing.read_spans(self.path)), 1)
+
+
 if __name__ == "__main__":
     unittest.main()

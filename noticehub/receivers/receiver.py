@@ -182,9 +182,13 @@ class OneBotReceiver:
         return bool(self.thread and self.thread.is_alive())
 
     def handle_payload(self, payload: Any) -> tuple[int, dict[str, Any]]:
-        queued = self._dispatch_attachments(payload)
         event = parse_onebot_message(payload, self.settings, now=now_local)
         if event is None:
+            queued = (
+                self._dispatch_attachments(payload)
+                if isinstance(payload, dict) and payload.get("post_type") == "notice"
+                else 0
+            )
             self.rejected += int(not queued)
             return 204, {"ok": True, "ignored": not queued, "attachments": queued}
         if not self.settings.accepts_group(event.group_id):
@@ -194,6 +198,15 @@ class OneBotReceiver:
         record = onebot_record(event)
         inserted = bool(self.on_message(record))
         self.accepted += int(inserted)
+        if record.get("_ingest_error") == "storage_error":
+            self.rejected += 1
+            return 500, {
+                "ok": False,
+                "error": "消息入库失败，请检查存储状态后重试。",
+                "msg_id": event.msg_id,
+                "attachments": 0,
+            }
+        queued = self._dispatch_attachments(payload) if inserted else 0
         return 200, {
             "ok": True,
             "inserted": inserted,

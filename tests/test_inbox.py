@@ -1,7 +1,7 @@
 import json
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from pathlib import Path
 from types import SimpleNamespace
 from noticehub.platform.llm_json import parse_json
@@ -186,7 +186,7 @@ class InboxTests(unittest.TestCase):
     def test_codebuddy_backend_uses_cli_without_endpoint(self):
         settings=SimpleNamespace(llm_backend="codebuddy",llm_timeout=7,codebuddy_cli="fake-cli",dashscope_endpoint="http://must-not-use",dashscope_model="m")
         rows=[{"msg_id":"1","content":"通知"}]
-        with patch("qq_digest.run_codebuddy", return_value={"items":[{"msg_id":"1","verdict":"notice","reason":"CLI"}]}) as cli, patch("urllib.request.urlopen", side_effect=AssertionError("endpoint used")):
+        with patch("noticehub.ingest.codebuddy_cli.run_codebuddy", return_value={"items":[{"msg_id":"1","verdict":"notice","reason":"CLI"}]}) as cli, patch("urllib.request.urlopen", side_effect=AssertionError("endpoint used")):
             result = _call(None, settings, rows)
         self.assertEqual(json.loads(result)[0]["reason"], "CLI")
         cli.assert_called_once()
@@ -197,20 +197,20 @@ class InboxTests(unittest.TestCase):
             def __enter__(self): return self
             def __exit__(self,*a): pass
             def read(self): return json.dumps({"choices":[{"message":{"content":json.dumps([{"msg_id":"1","verdict":"notice","reason":"endpoint"}])}}]}).encode()
-        with patch("qq_digest.run_codebuddy", side_effect=RuntimeError("CLI down")), patch("urllib.request.urlopen", return_value=R()) as endpoint:
+        with patch("noticehub.ingest.codebuddy_cli.run_codebuddy", side_effect=RuntimeError("CLI down")), patch("urllib.request.urlopen", return_value=R()) as endpoint:
             result = _call(None, settings, [{"msg_id":"1","content":"通知"}])
         self.assertEqual(json.loads(result)[0]["reason"], "endpoint")
         endpoint.assert_called_once()
 
     def test_codebuddy_failure_never_falls_back(self):
         settings=SimpleNamespace(llm_backend="codebuddy",llm_timeout=7,codebuddy_cli="fake",dashscope_endpoint="http://must-not-use",dashscope_model="m")
-        with patch("qq_digest.run_codebuddy", side_effect=RuntimeError("CLI down")), patch("urllib.request.urlopen", side_effect=AssertionError("endpoint used")):
+        with patch("noticehub.ingest.codebuddy_cli.run_codebuddy", side_effect=RuntimeError("CLI down")), patch("urllib.request.urlopen", side_effect=AssertionError("endpoint used")):
             with self.assertRaisesRegex(RuntimeError, "CLI down"):
                 _call(None, settings, [{"msg_id":"1","content":"通知"}])
 
     def test_auto_cli_success_skips_endpoint(self):
         settings=SimpleNamespace(llm_enabled=True,llm_backend="auto",llm_timeout=7,codebuddy_cli="fake",dashscope_endpoint="http://must-not-use",dashscope_model="m")
-        with patch("qq_digest.run_codebuddy", return_value=[{"msg_id":"1","verdict":"notice","reason":"CLI"}]) as cli, patch("urllib.request.urlopen", side_effect=AssertionError("endpoint used")):
+        with patch("noticehub.ingest.codebuddy_cli.run_codebuddy", return_value=[{"msg_id":"1","verdict":"notice","reason":"CLI"}]) as cli, patch("urllib.request.urlopen", side_effect=AssertionError("endpoint used")):
             result = _call(None, settings, [{"msg_id":"1","content":"通知"}])
         self.assertEqual(json.loads(result)[0]["reason"], "CLI")
         cli.assert_called_once()
@@ -320,7 +320,7 @@ class InboxTests(unittest.TestCase):
         settings.llm_enabled=False; settings.llm_backend="auto"; settings.codebuddy_cli="fake"; settings.llm_timeout=1
         calls=[]
         try:
-            with patch("qq_digest.run_codebuddy", side_effect=lambda *a,**k: calls.append("cli")), \
+            with patch("noticehub.ingest.codebuddy_cli.run_codebuddy", side_effect=lambda *a,**k: calls.append("cli")), \
                  patch("urllib.request.urlopen", side_effect=lambda *a,**k: calls.append("http")):
                 r=classify_messages(settings,s)
             self.assertEqual(calls,[],"LLM 关闭时一条请求都不许发")
@@ -336,7 +336,7 @@ class InboxTests(unittest.TestCase):
             calls.append(kwargs)
             return {"items":[{"msg_id":str(i),"verdict":"notice","reason":"r"} for i in range(3)]}
         try:
-            with patch("qq_digest.run_codebuddy", side_effect=fake_cli):
+            with patch("noticehub.ingest.codebuddy_cli.run_codebuddy", side_effect=fake_cli):
                 r=classify_messages(settings,s)
             self.assertEqual(len(calls),1,"打开时应走一次 codebuddy")
             self.assertEqual(r["method"],"llm")
@@ -349,7 +349,7 @@ class InboxTests(unittest.TestCase):
             def __enter__(self): return self
             def __exit__(self,*args): pass
             def read(self): return json.dumps({"choices":[{"message":{"content":"[]"}}]}).encode()
-        with patch("qq_digest.run_codebuddy", side_effect=lambda *a,**k: calls.append("cli")), \
+        with patch("noticehub.ingest.codebuddy_cli.run_codebuddy", side_effect=lambda *a,**k: calls.append("cli")), \
              patch("urllib.request.urlopen", lambda *a,**k: Response()):
             _call(None,settings,[{"msg_id":"1","content":"x"}])
         self.assertEqual(calls,[],"auto + 关闭时不许起 CLI")
@@ -402,5 +402,120 @@ class InboxTests(unittest.TestCase):
             self.assertEqual(r["method"],"llm")
             self.assertEqual(r["llm_error"],"")
         finally: td.cleanup()
+
+    def test_trace_api(self):
+        from noticehub.application.decision_trace import record_step
+        from noticehub.web.webapp import _Handler
+
+        td, store, _settings = self._setup()
+        self.addCleanup(td.cleanup)
+        handler = _Handler.__new__(_Handler)
+        handler.server = SimpleNamespace(store=store)
+        handler.path = "/api/inbox/trace?msg_id=0"
+        handler.headers = {}
+        handler._respond_if_throttled = Mock(return_value=False)
+        handler._authorized = Mock(return_value=True)
+        handler._json = Mock()
+        # 连表都没建时也能通过真实分发查到空链，而非 404 或读取异常。
+        handler.do_GET()
+        handler._json.assert_called_once_with(200, {"ok": True, "msg_id": "0", "steps": []})
+        with patch("noticehub.application.decision_trace.time.time", side_effect=[30.0, 20.0]):
+            record_step(store, "0", "candidate", "pending", "疑似通知，需人工确认")
+            record_step(store, "0", "noise_filter", "reject", "noise_placeholder")
+        handler._json.reset_mock()
+        handler.do_GET()
+        handler._json.assert_called_once_with(200, {
+            "ok": True, "msg_id": "0", "steps": [
+                {"step": "noise_filter", "outcome": "reject", "reason": "只有图片或表情占位符。", "ts": 20.0},
+                {"step": "candidate", "outcome": "pending", "reason": "疑似通知，需人工确认", "ts": 30.0},
+            ],
+        })
+        handler._authorized.assert_called()
+        handler._authorized.return_value = False
+        handler._json.reset_mock()
+        handler.do_GET()
+        handler._json.assert_called_once_with(401, {"ok": False, "error": "invalid token"})
+        handler._respond_if_throttled.return_value = True
+        handler._json.reset_mock()
+        handler.do_GET()
+        handler._json.assert_not_called()
+
+    def test_trace_api_failures(self):
+        from noticehub.web.webapp import _Handler
+
+        td, store, _settings = self._setup()
+        self.addCleanup(td.cleanup)
+        handler = _Handler.__new__(_Handler)
+        handler.server = SimpleNamespace(store=store)
+        handler._json = Mock()
+        for query in ("", "?msg_id=", "?msg_id=%20", "?msg_id=" + "x" * 129, "?" + "&".join("x=1" for _ in range(13))):
+            with self.subTest(query=query):
+                handler.path = "/api/inbox/trace" + query
+                handler._json.reset_mock()
+                handler._route_get_api_inbox_trace("/api/inbox/trace")
+                handler._json.assert_called_once_with(400, {"ok": False, "error": "消息编号无效"})
+        handler.path = "/api/inbox/trace?msg_id=0"
+        handler._json.reset_mock()
+        with patch("noticehub.application.decision_trace.get_trace", side_effect=OSError("fixture internal detail")):
+            with self.assertLogs("noticehub.web.webapp", level="ERROR"):
+                handler._route_get_api_inbox_trace("/api/inbox/trace")
+        handler._json.assert_called_once_with(200, {"ok": False, "steps": [], "error": "判定链暂不可用"})
+        handler._json.reset_mock()
+        with patch("noticehub.application.decision_trace.get_trace", return_value=[
+            {"step": "candidate", "outcome": "pending", "reason": "fixture raw model reply", "ts": 1.0, "raw": "not public"},
+            {"step": "fixture raw stage", "outcome": "pass", "reason": "not public", "ts": 2.0},
+        ]):
+            handler._route_get_api_inbox_trace("/api/inbox/trace")
+        handler._json.assert_called_once_with(200, {"ok": True, "msg_id": "0", "steps": [
+            {"step": "candidate", "outcome": "pending", "reason": "该阶段待确认。", "ts": 1.0},
+        ]})
+
+    def test_classify_trace(self):
+        from noticehub.application.decision_trace import get_trace
+
+        td, store, settings = self._setup()
+        self.addCleanup(td.cleanup)
+        verdicts = [
+            {"msg_id": "0", "verdict": "notice", "reason": "fixture raw notice"},
+            {"msg_id": "1", "verdict": "suspect", "reason": "fixture raw suspect"},
+            {"msg_id": "2", "verdict": "noise", "reason": "fixture raw noise"},
+        ]
+        result = classify_messages(settings, store, client=lambda _: json.dumps(verdicts))
+        self.assertEqual(result["classified"], 3)
+        for msg_id, outcome, reason in (
+            ("0", "pass", "已有通知判定命中"),
+            ("1", "pending", "疑似通知，需人工确认"),
+            ("2", "reject", "安静群或短闲聊"),
+        ):
+            with self.subTest(msg_id=msg_id):
+                steps = get_trace(store, msg_id)
+                self.assertEqual([(step["step"], step["outcome"], step["reason"]) for step in steps], [("candidate", outcome, reason)])
+        created = promote(settings, store, "0")
+        self.assertTrue(created["ok"])
+        self.assertIsNotNone(store.get_task(created["task_id"]))
+        self.assertEqual([(step["step"], step["outcome"]) for step in get_trace(store, "0")], [("candidate", "pass"), ("promote", "pass")])
+        self.assertEqual(promote(settings, store, "0")["task_id"], created["task_id"])
+        self.assertEqual(len(get_trace(store, "0")), 2)
+        with patch.object(store, "upsert_task", return_value=None):
+            self.assertFalse(promote(settings, store, "1")["ok"])
+        self.assertEqual([step["step"] for step in get_trace(store, "1")], ["candidate"])
+
+    def test_trace_write_isolated(self):
+        from noticehub.application.decision_trace import get_trace
+
+        td, store, settings = self._setup()
+        self.addCleanup(td.cleanup)
+        # 仅追溯连接坏掉，分类标记与建任务仍走真实 Store 事务。
+        failed_sqlite = SimpleNamespace(connect=Mock(side_effect=OSError("fixture trace unavailable")))
+        with patch("noticehub.application.decision_trace.sqlite3", failed_sqlite):
+            with self.assertLogs("noticehub.application.decision_trace", level="WARNING"):
+                result = classify_messages(settings, store, client=lambda _: json.dumps([
+                    {"msg_id": str(index), "verdict": "notice", "reason": "ok"} for index in range(3)
+                ]))
+                created = promote(settings, store, "0")
+        self.assertEqual(result["classified"], 3)
+        self.assertTrue(created["ok"])
+        self.assertIsNotNone(store.get_task(created["task_id"]))
+        self.assertEqual(get_trace(store, "0"), [])
 
 if __name__ == "__main__": unittest.main()

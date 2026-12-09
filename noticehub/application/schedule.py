@@ -198,14 +198,16 @@ def tick(now: dt.datetime | None = None, *, service: Any) -> list[Digest]:
 EVENT_MODEL_BUDGET_SECONDS = 20.0
 
 
-def sync_tasks(host: Any, digest: Digest) -> list[dict[str, Any]]:
+def sync_tasks(
+    host: Any, digest: Digest, *, deadline: float | None = None
+) -> list[dict[str, Any]]:
     """把摘要里的行动项写入待办库；提醒类不重复建任务。"""
     if digest.kind in {"morning", "evening"}:
         return []
     changed: list[dict[str, Any]] = []
     # 一个窗口最多 30 条，每条问模型最坏 30 秒——不设总预算，推送会卡到 15 分钟不动。
     # 20 秒够几条消息问完，又不至于让这一轮明显变慢；超出的部分交回规则。
-    budget_until = time.monotonic() + EVENT_MODEL_BUDGET_SECONDS
+    budget_until = deadline if deadline is not None else time.monotonic() + EVENT_MODEL_BUDGET_SECONDS
     budget_noted = False
     for item in digest.items:
         # 先合并事件再判门槛：否则「没有 deadline 的纯信息」在 is_task_eligible 就被筛掉了。
@@ -213,7 +215,9 @@ def sync_tasks(host: Any, digest: Digest) -> list[dict[str, Any]]:
         if model_budget <= 0 and not budget_noted:
             budget_noted = True
             host.logger.info("本轮模型抽事件预算用完，其余按规则处理")
-        event_level = host._merge_extracted_event(item, model_budget=model_budget)
+        event_level = host._merge_extracted_event(
+            item, model_budget=model_budget, deadline=budget_until
+        )
         if not is_task_eligible(item, host.settings):
             continue
         category = str(item.get("category") or "info")
@@ -265,16 +269,21 @@ def sync_tasks(host: Any, digest: Digest) -> list[dict[str, Any]]:
             classification_reason=str(classification.get("reason") or ""),
         )
         # FW-02：先裁决与已有待办的关系（merge/update/dismiss），new 才照旧建条。
-        # 复用循环已算的 model_budget，不再读时钟；层内任何失败都降级成 new/merge。
+        verdict_budget = max(0.0, budget_until - time.monotonic())
         verdict = task_verdict.decide_verdict(
             host.settings,
             host.store,
-            {"summary": summary, "deadline": upsert_kwargs["deadline"]},
-            model_budget=model_budget,
+            {"summary": summary, "deadline": upsert_kwargs["deadline"], "msg_id": item.get("msg_id")},
+            model_budget=verdict_budget,
+            deadline=budget_until,
         )
         task_id = task_verdict.apply_verdict(
             host.store, verdict, task_key=key, upsert_kwargs=upsert_kwargs
         )
+        if task_id is not None and verdict.get("action") == "dismiss":
+            item.pop("task_id", None)
+            item.pop("task_url", None)
+            continue
         if task_id is None:
             task_id = host.store.upsert_task(task_key=key, **upsert_kwargs)
         if task_id:
@@ -308,7 +317,14 @@ def import_existing_tasks(days: int = 7, *, service: Any, now: Callable[[], dt.d
         items = [payload_to_item(entry) for entry in (row.get("items") or []) if isinstance(entry, dict)]
         if items:
             batches.append((row, items))
-    host._prefetch_events([item for _, pending in batches for item in pending])
+    batch_budget = EVENT_MODEL_BUDGET_SECONDS
+    batch_deadline = time.monotonic() + batch_budget
+    pending_items = [item for _, pending in batches for item in pending]
+    host._prefetch_events(
+        pending_items,
+        model_budget=batch_budget,
+        deadline=batch_deadline,
+    )
     total = 0
     for row, items in batches:
         kind = str(row.get("kind") or "")
@@ -316,7 +332,12 @@ def import_existing_tasks(days: int = 7, *, service: Any, now: Callable[[], dt.d
         for item in items:
             # 与 sync_tasks 同一条规则：先合并事件再判门槛，历史回填也吃这份时间。
             # not_before 让「今天上午已过」的事件让位给后面还没过的那条。
-            event_level = host._merge_extracted_event(item, not_before=today_start)
+            event_level = host._merge_extracted_event(
+                item,
+                not_before=today_start,
+                model_budget=max(0.0, batch_deadline - time.monotonic()),
+                deadline=batch_deadline,
+            )
             if not is_task_eligible(item, host.settings):
                 continue
             deadline = item.get("deadline_dt")
@@ -343,5 +364,5 @@ def import_existing_tasks(days: int = 7, *, service: Any, now: Callable[[], dt.d
             message_count=int(row.get("message_count") or len(items)),
             id=int(row.get("id") or 0),
         )
-        total += len(host._sync_tasks(digest))
+        total += len(host._sync_tasks(digest, deadline=batch_deadline))
     return total

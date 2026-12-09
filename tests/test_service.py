@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import datetime as dt
 import json
+from concurrent.futures import Future
 import sys
 import tempfile
 import threading
@@ -21,6 +22,7 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from noticehub.platform.config import Settings  # noqa: E402
+from noticehub.platform import tracing  # noqa: E402
 from noticehub.ingest.event_extract import extract_events  # noqa: E402
 from noticehub.delivery.push import Pusher  # noqa: E402
 from noticehub.platform.retry import LLMRequestError  # noqa: E402
@@ -77,6 +79,18 @@ class _InlineExecutor:
 
     def map(self, func, items):  # noqa: ANN001, ANN201 - 与 ThreadPoolExecutor.map 同形
         return [func(item) for item in items]
+
+    def submit(self, func, item):  # noqa: ANN001, ANN201 - 与 ThreadPoolExecutor.submit 同形
+        return _InlineFuture(func(item))
+
+    def shutdown(self, wait=True, cancel_futures=False):  # noqa: ANN001, ANN201
+        return None
+
+
+class _InlineFuture(Future):
+    def __init__(self, value):
+        super().__init__()
+        self.set_result(value)
 
 
 class RecordingPusher(Pusher):
@@ -663,6 +677,18 @@ class ServiceTest(unittest.TestCase):
         self.assertEqual(status.call_count, 1)
         self.assertEqual(status.call_args.kwargs.get("model_budget"), 12.5)
 
+    def test_absolute_deadline_is_passed_to_event_extraction(self) -> None:
+        self.settings.dashscope_api_key = "sk-test"
+        self.settings.llm_enabled = True
+        item = self.event_item("下周答辩顺序表已发群文件，地点在报告厅。", "m-llm-18")
+        deadline = 123.5
+        with mock.patch(
+            "noticehub.delivery.service.extract_events_llm_status",
+            return_value=([], ""),
+        ) as status:
+            self.svc._merge_extracted_event(item, model_budget=12.5, deadline=deadline)
+        self.assertEqual(status.call_args.kwargs.get("deadline"), deadline)
+
     def test_place_only_rule_still_asks_the_model_for_the_time(self) -> None:
         # 规则只抽到「有地点没时间」的 low：模型能补「下周」，不许让规则抢答成没时间。
         self.settings.dashscope_api_key = "sk-test"
@@ -909,6 +935,20 @@ class ServiceTest(unittest.TestCase):
         self.assertEqual(item["details"], ["地点：报告厅", "地点：大厅"])
         self.assertEqual(item["deadline_dt"], dt.datetime(2026, 11, 30, 9, 0))
 
+    def test_sync_tasks_dismiss_clears_stale_links_without_creating_task(self) -> None:
+        target = self.store.upsert_task(task_key="old-dismiss", summary="周五下午三点体育馆集合参加体测")
+        item = self.event_item("周五下午三点体育馆集合参加体测，活动取消", "m-dismiss-sync")
+        item.update({"category": "action", "action": "参加体测", "task_id": target, "task_url": self.svc._task_url(target)})
+        digest = Digest(kind="window", window_start=NOW, window_end=NOW, items=[item], id=1)
+        with mock.patch("noticehub.application.schedule.task_verdict.decide_verdict", return_value={"action": "dismiss", "target": target, "reason": "活动取消"}):
+            changed = self.svc._sync_tasks(digest)
+        self.assertEqual(self.store.get_task(target)["status"], "dismissed")
+        self.assertNotIn("task_id", item)
+        self.assertNotIn("task_url", item)
+        tasks = self.store.list_tasks()
+        self.assertEqual([task["id"] for task in tasks], [target])
+        self.assertEqual(changed, [])
+
     def test_model_event_budget_stops_asking_after_it_runs_out(self) -> None:
         # 第一条花掉预算，第二条就必须只走规则（call_count 精确为 1）。
         self.settings.dashscope_api_key = "sk-test"
@@ -920,12 +960,25 @@ class ServiceTest(unittest.TestCase):
             '[{"when_start": "2026-11-27T23:59:00", "when_end": null, "where": "A305", '
             '"what": "交实验报告", "confidence": "high"}]'
         )
-        stamps = iter([0.0, 0.0, 100.0])  # 起算 0、第一条 0、第二条已超 20 秒预算
+        # 预算按真实时钟推进：第一条真正合并完成后再把时钟推到 100 秒外，
+        # 第二条就必须只走规则。（用读取次数做门槛会在内部多读一次时钟时错位。）
+        clock = {"t": 0.0}
+        merge = self.svc._merge_extracted_event
+        calls = {"n": 0}
+
+        def merge_and_advance(item, **kwargs):
+            result = merge(item, **kwargs)
+            calls["n"] += 1
+            if calls["n"] == 1:
+                clock["t"] = 100.0
+            return result
+
         with mock.patch(
             "noticehub.ingest.event_extract.chat_completion", return_value=reply
         ) as chat, mock.patch(
-            "noticehub.application.schedule.time.monotonic",
-            lambda: next(stamps, 100.0),
+            "noticehub.application.schedule.time.monotonic", lambda: clock["t"]
+        ), mock.patch.object(
+            self.svc, "_merge_extracted_event", merge_and_advance
         ), mock.patch("noticehub.ingest.event_extract.now_local", return_value=NOW):
             self.svc._sync_tasks(digest)
 
@@ -1084,83 +1137,264 @@ class ServiceTest(unittest.TestCase):
         return [{key: task.get(key) for key in keys} for task in store.list_tasks()]
 
     def test_import_existing_tasks_prefetches_events_concurrently_in_order(self) -> None:
-        # 回填的「拿事件」走并发（两条消息必须同时在飞），合并/判门槛/写库仍按条目原序；
-        # 每条只问一次模型——预取结果被「过滤」和「_sync_tasks」两次合并共用。
         self.settings.dashscope_api_key = "sk-test"
         self.settings.llm_enabled = True
         text_a = "实验报告交给班长，别拖到最后一天"
         text_b = "材料交给学委，别忘"
-        replies = {
-            text_a: self._reply(day(1, 15, 30), "A305", "交实验报告"),
-            text_b: self._reply(day(1, 9, 0), "B301", "交材料"),
-        }
-        barrier = threading.Barrier(2, timeout=20)
-        lock = threading.Lock()
-        asked: list[str] = []
+        reply = json.dumps([
+            dict(json.loads(self._reply(day(1, 9), "B301", "交材料"))[0], entry_id="2"),
+            dict(json.loads(self._reply(day(1, 15, 30), "A305", "交实验报告"))[0], entry_id="1"),
+        ])
+        barrier = threading.Barrier(2, timeout=5)
 
-        def concurrent_chat(settings, messages, **kwargs):
-            body = json.dumps(messages, ensure_ascii=False)
-            text = text_a if text_a in body else text_b
-            with lock:
-                asked.append(text)
-            barrier.wait()  # 串行跑会在这里超时，正好把「没并发」判红
-            return replies[text]
+        def concurrent_rules(text, **kwargs):
+            barrier.wait()
+            return extract_events(text, **kwargs)
 
         written = self._record_upserts(self.store)
         self._insert(self.store, self._payload(text_a, text_b))
         with mock.patch(
-            "noticehub.ingest.event_extract.chat_completion", side_effect=concurrent_chat
-        ), mock.patch("noticehub.delivery.service.now_local", return_value=NOW), mock.patch(
+            "noticehub.ingest.event_extract.chat_completion", return_value=reply
+        ) as chat, mock.patch("noticehub.delivery.service.now_local", return_value=NOW), mock.patch(
             "noticehub.ingest.event_extract.now_local", return_value=NOW
-        ):
+        ), mock.patch("noticehub.delivery.service.extract_events", side_effect=concurrent_rules) as rules:
             total = self.svc.import_existing_tasks(days=7)
 
-        # 串行对照：同一个池换成就地调用，结果必须逐字段相同。
         settings_b, store_b, _pusher_b, svc_b = self.new_service("serial")
         settings_b.dashscope_api_key = "sk-test"
         settings_b.llm_enabled = True
         written_b = self._record_upserts(store_b)
         self._insert(store_b, self._payload(text_a, text_b))
         with mock.patch(
-            "noticehub.ingest.event_extract.chat_completion",
-            side_effect=lambda settings, messages, **kwargs: replies[
-                text_a if text_a in json.dumps(messages, ensure_ascii=False) else text_b
-            ],
-        ), mock.patch(
+            "noticehub.ingest.event_extract.chat_completion", return_value=reply
+        ) as serial_chat, mock.patch(
             "noticehub.delivery.service.ThreadPoolExecutor", _InlineExecutor
         ), mock.patch("noticehub.delivery.service.now_local", return_value=NOW), mock.patch(
             "noticehub.ingest.event_extract.now_local", return_value=NOW
         ):
             total_serial = svc_b.import_existing_tasks(days=7)
 
+        self.assertFalse(barrier.broken)
+        self.assertEqual(rules.call_count, 2)
+        chat.assert_called_once()
+        serial_chat.assert_called_once()
         self.assertEqual((total, total_serial), (2, 2))
-        self.assertEqual(sorted(asked), sorted([text_a, text_b]))  # 每条只问一次模型
-        self.assertEqual(written, ["交实验报告", "交材料"])  # 写库按条目原顺序
+        self.assertEqual(written, ["交实验报告", "交材料"])
         self.assertEqual(written_b, written)
         self.assertEqual(self._task_view(self.store), self._task_view(store_b))
 
-    def test_import_existing_tasks_keeps_going_when_one_model_call_fails(self) -> None:
-        # 一条消息问模型抛错：它按规则结果处理（没时间就不建待办），另一条照常回填，
-        # 整批不抛，也不许把已经抽到的结果一起丢掉。
+    def test_prefetch_event_spans_have_batch_parent(self) -> None:
+        item = self.event_item("明天下午3点在A楼202开会", "m-prefetch-span-parent")
+        trace_path = self.path / "prefetch-spans.jsonl"
+        tracing.configure(enabled=True, path=trace_path)
+        self.addCleanup(tracing.configure, enabled=False, path=None)
+        caller = threading.get_ident()
+        worker_ids = []
+
+        def record_rules(*args, **kwargs):
+            worker_ids.append(threading.get_ident())
+            return extract_events(*args, **kwargs)
+
+        with mock.patch("noticehub.delivery.service.extract_events", side_effect=record_rules):
+            self.svc._prefetch_events([item])
+
+        self.assertEqual(len(worker_ids), 1)
+        self.assertNotEqual(worker_ids[0], caller)
+        records = tracing.read_spans(trace_path)
+        batch = next(record for record in records if record["name"] == "events.prefetch")
+        child = next(record for record in records if record["name"] == "events.prefetch.item")
+        self.assertEqual(child["parent_run_id"], batch["run_id"])
+
+    def test_prefetch_events_drops_late_result_and_uses_rules(self) -> None:
+        item = self.event_item("明天下午3点半在A楼202开会", "m-late-prefetch")
+        deadline = 100.0
+        late_events = [{"when_start": "2099-01-01T00:00:00", "where": "模型地点"}]
+        with mock.patch.object(
+            DigestService,
+            "_events_for_text_status",
+            return_value=(late_events, None),
+        ) as extract, mock.patch(
+            "noticehub.delivery.service.ThreadPoolExecutor", _InlineExecutor
+        ), mock.patch("noticehub.delivery.service.time.monotonic", return_value=101.0):
+            prefetched = self.svc._prefetch_events(
+                [item], model_budget=20.0, deadline=deadline
+            )
+
+        self.assertEqual(extract.call_count, 1)
+        self.assertNotEqual(prefetched[id(item)], late_events)
+        self.assertEqual(prefetched[id(item)], extract_events(item["message"].text, min_level="low"))
+        self.assertEqual(item[PREFETCHED_EVENTS], prefetched[id(item)])
+
+    def test_prefetch_events_rejects_result_finished_after_deadline(self) -> None:
+        item = self.event_item("明天下午3点半在A楼202开会", "m-late-prefetch-real")
+        started = threading.Event()
+        release = threading.Event()
+        deadline_expired = threading.Event()
+        finished = threading.Event()
+        fake_now = [80.0]
+        deadline = 100.0
+        worker_futures = []
+        late_events = [{"when_start": "2099-01-01T00:00:00", "where": "模型地点"}]
+
+        def late_result(*args, **kwargs):
+            started.set()
+            if not release.wait(timeout=2):
+                raise AssertionError("late result was never released")
+            result = late_events
+            finished.set()
+            return result, None
+
+        def controlled_wait(futures, timeout=None):
+            worker_futures.extend(futures)
+            try:
+                self.assertEqual(timeout, 20.0)
+                self.assertTrue(started.wait(timeout=2))
+                self.assertTrue(futures[0].running())
+                fake_now[0] = 101.0
+                deadline_expired.set()
+                return set(), set(futures)
+            finally:
+                release.set()
+
+        with mock.patch.object(DigestService, "_events_for_text_status", side_effect=late_result), mock.patch(
+            "noticehub.delivery.service.time.monotonic", side_effect=lambda: fake_now[0]
+        ), mock.patch("noticehub.delivery.service.wait", side_effect=controlled_wait):
+            prefetched = self.svc._prefetch_events(
+                [item], model_budget=20.0, deadline=deadline
+            )
+
+        self.assertTrue(started.is_set())
+        self.assertTrue(deadline_expired.is_set())
+        self.assertTrue(finished.wait(timeout=2))
+        self.assertEqual(worker_futures[0].result(timeout=2)[0], late_events)
+        self.assertEqual(prefetched[id(item)], extract_events(item["message"].text, min_level="low"))
+        self.assertNotEqual(prefetched[id(item)], late_events)
+        self.assertEqual(item[PREFETCHED_EVENTS], prefetched[id(item)])
+
+    def test_late_event_status(self) -> None:
+        self.settings.dashscope_api_key = "sk-test"
+        self.settings.llm_enabled = True
+        old = self.event_item("实验报告交给班长，别拖到最后一天", "m-old-status")
+        current = self.event_item("材料交给学委，别忘", "m-current-status")
+        clock = [80.0]
+        status = "批级补抽失败：本轮模型不可用"
+
+        def supplement(entries, settings, *, deadline):
+            if entries[0][0] == old["message"].text:
+                self.assertEqual(deadline, 100.0)
+                clock[0] = 101.0
+                self.svc._prefetch_events([current], deadline=111.0)
+                self.assertEqual(self.store.meta_get("llm_events_error", ""), status)
+                return {}, "旧批次错误"
+            return {}, status
+
+        with mock.patch(
+            "noticehub.delivery.service.batch_supplement_events", side_effect=supplement
+        ) as batch, mock.patch(
+            "noticehub.delivery.service.time.monotonic", side_effect=lambda: clock[0]
+        ):
+            self.svc._prefetch_events([old], deadline=100.0)
+
+        self.assertEqual(batch.call_count, 2)
+        self.assertEqual(self.store.meta_get("llm_events_error", ""), status)
+
+    def test_late_model_result_from_old_generation_cannot_overwrite_new_status(self) -> None:
+        self.settings.dashscope_api_key = "sk-test"
+        self.settings.llm_enabled = True
+        old = self.event_item("实验报告交给班长，别拖到最后一天", "m-old-generation")
+        current = self.event_item("材料交给学委，别忘", "m-new-generation")
+        status = "批级补抽失败：新一轮模型不可用"
+        old_events = json.loads(self._reply(day(1, 9), "旧轮地点", "交实验报告"))
+
+        def supplement(entries, settings, *, deadline):
+            if entries[0][0] == old["message"].text:
+                self.assertEqual(deadline, 110.0)
+                self.svc._prefetch_events([current], deadline=140.0)
+                self.assertEqual(self.store.meta_get("llm_events_error", ""), status)
+                return {1: old_events}, "旧批次状态"
+            return {}, status
+
+        with mock.patch(
+            "noticehub.delivery.service.batch_supplement_events", side_effect=supplement
+        ) as batch, mock.patch("noticehub.delivery.service.time.monotonic", return_value=80.0):
+            prefetched = self.svc._prefetch_events([old], deadline=110.0)
+
+        self.assertEqual(batch.call_count, 2)
+        self.assertEqual(prefetched[id(old)], extract_events(old["message"].text))
+        self.assertEqual(self.store.meta_get("llm_events_error", ""), status)
+
+    def test_late_model_result_without_new_round_is_rejected(self) -> None:
+        self.settings.dashscope_api_key = "sk-test"
+        self.settings.llm_enabled = True
+        item = self.event_item("实验报告交给班长，别拖到最后一天", "m-late-no-new-round")
+        clock = [80.0]
+        model_events = json.loads(self._reply(day(1, 9), "模型地点", "交实验报告"))
+
+        def supplement(entries, settings, *, deadline):
+            self.assertEqual(deadline, 100.0)
+            clock[0] = 101.0
+            return {1: model_events}, "迟到结果"
+
+        with mock.patch(
+            "noticehub.delivery.service.batch_supplement_events", side_effect=supplement
+        ) as batch, mock.patch(
+            "noticehub.delivery.service.time.monotonic", side_effect=lambda: clock[0]
+        ):
+            prefetched = self.svc._prefetch_events([item], deadline=100.0)
+
+        batch.assert_called_once()
+        self.assertEqual(prefetched[id(item)], extract_events(item["message"].text, min_level="low"))
+        self.assertEqual(item[PREFETCHED_EVENTS], prefetched[id(item)])
+        self.assertEqual(self.store.meta_get("llm_events_error", ""), "")
+
+    def test_prefetch_events_isolates_rule_fallback_failures(self) -> None:
+        items = [
+            self.event_item("明天下午3点半在A楼202开会", "m-fallback-good-1"),
+            self.event_item("材料放到在职硕士楼收发室", "m-fallback-broken"),
+            self.event_item("明天下午4点在B楼开会", "m-fallback-good-2"),
+        ]
+        expected_first = extract_events(items[0]["message"].text, min_level="low")
+        expected_last = extract_events(items[2]["message"].text, min_level="low")
+
+        def rules(text, *, min_level):
+            if text == items[1]["message"].text:
+                raise RuntimeError("规则抽取失败")
+            return {items[0]["message"].text: expected_first, items[2]["message"].text: expected_last}[text]
+
+        with mock.patch.object(DigestService, "_events_for_text_status", return_value=([], None)), mock.patch(
+            "noticehub.delivery.service.wait", return_value=(set(), set())
+        ), mock.patch("noticehub.delivery.service.extract_events", side_effect=rules) as extract:
+            prefetched = self.svc._prefetch_events(items, deadline=100.0)
+
+        self.assertEqual(extract.call_args_list, [
+            mock.call(item["message"].text, min_level="low") for item in items
+        ])
+
+        self.assertEqual(list(prefetched), [id(item) for item in items])
+        self.assertEqual(prefetched[id(items[0])], expected_first)
+        self.assertEqual(prefetched[id(items[1])], [])
+        self.assertEqual(prefetched[id(items[2])], expected_last)
+        self.assertEqual([item[PREFETCHED_EVENTS] for item in items], [expected_first, [], expected_last])
+
+    def test_import_existing_tasks_keeps_going_when_one_batch_entry_fails(self) -> None:
         self.settings.dashscope_api_key = "sk-test"
         self.settings.llm_enabled = True
         text_a = "实验报告交给班长，别拖到最后一天"
         text_b = "材料交给学委，别忘"
-        reply_b = self._reply(day(1, 9, 0), "B301", "交材料")
-
-        def flaky_chat(settings, messages, **kwargs):
-            if text_a in json.dumps(messages, ensure_ascii=False):
-                raise RuntimeError("模型超时")
-            return reply_b
+        reply = json.dumps([
+            {"entry_id": "1", "what": "缺必填字段"},
+            dict(json.loads(self._reply(day(1, 9), "B301", "交材料"))[0], entry_id="2"),
+        ])
 
         self._insert(self.store, self._payload(text_a, text_b))
         with mock.patch(
-            "noticehub.ingest.event_extract.chat_completion", side_effect=flaky_chat
-        ), mock.patch("noticehub.delivery.service.now_local", return_value=NOW), mock.patch(
+            "noticehub.ingest.event_extract.chat_completion", return_value=reply
+        ) as chat, mock.patch("noticehub.delivery.service.now_local", return_value=NOW), mock.patch(
             "noticehub.ingest.event_extract.now_local", return_value=NOW
         ):
             total = self.svc.import_existing_tasks(days=7)
 
+        chat.assert_called_once()
         self.assertEqual(total, 1)
         self.assertEqual([task["summary"] for task in self.store.list_tasks()], ["交材料"])
 
@@ -1168,7 +1402,7 @@ class ServiceTest(unittest.TestCase):
         # 预取这一层自己的兜底：单条抽事件抛错当「没抽到」，不许把整批回填带崩。
         item = self.event_item("实验报告交给班长，别拖到最后一天", "m-prefetch-1")
         with mock.patch.object(
-            DigestService, "_events_for_text", side_effect=RuntimeError("抽事件炸了")
+            DigestService, "_events_for_text_status", side_effect=RuntimeError("抽事件炸了")
         ):
             prefetched = self.svc._prefetch_events([item])
 
@@ -1290,6 +1524,131 @@ class ServiceTest(unittest.TestCase):
 
         svc.tick(now=NOW + dt.timedelta(hours=2))
         self.assertEqual(len(pusher.calls), 2)
+
+    def test_daily_copy_is_off_by_default_and_does_not_call_model(self) -> None:
+        settings, store, pusher, svc = reminders_setup(self.path, name="daily-copy-off.sqlite3")
+        settings.dashscope_api_key = "test-key"
+        settings.llm_enabled = True
+        store.upsert_task(
+            task_key="daily-copy-off", summary="今天交材料", category="action",
+            deadline=iso(day(1, 18, 0)), groups=["g1"],
+        )
+        self.assertFalse(settings.daily_copy_enabled)
+        with mock.patch("noticehub.delivery.service.chat_completion") as complete:
+            svc.tick(now=day(1, 7, 31))
+        complete.assert_not_called()
+        self.assertEqual(len(pusher.calls), 1)
+        self.assertNotIn("请留意每项的截止时间。", pusher.calls[0])
+
+    def test_daily_copy_timeout_sends_original_template(self) -> None:
+        settings, store, pusher, svc = reminders_setup(self.path, name="daily-copy-timeout.sqlite3")
+        settings.dashscope_api_key = "test-key"
+        settings.llm_enabled = True
+        store.upsert_task(
+            task_key="daily-copy-timeout", summary="今天交材料", category="action",
+            deadline=iso(day(1, 18, 0)), groups=["g1"],
+        )
+        pending: Future[str] = Future()
+
+        class DeferredExecutor:
+            def __init__(self):
+                self.calls = 0
+
+            def submit(self, function, *args):
+                self.calls += 1
+                return pending
+
+            def shutdown(self, **kwargs):
+                return None
+
+        executor = DeferredExecutor()
+        svc._daily_copy_executor = executor
+        settings.daily_copy_enabled = True
+        svc.tick(now=day(1, 7, 31))
+        svc.tick(now=day(1, 7, 32))
+        self.assertEqual(executor.calls, 1)
+        self.assertEqual(pusher.calls, [])
+        key = next(iter(svc._daily_copy_pending))
+        future, _ = svc._daily_copy_pending[key]
+        svc._daily_copy_pending[key] = (future, 0.0)
+        svc.tick(now=day(1, 7, 33))
+        self.assertEqual(len(pusher.calls), 1)
+        self.assertIn("今天交材料", pusher.calls[0])
+        self.assertNotIn("请留意每项的截止时间。", pusher.calls[0])
+        self.assertTrue(pending.cancelled())
+
+    def test_daily_copy_rewrites_once_and_model_failure_keeps_template(self) -> None:
+        settings, store, pusher, svc = reminders_setup(self.path, name="daily-copy-on.sqlite3")
+        settings.dashscope_api_key = "test-key"
+        settings.llm_enabled = True
+        task_id = store.upsert_task(
+            task_key="daily-copy-on", summary="今天交材料", category="action",
+            deadline=iso(day(1, 18, 0)), groups=["g1"],
+        )
+
+        class ImmediateExecutor:
+            def submit(self, function, *args):
+                future = Future()
+                try:
+                    future.set_result(function(*args))
+                except Exception as error:
+                    future.set_exception(error)
+                return future
+
+            def shutdown(self, **kwargs):
+                return None
+
+        svc._daily_copy_executor = ImmediateExecutor()
+        settings.daily_copy_enabled = True
+        store.upsert_task(
+            task_key="daily-copy-error", summary="明天交材料", category="action",
+            deadline=iso(day(2, 18, 0)), groups=["g1"],
+        )
+        with mock.patch(
+            "noticehub.delivery.service.chat_completion", return_value="早点弄完省心。"
+        ) as complete:
+            svc.tick(now=day(1, 7, 31))
+            svc.tick(now=day(1, 7, 32))
+            svc.tick(now=day(1, 7, 33))
+        self.assertEqual(complete.call_count, 1)
+        self.assertEqual(len(pusher.calls), 1)
+        for line in (
+            "早点弄完省心。", "1. 今天交材料", "截止：" + day(1, 18, 0).strftime("%Y-%m-%d %H:%M"),
+            "来源：g1",
+        ):
+            self.assertEqual(pusher.calls[0].count(line), 1, line)
+        self.assertTrue(store.get_task(task_id)["last_reminded_at"])
+
+        # 下一天独立提醒遇模型错误仍使用本地原模板。
+        with mock.patch(
+            "noticehub.delivery.service.chat_completion", side_effect=RuntimeError("offline")
+        ):
+            svc.tick(now=day(2, 7, 31))
+            svc.tick(now=day(2, 7, 32))
+            svc.tick(now=day(2, 7, 33))
+        self.assertEqual(len(pusher.calls), 2)
+        self.assertNotIn("早点弄完省心。", pusher.calls[1])
+        self.assertEqual(pusher.calls[1].count("2. 明天交材料"), 1)
+
+    def test_daily_copy_pending_allows_evening(self) -> None:
+        # 晨间文案挂起时晨间提醒压着不推；晚间是另一条独立提醒，照常推当天的明日事项。
+        settings, store, pusher, svc = reminders_setup(self.path, name="daily-copy-evening.sqlite3")
+        settings.daily_copy_enabled = True
+        settings.dashscope_api_key = "test-key"
+        settings.llm_enabled = True
+        pending = Future()
+        svc._daily_copy_executor = mock.Mock()
+        svc._daily_copy_executor.submit.return_value = pending
+        store.upsert_task(task_key="today", summary="今天交材料", deadline=iso(day(1, 18, 0)))
+        store.upsert_task(task_key="tomorrow", summary="明天交申请", deadline=iso(day(2, 18, 0)))
+        svc._maybe_deadline_reminders(day(1, 7, 31))
+        svc._maybe_deadline_reminders(day(1, 7, 32))
+        self.assertEqual(pusher.calls, [])
+        self.assertFalse(pending.done())
+        svc._maybe_deadline_reminders(day(1, 21, 1))
+        self.assertEqual(len(pusher.calls), 1)
+        self.assertEqual(pusher.calls[0].count("明天交申请"), 1)
+        self.assertNotIn("今天交材料", pusher.calls[0])
 
     def test_deadline_reminders_fire_once_and_cover_tomorrow(self) -> None:
         settings, store, pusher, svc = reminders_setup(self.path, name="reminders.sqlite3")
@@ -1466,7 +1825,7 @@ class ServiceTest(unittest.TestCase):
         svc.on_message(record("m1", "【学院通知】关于2026年国庆节放假安排的通知", minutes_ago=2))
 
         with mock.patch(
-            "qq_digest.refine_with_dashscope",
+            "noticehub.ingest.llm_refine.refine_with_dashscope",
             side_effect=LLMRequestError("LLM 请求失败: connection refused"),
         ), mock.patch("noticehub.web.inbox._call", side_effect=classify_as_notice):
             svc.tick(now=NOW)
@@ -1475,7 +1834,7 @@ class ServiceTest(unittest.TestCase):
         self.assertEqual(store.meta_get("llm_defer:count"), "1")
 
         with mock.patch(
-            "qq_digest.refine_with_dashscope", side_effect=lambda items, *args, **kwargs: items
+            "noticehub.ingest.llm_refine.refine_with_dashscope", side_effect=lambda items, *args, **kwargs: items
         ):
             svc.tick(now=NOW + dt.timedelta(minutes=1))
         self.assertEqual(len(pusher.calls), 1)
@@ -1493,7 +1852,7 @@ class ServiceTest(unittest.TestCase):
         svc.on_message(record("m1", "【学院通知】关于2026年国庆节放假安排的通知", minutes_ago=2))
 
         with mock.patch(
-            "qq_digest.refine_with_dashscope",
+            "noticehub.ingest.llm_refine.refine_with_dashscope",
             side_effect=LLMRequestError("LLM HTTP 401: bad key", status=401),
         ), mock.patch("noticehub.web.inbox._call", side_effect=classify_as_notice):
             svc.tick(now=NOW)
@@ -1513,7 +1872,7 @@ class ServiceTest(unittest.TestCase):
         svc.on_message(record("m1", "【学院通知】关于2026年国庆节放假安排的通知", minutes_ago=2))
 
         with mock.patch(
-            "qq_digest.refine_with_dashscope", side_effect=lambda items, *args, **kwargs: items
+            "noticehub.ingest.llm_refine.refine_with_dashscope", side_effect=lambda items, *args, **kwargs: items
         ), mock.patch(
             "noticehub.web.inbox._call",
             side_effect=RuntimeError("HTTP Error 401: Unauthorized"),
@@ -1708,6 +2067,156 @@ class ServiceTest(unittest.TestCase):
             self.assertEqual(payload["last_catchup_error"], "引擎还没上线")
             self.assertTrue(payload["catchup_next_retry_at"])
             self.assertIn("引擎", payload["catchup_hint"])
+
+
+    # ------------------------------------------------------- A3 批级补抽（W175）
+    def _low_event(self, where: str, what: str) -> dict:
+        return {
+            "when_start": None, "when_end": None,
+            "where": where, "what": what, "confidence": "low",
+        }
+
+    def test_prefetch_batch_supplement_runs_once_and_merges(self) -> None:
+        # W258：≥2 条「有事件但含非 high」→ 整批只补一次；批返回按 entry_id
+        # （1-based）对齐，补出的时间经 merge_model_events 并进该条结果，
+        # 规则底座字段不被顶掉。
+        self.settings.dashscope_api_key = "sk-test"
+        self.settings.llm_enabled = True
+        text_a = "材料放到在职硕士楼收发室"
+        text_b = "实践表也放收发室，跟材料一起"
+        items = [self.event_item(text_a, "m-a3-1"), self.event_item(text_b, "m-a3-2")]
+        rule_a = [self._low_event("在职硕士楼收发室", "放材料")]
+        rule_b = [self._low_event("收发室", "放实践表")]
+        extra = [{
+            "when_start": day(1, 17, 0).isoformat(timespec="seconds"),
+            "when_end": None, "where": "在职硕士楼收发室",
+            "what": "放材料", "confidence": "medium",
+        }]
+
+        def per_text(text, **kwargs):
+            return {text_a: (rule_a, None), text_b: (rule_b, None)}[text]
+
+        with mock.patch.object(
+            DigestService, "_events_for_text_status", side_effect=per_text
+        ), mock.patch(
+            "noticehub.delivery.service.batch_supplement_events",
+            return_value=({1: extra}, ""),
+        ) as batch:
+            prefetched = self.svc._prefetch_events(items)
+
+        self.assertEqual(batch.call_count, 1)
+        entries = batch.call_args.args[0]
+        self.assertEqual([text for text, _events in entries], [text_a, text_b])
+        merged_a = prefetched[id(items[0])]
+        self.assertEqual(merged_a[0]["where"], "在职硕士楼收发室")  # 规则底座恒排前
+        self.assertEqual(merged_a[0]["when_start"], extra[0]["when_start"])
+        self.assertEqual(prefetched[id(items[1])], rule_b)  # 没补到的条目原样
+        self.assertEqual(self.store.meta_get("llm_events_error", ""), "")
+
+    def test_prefetch_batches_high_fuzzy_and_empty_rules_once(self) -> None:
+        self.settings.dashscope_api_key = "sk-test"
+        self.settings.llm_enabled = True
+        source = "明天晚自习后在操场集合"
+        fuzzy = self.event_item(source, "m-fuzzy-high")
+        empty = self.event_item("材料交给学委，别忘", "m-no-rule")
+        complete = self.event_item("明天下午3点在A楼202开会", "m-high")
+        expected = day(1, 21, 30).isoformat(timespec="seconds")
+        rules = extract_events(source, now=NOW, min_level="low")
+        self.assertEqual([event["confidence"] for event in rules], ["high"])
+        with mock.patch(
+            "noticehub.ingest.event_extract.chat_completion"
+        ) as chat, mock.patch("noticehub.ingest.event_extract.now_local", return_value=NOW):
+            chat.return_value = json.dumps([{
+                "entry_id": "1", "when_start": expected, "when_end": None,
+                "where": "操场", "what": "集合", "confidence": "high",
+            }])
+            prefetched = self.svc._prefetch_events([fuzzy, empty, complete])
+            chat.assert_called_once()
+            prompt = chat.call_args.args[1][1]["content"]
+            self.assertIn(source, prompt)
+            self.assertIn(empty["message"].text, prompt)
+            self.assertNotIn(complete["message"].text, prompt)
+            self.assertEqual([event["when_start"] for event in prefetched[id(fuzzy)]], [expected])
+
+            chat.reset_mock()
+            chat.return_value = json.dumps([{
+                "entry_id": "1", "when_start": day(1, 19).isoformat(timespec="seconds"),
+                "when_end": None, "where": "操场", "what": "集合", "confidence": "high",
+            }])
+            prefetched = self.svc._prefetch_events([fuzzy])
+            chat.assert_called_once()
+            self.assertEqual(prefetched[id(fuzzy)], rules)
+            self.assertIn("不一致", self.store.meta_get("llm_events_error", ""))
+
+    def test_prefetch_batch_supplement_failure_keeps_results_and_notes_error(self) -> None:
+        self.settings.dashscope_api_key = "sk-test"
+        self.settings.llm_enabled = True
+        items = [
+            self.event_item("材料放到在职硕士楼收发室", "m-a3-fail-1"),
+            self.event_item("实践表也放收发室，跟材料一起", "m-a3-fail-2"),
+        ]
+        rules = [
+            [self._low_event("在职硕士楼收发室", "放材料")],
+            [self._low_event("收发室", "放实践表")],
+        ]
+
+        def per_text(text, **kwargs):
+            index = 0 if text == items[0]["message"].text else 1
+            return rules[index], None
+
+        with mock.patch.object(
+            DigestService, "_events_for_text_status", side_effect=per_text
+        ), mock.patch(
+            "noticehub.delivery.service.batch_supplement_events",
+            return_value=({}, "批级补抽失败：模型超时"),
+        ):
+            prefetched = self.svc._prefetch_events(items)
+
+        self.assertEqual(prefetched[id(items[0])], rules[0])
+        self.assertEqual(prefetched[id(items[1])], rules[1])
+        self.assertEqual(
+            self.store.meta_get("llm_events_error", ""), "批级补抽失败：模型超时"
+        )
+
+    def test_prefetch_single_low_item_also_triggers_batch(self) -> None:
+        # W258：单条「有事件但含非 high」也发一次批级补抽（不再要求 ≥2 条），
+        # entry_id=1 对齐，补出的时间并进该条结果。
+        self.settings.dashscope_api_key = "sk-test"
+        self.settings.llm_enabled = True
+        item = self.event_item("材料放到在职硕士楼收发室", "m-a3-single")
+        rule = [self._low_event("在职硕士楼收发室", "放材料")]
+        extra = [{
+            "when_start": day(1, 17, 0).isoformat(timespec="seconds"),
+            "when_end": None, "where": "在职硕士楼收发室",
+            "what": "放材料", "confidence": "medium",
+        }]
+        with mock.patch.object(
+            DigestService, "_events_for_text_status", return_value=(rule, None)
+        ), mock.patch(
+            "noticehub.delivery.service.batch_supplement_events",
+            return_value=({1: extra}, ""),
+        ) as batch:
+            prefetched = self.svc._prefetch_events([item])
+        self.assertEqual(batch.call_count, 1)
+        entries = batch.call_args.args[0]
+        self.assertEqual([text for text, _events in entries], [item["message"].text])
+        merged = prefetched[id(item)]
+        self.assertEqual(merged[0]["where"], "在职硕士楼收发室")  # 规则底座恒排前
+        self.assertEqual(merged[0]["when_start"], extra[0]["when_start"])
+        self.assertEqual(self.store.meta_get("llm_events_error", ""), "")
+
+    def test_prefetch_batch_skipped_when_model_unavailable(self) -> None:
+        # 默认 settings 无 key → model_available=False，即使两条全 low 也不许外呼。
+        items = [
+            self.event_item("材料放到在职硕士楼收发室", "m-a3-nokey-1"),
+            self.event_item("实践表也放收发室，跟材料一起", "m-a3-nokey-2"),
+        ]
+        rule = [self._low_event("收发室", "放材料")]
+        with mock.patch.object(
+            DigestService, "_events_for_text_status", return_value=(rule, None)
+        ), mock.patch("noticehub.delivery.service.batch_supplement_events") as batch:
+            self.svc._prefetch_events(items)
+        self.assertEqual(batch.call_count, 0)
 
 
 class DingtalkReloadTest(unittest.TestCase):

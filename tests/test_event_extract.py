@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import datetime as dt
 import json
+import time
 import unittest
 from types import SimpleNamespace
 from unittest import mock
@@ -12,10 +13,16 @@ from unittest import mock
 from noticehub.domain.events import merge_extracted_event
 from noticehub.ingest.event_extract import (
     CONFIDENCE_RANK,
+    batch_supplement_events,
     extract_events,
     extract_events_llm,
     extract_events_llm_status,
+    fuzzy_time_hit,
     merge_model_events,
+    promotion_rate,
+    resolve_fuzzy_time,
+    score_event,
+    score_events,
 )
 
 NOW = dt.datetime(2026, 10, 23, 9, 0, 0)  # 周五
@@ -442,19 +449,72 @@ class ExtractEventsRepairTests(unittest.TestCase):
         self.assertIn("都不合规范", error)
         self.assertIn("修复后仍不合规", error)
 
-    def test_no_budget_left_never_sends_the_second_call(self) -> None:
-        # model_budget<=0 → 不发第二发（首答本身照走，调用次数==1）。
+    def test_first_call_timeout_is_capped_by_remaining_budget(self) -> None:
+        with mock.patch(
+            "noticehub.ingest.event_extract.chat_completion",
+            return_value=json.dumps([self.GOOD_ENTRY], ensure_ascii=False),
+        ) as chat, mock.patch(
+            "noticehub.ingest.event_extract.time.monotonic", side_effect=[0.0, 0.0, 0.0]
+        ):
+            events, error = extract_events_llm_status(
+                "实验报告要交", SETTINGS, now=NOW, model_budget=5.0
+            )
+
+        self.assertEqual(events, [self.GOOD_ENTRY])
+        self.assertEqual(error, "")
+        self.assertEqual(chat.call_args.kwargs["timeout"], 5)
+        self.assertEqual(chat.call_args.kwargs["min_timeout"], 0)
+
+    def test_expired_after_first_call_does_not_enter_repair(self) -> None:
         with mock.patch(
             "noticehub.ingest.event_extract.chat_completion",
             side_effect=[self._first_reply(), self._fixed_reply()],
-        ) as chat:
+        ) as chat, mock.patch(
+            "noticehub.ingest.event_extract.time.monotonic", side_effect=[0.0, 1.0, 20.0]
+        ):
+            events, error = extract_events_llm_status(
+                "两份实验报告都要交", SETTINGS, now=NOW, model_budget=5.0
+            )
+
+        self.assertEqual(chat.call_count, 1)
+        self.assertEqual(events, [])
+        self.assertIn("预算耗尽", error)
+
+    def test_late_repair_reply_is_discarded_but_first_pass_is_kept(self) -> None:
+        clock = mock.Mock(return_value=0.0)
+        deadline = 16.0
+
+        def reply(_settings, _messages, *, max_tokens, **_kwargs):
+            if max_tokens == 600:
+                clock.return_value = 1.0  # 首答之后正好还剩 15 秒，允许发修复请求。
+                return self._first_reply()
+            clock.return_value = deadline + 1.0  # 只在修复请求返回时越过截止时间。
+            return self._fixed_reply()
+
+        with mock.patch(
+            "noticehub.ingest.event_extract.chat_completion", side_effect=reply
+        ) as chat, mock.patch(
+            "noticehub.ingest.event_extract.time", SimpleNamespace(monotonic=clock)
+        ):
+            events, error = extract_events_llm_status(
+                "两份实验报告都要交", SETTINGS, now=NOW, deadline=deadline
+            )
+
+        self.assertEqual(chat.call_count, 2)
+        self.assertEqual(chat.call_args.kwargs["deadline"], deadline)
+        self.assertEqual(events, [self.GOOD_ENTRY])
+        self.assertIn("修复答复返回时已超时", error)
+
+    def test_no_budget_left_never_sends_the_first_call(self) -> None:
+        # 绝对预算入口已到期：首发也不能继续调用模型。
+        with mock.patch("noticehub.ingest.event_extract.chat_completion") as chat:
             events, error = extract_events_llm_status(
                 "两份实验报告都要交", SETTINGS, now=NOW, model_budget=0.0
             )
 
-        self.assertEqual(chat.call_count, 1)
-        self.assertEqual(events, [self.GOOD_ENTRY])
-        self.assertEqual(error, "")
+        self.assertEqual(chat.call_count, 0)
+        self.assertEqual(events, [])
+        self.assertIn("预算已耗尽", error)
 
     def test_budget_too_small_for_one_repair_call_never_sends_it(self) -> None:
         # 剩余额度不足一次修复调用（15 秒）就不发：第二发内部还有重试和退避，
@@ -617,6 +677,8 @@ class ExtractEventsRepairTests(unittest.TestCase):
         user_content = chat.call_args_list[1][0][1][1]["content"]
         self.assertIn(json.dumps(bads, ensure_ascii=False), user_content)
         self.assertIn("entry_id", user_content)
+        self.assertIn("每一个条目", user_content)
+        self.assertIn("不能遗漏、合并或只返回其中一条", user_content)
         schema = chat.call_args_list[1].kwargs["response_format"]
         self.assertEqual(schema["json_schema"]["name"], "event_list")
         self.assertIn(
@@ -1143,6 +1205,642 @@ class Lc03NoTimeNoPlaceTests(unittest.TestCase):
                 )
             self.assertEqual(events, [], text)
             self.assertNotEqual(error, "", text)
+
+
+class BatchSupplementTests(unittest.TestCase):
+    """A3 批级补抽（W258）：整批只发一次请求，单条也发；返回按 1-based entry_id
+    对齐（同正文不同记录各自独立）；任何失败都返回 ({}, 原因)，不抛。"""
+
+    TEXT_A = "材料放到在职硕士楼收发室"
+    TEXT_B = "实验报告也放收发室，跟材料一起交"
+
+    def _low(self, where: str, what: str) -> dict:
+        return {
+            "when_start": None, "when_end": None,
+            "where": where, "what": what, "confidence": "low",
+        }
+
+    def _entries(self) -> list:
+        return [
+            (self.TEXT_A, [self._low("在职硕士楼收发室", "放材料")]),
+            (self.TEXT_B, [self._low("收发室", "交实验报告")]),
+        ]
+
+    def test_whole_batch_costs_exactly_one_model_call(self) -> None:
+        reply = json.dumps([
+            {"entry_id": "1", "when_start": "2026-10-24T17:00:00", "when_end": None,
+             "where": "在职硕士楼收发室", "what": "放材料", "confidence": "medium"},
+            {"entry_id": "2", "when_start": "2026-10-24T17:00:00", "when_end": None,
+             "where": "收发室", "what": "交实验报告", "confidence": "medium"},
+        ], ensure_ascii=False)
+        with _reply(reply) as chat:
+            supplements, error = batch_supplement_events(
+                self._entries(), SETTINGS, now=NOW
+            )
+        self.assertEqual(chat.call_count, 1)
+        self.assertEqual(error, "")
+        self.assertEqual(set(supplements), {1, 2})
+        self.assertEqual(
+            supplements[1][0]["when_start"], "2026-10-24T17:00:00"
+        )
+
+    def test_single_entry_also_calls_the_model_once(self) -> None:
+        # W258 契约：单条待补表达也要问一次模型（不再要求 ≥2 条）。
+        reply = json.dumps([
+            {"entry_id": "1", "when_start": "2026-10-24T17:00:00", "when_end": None,
+             "where": "收发室", "what": "放材料", "confidence": "medium"},
+        ], ensure_ascii=False)
+        with _reply(reply) as chat:
+            supplements, error = batch_supplement_events(
+                [(self.TEXT_A, [self._low("收发室", "放材料")])], SETTINGS, now=NOW
+            )
+        self.assertEqual(chat.call_count, 1)
+        self.assertEqual(error, "")
+        self.assertEqual(set(supplements), {1})
+        self.assertEqual(supplements[1][0]["when_start"], "2026-10-24T17:00:00")
+
+    def test_empty_rule_anchor_is_sent_and_can_yield_events(self) -> None:
+        # W258：规则锚点为空列表也要入批；prompt 里写明「规则锚点：[]」。
+        text = "下周五之前把实践表交上来"
+        reply = json.dumps([
+            {"entry_id": "1", "when_start": None, "when_end": "2026-10-30T23:59:00",
+             "where": "", "what": "交实践表", "confidence": "medium"},
+        ], ensure_ascii=False)
+        with _reply(reply) as chat:
+            supplements, error = batch_supplement_events(
+                [(text, [])], SETTINGS, now=NOW
+            )
+        self.assertEqual(chat.call_count, 1)
+        self.assertEqual(error, "")
+        self.assertEqual(set(supplements), {1})
+        self.assertIsNone(supplements[1][0]["when_start"])
+        self.assertEqual(supplements[1][0]["when_end"], "2026-10-30T23:59:00")
+        user_content = chat.call_args[0][1][1]["content"]
+        self.assertIn("规则锚点：[]", user_content)
+        self.assertIn("entry_id=1", user_content)
+
+    def test_same_text_different_records_align_by_entry_id(self) -> None:
+        # W258：同正文不同记录不再按原文合并——两条各自拿自己的补充。
+        text = "材料放到在职硕士楼收发室"
+        entries = [
+            (text, [self._low("在职硕士楼收发室", "放材料")]),
+            (text, [self._low("收发室", "放材料")]),
+        ]
+        reply = json.dumps([
+            {"entry_id": "1", "when_start": "2026-10-24T17:00:00", "when_end": None,
+             "where": "在职硕士楼收发室", "what": "放材料", "confidence": "medium"},
+            {"entry_id": "2", "when_start": "2026-10-25T09:00:00", "when_end": None,
+             "where": "收发室", "what": "放材料", "confidence": "medium"},
+        ], ensure_ascii=False)
+        with _reply(reply) as chat:
+            supplements, error = batch_supplement_events(entries, SETTINGS, now=NOW)
+        self.assertEqual(chat.call_count, 1)
+        self.assertEqual(error, "")
+        self.assertEqual(set(supplements), {1, 2})
+        self.assertEqual(supplements[1][0]["when_start"], "2026-10-24T17:00:00")
+        self.assertEqual(supplements[2][0]["when_start"], "2026-10-25T09:00:00")
+
+    def test_entry_id_must_be_exact_known_string(self) -> None:
+        # 编号只认「精确字符串且在批内」：int、带空格、批外编号一律作废。
+        replies = (
+            {"entry_id": 1, "when_start": "2026-10-24T17:00:00", "when_end": None,
+             "where": "收发室", "what": "放材料", "confidence": "medium"},
+            {"entry_id": " 1", "when_start": "2026-10-24T17:00:00", "when_end": None,
+             "where": "收发室", "what": "放材料", "confidence": "medium"},
+            {"entry_id": "9", "when_start": "2026-10-24T17:00:00", "when_end": None,
+             "where": "收发室", "what": "放材料", "confidence": "medium"},
+        )
+        for reply in replies:
+            with self.subTest(entry_id=reply["entry_id"]), _reply(json.dumps([reply])) as chat:
+                supplements, error = batch_supplement_events(
+                    self._entries(), SETTINGS, now=NOW
+                )
+            self.assertEqual(chat.call_count, 1)
+            self.assertEqual(supplements, {})
+            self.assertIn("编号", error)
+
+    def test_entry_id_keeps_original_position_after_blank_entry(self) -> None:
+        reply = json.dumps([
+            {"entry_id": "2", "when_start": "2026-10-24T17:00:00", "when_end": None,
+             "where": "收发室", "what": "交实验报告", "confidence": "medium"},
+        ], ensure_ascii=False)
+        with _reply(reply) as chat:
+            supplements, error = batch_supplement_events(
+                [("", []), (self.TEXT_B, [self._low("收发室", "交实验报告")])],
+                SETTINGS,
+                now=NOW,
+            )
+        self.assertEqual(chat.call_count, 1)
+        self.assertEqual(error, "")
+        self.assertEqual(set(supplements), {2})
+        self.assertEqual(supplements[2][0]["what"], "交实验报告")
+        self.assertIn("entry_id=2", chat.call_args.args[1][1]["content"])
+
+    def test_duplicate_entry_id_voids_both(self) -> None:
+        entry = {
+            "entry_id": "1", "when_start": "2026-10-24T17:00:00", "when_end": None,
+            "where": "收发室", "what": "放材料", "confidence": "medium",
+        }
+        with _reply(json.dumps([entry, dict(entry), dict(entry)], ensure_ascii=False)):
+            supplements, error = batch_supplement_events(
+                self._entries(), SETTINGS, now=NOW
+            )
+        self.assertNotIn(1, supplements)
+
+    def test_fuzzy_phrases_are_validated_before_batch_results_escape(self) -> None:
+        cases = (
+            ("下周五之前把实践表交上来", "when_start", None, "when_end", "2026-10-30T23:59:00"),
+            ("明天晚自习后去操场集合", "when_start", "2026-10-24T21:30:00", "when_end", None),
+            ("周日22:00前把周报发群里", "when_start", None, "when_end", "2026-10-25T22:00:00"),
+        )
+        for text, start_key, start, end_key, end in cases:
+            expected = {"when_start": start, "when_end": end}
+            reply = [{
+                "entry_id": "1", **expected, "where": "操场", "what": "集合", "confidence": "high",
+            }]
+            with self.subTest(text=text), _reply(json.dumps(reply, ensure_ascii=False)) as chat:
+                supplements, error = batch_supplement_events([(text, [])], SETTINGS, now=NOW)
+            self.assertEqual(chat.call_count, 1)
+            self.assertEqual(error, "")
+            self.assertEqual(supplements[1][0][start_key], start)
+            self.assertEqual(supplements[1][0][end_key], end)
+
+    def test_fuzzy_batch_rejects_wrong_date_time_or_unknown_reference(self) -> None:
+        text = "明天晚自习后去操场集合"
+        bad_replies = (
+            {"when_start": "2026-10-24T19:00:00", "when_end": None},
+            {"when_start": "2028-10-24T21:30:00", "when_end": None},
+            {"when_start": "2026-10-24T21:30:00", "when_end": "2026-10-24T22:00:00"},
+        )
+        for fields in bad_replies:
+            reply = [{"entry_id": "1", **fields, "where": "操场", "what": "集合", "confidence": "high"}]
+            with self.subTest(fields=fields), _reply(json.dumps(reply, ensure_ascii=False)) as chat:
+                supplements, error = batch_supplement_events([(text, [])], SETTINGS, now=NOW)
+            self.assertEqual(chat.call_count, 1)
+            self.assertEqual(supplements, {})
+            self.assertIn("模糊时间", error)
+
+        with _reply(json.dumps([{
+            "entry_id": "1", "when_start": "2026-10-24T10:00:00", "when_end": None,
+            "where": "操场", "what": "集合", "confidence": "high",
+        }], ensure_ascii=False)) as chat:
+            supplements, error = batch_supplement_events(
+                [("明天晚自习后尽快去操场集合", [])], SETTINGS, now=NOW
+            )
+        self.assertEqual(chat.call_count, 1)
+        self.assertEqual(supplements, {})
+        self.assertIn("参考", error)
+
+    def test_explicit_date_takes_precedence_over_fuzzy_text(self) -> None:
+        text = "11月30日之前尽快把实践表交上来"
+        reply = [{
+            "entry_id": "1", "when_start": "2026-11-30T09:00:00", "when_end": None,
+            "where": "", "what": "交实践表", "confidence": "medium",
+        }]
+        with _reply(json.dumps(reply, ensure_ascii=False)) as chat:
+            supplements, error = batch_supplement_events(
+                [(text, extract_events(text, now=NOW, min_level="low"))], SETTINGS, now=NOW
+            )
+        self.assertEqual(chat.call_count, 1)
+        self.assertEqual(error, "")
+        # 「之前+尽快」是当日截止语义：规则锚点 23:59 覆盖模型的 09:00。
+        self.assertEqual(supplements[1][0]["when_start"], "2026-11-30T23:59:00")
+        self.assertIsNone(supplements[1][0]["when_end"])
+
+    def test_model_failure_returns_reason_not_exception(self) -> None:
+        with mock.patch(
+            "noticehub.ingest.event_extract.chat_completion",
+            side_effect=RuntimeError("boom"),
+        ):
+            supplements, error = batch_supplement_events(
+                self._entries(), SETTINGS, now=NOW
+            )
+        self.assertEqual(supplements, {})
+        self.assertIn("批级补抽失败", error)
+        self.assertIn("boom", error)
+
+    def test_non_array_reply_keeps_rule_result(self) -> None:
+        with _reply("好的，我来补充"):
+            supplements, error = batch_supplement_events(
+                self._entries(), SETTINGS, now=NOW
+            )
+        self.assertEqual(supplements, {})
+        self.assertIn("不是 JSON 数组", error)
+
+    def test_out_of_window_time_is_rejected_by_the_gate(self) -> None:
+        # 混合批：超窗时间被闸门剥掉后整条弃（原因进 error），好条目与低置信
+        # 地点条目照收——坏时间不许连累同批其它条目。
+        entries = self._entries() + [("到值班室签字", [])]
+        reply = json.dumps([
+            {"entry_id": "1", "when_start": "2030-10-24T17:00:00", "when_end": None,
+             "where": "收发室", "what": "放材料", "confidence": "medium"},
+            {"entry_id": "2", "when_start": "2026-10-24T17:00:00", "when_end": None,
+             "where": "收发室", "what": "交实验报告", "confidence": "medium"},
+            {"entry_id": "3", "when_start": None, "when_end": None,
+             "where": "值班室", "what": "签字", "confidence": "low"},
+        ], ensure_ascii=False)
+        with _reply(reply) as chat:
+            supplements, error = batch_supplement_events(entries, SETTINGS, now=NOW)
+        self.assertEqual(chat.call_count, 1)
+        self.assertEqual(set(supplements), {2, 3})
+        self.assertEqual(supplements[2][0]["when_start"], "2026-10-24T17:00:00")
+        self.assertEqual(supplements[3], [self._low("值班室", "签字")])
+        self.assertIn("模型给的时间离现在太远", error)
+
+    def test_exhausted_deadline_skips_the_call(self) -> None:
+        import time as time_module
+
+        with _reply("[]") as chat:
+            supplements, error = batch_supplement_events(
+                self._entries(), SETTINGS, now=NOW,
+                deadline=time_module.monotonic() - 1,
+            )
+        self.assertEqual(chat.call_count, 0)
+        self.assertEqual(supplements, {})
+        self.assertIn("预算已耗尽", error)
+
+    def test_no_usable_entries_never_calls_the_model(self) -> None:
+        with _reply("[]") as chat:
+            supplements, error = batch_supplement_events(
+                [("", []), ("   ", [self._low("收发室", "放材料")])], SETTINGS, now=NOW
+            )
+        self.assertEqual(chat.call_count, 0)
+        self.assertEqual(supplements, {})
+        self.assertEqual(error, "")
+
+
+class FuzzyTimeTests(unittest.TestCase):
+    """C 模糊时间解析：命中才问模型；失败/超窗一律回退 (None, '', 原因)。"""
+
+    TEXT = "月底前把实践表交上来"
+
+    def test_hit_detection(self) -> None:
+        self.assertTrue(fuzzy_time_hit(self.TEXT))
+        self.assertTrue(fuzzy_time_hit("下周找个时间碰一下"))
+        self.assertFalse(fuzzy_time_hit("明天下午三点开会"))
+
+    def test_no_fuzzy_word_never_calls_the_model(self) -> None:
+        with _reply("[]") as chat:
+            when, basis, error = resolve_fuzzy_time(
+                "明天下午三点开会", SETTINGS, now=NOW
+            )
+        self.assertEqual(chat.call_count, 0)
+        self.assertIsNone(when)
+        self.assertEqual(error, "")
+
+    def test_resolved_time_comes_back_with_basis(self) -> None:
+        reply = json.dumps([
+            {"original": "月底前", "resolved": "2026-10-31T23:59:00",
+             "basis": "当前10月，月底即10月31日，截止语境取23:59"},
+        ], ensure_ascii=False)
+        with _reply(reply) as chat:
+            when, basis, error = resolve_fuzzy_time(self.TEXT, SETTINGS, now=NOW)
+        self.assertEqual(chat.call_count, 1)
+        self.assertEqual(when, dt.datetime(2026, 10, 31, 23, 59, 0))
+        self.assertIn("月底", basis)
+        self.assertEqual(error, "")
+
+    def test_failure_falls_back_without_raising(self) -> None:
+        with mock.patch(
+            "noticehub.ingest.event_extract.chat_completion",
+            side_effect=RuntimeError("net down"),
+        ):
+            when, basis, error = resolve_fuzzy_time(self.TEXT, SETTINGS, now=NOW)
+        self.assertIsNone(when)
+        self.assertEqual(basis, "")
+        self.assertIn("模糊时间解析失败", error)
+
+    def test_out_of_window_resolution_is_gated(self) -> None:
+        reply = json.dumps([
+            {"original": "月底前", "resolved": "2031-10-31T23:59:00", "basis": "瞎猜"},
+        ], ensure_ascii=False)
+        with _reply(reply):
+            when, basis, error = resolve_fuzzy_time(self.TEXT, SETTINGS, now=NOW)
+        self.assertIsNone(when)
+        self.assertNotEqual(error, "")
+
+    def test_non_array_reply_reports_reason(self) -> None:
+        with _reply("我不确定"):
+            when, basis, error = resolve_fuzzy_time(self.TEXT, SETTINGS, now=NOW)
+        self.assertIsNone(when)
+        self.assertIn("不是 JSON 数组", error)
+
+
+class FuzzyTimeWiringTests(unittest.TestCase):
+    """W258：extract_events_llm_status 不再追加第二次模糊时间模型调用。
+
+    C 语义（「下周五之前」「明天晚自习后」「周日22:00前」）改由规则或 A3 批级
+    补抽的同一次请求完成（见 BatchSupplementTests 与 test_service 的 A3 用例）。
+    本类锁单发契约：无论原文是否命中模糊词，都只发一次主抽取；失败静默降级、
+    原因进 error；绝对日期优先、参考时间随 now 走。
+    NOW=2026-10-23 09:00 周五：下周五=10-30，明天=10-24，周日（裸）=10-25。
+    """
+
+    SETTINGS = SimpleNamespace(dashscope_api_key="sk-test", llm_events_repair_enabled=False)
+
+    @staticmethod
+    def _event_reply(when_start=None, when_end=None, what="交实践表", where=""):
+        return json.dumps([
+            {"when_start": when_start, "when_end": when_end,
+             "where": where, "what": what, "confidence": "medium"},
+        ], ensure_ascii=False)
+
+    def test_next_friday_before_keeps_single_call_and_model_value(self) -> None:
+        # 「下周五之前」命中模糊词也不许再发第二请求：主抽取给什么就留什么，
+        # 截止语义由批级补抽在同一批响应里完成。
+        text = "下周五之前把实践表交上来"
+        reply = self._event_reply("2026-10-30T09:00:00", None, what="交实践表")
+        with mock.patch(
+            "noticehub.ingest.event_extract.chat_completion", return_value=reply
+        ) as chat:
+            events, error = extract_events_llm_status(text, self.SETTINGS, now=NOW)
+        self.assertEqual(chat.call_count, 1)
+        self.assertEqual(error, "")
+        self.assertEqual(len(events), 1)
+        self.assertEqual(events[0]["when_start"], "2026-10-30T09:00:00")
+        self.assertIsNone(events[0]["when_end"])
+
+    def test_tomorrow_evening_study_keeps_single_call_and_model_value(self) -> None:
+        # 「晚自习后」同样只发一次：模型给的 19:00 原样保留，不再二次换算。
+        text = "明天晚自习后去操场集合"
+        reply = self._event_reply("2026-10-24T19:00:00", None,
+                                  what="去操场集合", where="操场")
+        with mock.patch(
+            "noticehub.ingest.event_extract.chat_completion", return_value=reply
+        ) as chat:
+            events, error = extract_events_llm_status(text, self.SETTINGS, now=NOW)
+        self.assertEqual(chat.call_count, 1)
+        self.assertEqual(error, "")
+        self.assertEqual(events[0]["when_start"], "2026-10-24T19:00:00")
+
+    def test_relative_weekday_follows_reference_time_in_main_prompt(self) -> None:
+        # 同一句话换个参考时间（周三晚），主 prompt 必须带新参考时间，
+        # 模型才有依据推算；仍然只发一次。
+        text = "下周五之前把实践表交上来"
+        reply = self._event_reply("2026-12-04T09:00:00", None, what="交实践表")
+        with mock.patch(
+            "noticehub.ingest.event_extract.chat_completion", return_value=reply
+        ) as chat:
+            events, error = extract_events_llm_status(
+                text, self.SETTINGS, now=NOW_WED_EVENING
+            )
+        self.assertEqual(chat.call_count, 1)
+        self.assertEqual(error, "")
+        self.assertEqual(events[0]["when_start"], "2026-12-04T09:00:00")
+        user_content = chat.call_args_list[0][0][1][1]["content"]
+        self.assertIn("2026-11-25 20:45", user_content)
+
+    def test_unresolvable_phrases_are_never_guessed(self) -> None:
+        # 「老地方/下班前」没有可核对依据：只发一次主抽取，模型没给时间就保持
+        # null，不再产生「无法确定时间」的二次解析提示（C 语义归批层）。
+        cases = (
+            ("回头老地方碰一下", "老地方"),
+            # 无时间无地点的条目按 LC-03 终局裁定整条丢弃；这里给非空 where，
+            # 锁的是「不可解析短语不许猜时间」而不是壳的去留。
+            ("尽快下班前把表交了", "值班室"),
+        )
+        for text, where in cases:
+            reply = self._event_reply(None, None, what=text, where=where)
+            with mock.patch(
+                "noticehub.ingest.event_extract.chat_completion", return_value=reply
+            ) as chat:
+                events, error = extract_events_llm_status(text, self.SETTINGS, now=NOW)
+            self.assertEqual(chat.call_count, 1, text)
+            self.assertEqual(error, "", text)
+            self.assertIsNone(events[0]["when_start"], text)
+            self.assertIsNone(events[0]["when_end"], text)
+
+    def test_main_failure_falls_back_with_reason(self) -> None:
+        # 主抽取抛错：静默降级返回空事件，error 写明原因，不抛异常、不发第二请求。
+        text = "下周五之前把实践表交上来"
+        with mock.patch(
+            "noticehub.ingest.event_extract.chat_completion",
+            side_effect=RuntimeError("net down"),
+        ) as chat:
+            events, error = extract_events_llm_status(text, self.SETTINGS, now=NOW)
+        self.assertEqual(chat.call_count, 1)
+        self.assertIn("模型抽事件失败", error)
+        self.assertIn("net down", error)
+        self.assertEqual(events, [])
+
+    def test_out_of_window_is_gated_and_reported(self) -> None:
+        # 主抽取给的时间超出窗口：按没写时间处理，原因进 error，仍只发一次。
+        text = "下周五之前把实践表交上来"
+        reply = self._event_reply("2031-10-30T23:59:00", None, what="交实践表", where="办公室")
+        with mock.patch(
+            "noticehub.ingest.event_extract.chat_completion", return_value=reply
+        ) as chat:
+            events, error = extract_events_llm_status(text, self.SETTINGS, now=NOW)
+        self.assertEqual(chat.call_count, 1)
+        self.assertIn("离现在太远", error)
+        self.assertIsNone(events[0]["when_start"])
+        self.assertIsNone(events[0]["when_end"])
+
+    def test_empty_model_events_stay_empty_without_second_call(self) -> None:
+        # 主抽取合法空数组（模型说没事件）：不再为模糊词补一条 time-only 事件，
+        # 也不发第二请求；漏掉的句子由 A3 批级补抽兜底。
+        text = "下周五之前把实践表交上来"
+        with mock.patch(
+            "noticehub.ingest.event_extract.chat_completion", return_value="[]"
+        ) as chat:
+            events, error = extract_events_llm_status(text, self.SETTINGS, now=NOW)
+        self.assertEqual(chat.call_count, 1)
+        self.assertEqual(error, "")
+        self.assertEqual(events, [])
+
+    def test_missing_reference_time_uses_now_local_without_raising(self) -> None:
+        # now=None 走 now_local()：不抛异常，主 prompt 带真实当前时间，只发一次。
+        text = "下周五之前把实践表交上来"
+        fixed = dt.datetime(2026, 10, 23, 9, 0)
+        reply = self._event_reply("2026-10-30T09:00:00", None, what="交实践表")
+        with mock.patch(
+            "noticehub.ingest.event_extract.now_local", return_value=fixed
+        ), mock.patch(
+            "noticehub.ingest.event_extract.chat_completion", return_value=reply
+        ) as chat:
+            events, error = extract_events_llm_status(text, self.SETTINGS)
+        self.assertEqual(chat.call_count, 1)
+        self.assertEqual(error, "")
+        self.assertEqual(events[0]["when_start"], "2026-10-30T09:00:00")
+        user_content = chat.call_args_list[0][0][1][1]["content"]
+        self.assertIn("2026-10-23 09:00", user_content)
+
+    def test_no_fuzzy_word_keeps_single_call_contract(self) -> None:
+        # 不含模糊词的普通文本：同样只发一次（既有 call_count 契约）。
+        text = "明天下午三点在A楼302开会"
+        reply = self._event_reply("2026-10-24T15:30:00", None,
+                                  what="开会", where="A楼302")
+        with mock.patch(
+            "noticehub.ingest.event_extract.chat_completion", return_value=reply
+        ) as chat:
+            events, error = extract_events_llm_status(text, self.SETTINGS, now=NOW)
+        self.assertEqual(chat.call_count, 1)
+        self.assertEqual(error, "")
+        # CLOCK 规则锚点「下午三点」=15:00，覆盖模型的 15:30。
+        self.assertEqual(events[0]["when_start"], "2026-10-24T15:00:00")
+
+    def test_budget_exhausted_skips_call(self) -> None:
+        # 预算在首发前已耗尽：一次都不发（deadline 入口），error 说明预算耗尽。
+        text = "下周五之前把实践表交上来"
+        with mock.patch(
+            "noticehub.ingest.event_extract.chat_completion"
+        ) as chat:
+            events, error = extract_events_llm_status(
+                text, self.SETTINGS, now=NOW, deadline=time.monotonic() - 1
+            )
+        self.assertEqual(chat.call_count, 0)
+        self.assertIn("预算已耗尽", error)
+        self.assertEqual(events, [])
+
+
+class ScoreEventTests(unittest.TestCase):
+    """A2 分值化：score_event 单条打分 + score_events 批量附分，不改原始五键。
+
+    现状权重（event_extract.py:42–46）：level low/medium/high = 0.10/0.45/0.80，
+    有时间 +0.10，有地点 +0.05，what 短于 8 字 −0.05，结果夹在 [0,1]。
+    """
+
+    @staticmethod
+    def _event(**over):
+        base = {
+            "when_start": "2026-10-30T09:00:00", "when_end": None,
+            "where": "A楼302", "what": "交实践表并签字确认", "confidence": "high",
+        }
+        base.update(over)
+        return base
+
+    def test_full_event_scores_one(self) -> None:
+        # high 0.80 + 时间 0.10 + 地点 0.05，正文 9 字不扣分 = 0.95
+        self.assertAlmostEqual(score_event(self._event()), 0.95, places=4)
+
+    def test_levels_are_monotonic_and_gap_exceeds_rewards(self) -> None:
+        low = score_event(self._event(confidence="low"))
+        medium = score_event(self._event(confidence="medium"))
+        high = score_event(self._event(confidence="high"))
+        self.assertLess(low, medium)
+        self.assertLess(medium, high)
+        # 高档最差（无时间无地点短正文）仍不低于低档最好（全齐）。
+        worst_high = score_event(self._event(confidence="high", when_start=None, where="", what="补"))
+        best_low = score_event(self._event(confidence="low"))
+        self.assertGreaterEqual(worst_high, best_low)
+
+    def test_time_and_place_rewards(self) -> None:
+        full = score_event(self._event())
+        no_place = score_event(self._event(where=""))
+        no_time = score_event(self._event(when_start=None))
+        self.assertAlmostEqual(full - no_place, 0.05, places=4)
+        self.assertAlmostEqual(full - no_time, 0.10, places=4)
+
+    def test_short_body_penalty_and_clamp(self) -> None:
+        long_what = score_event(self._event(what="明天上午九点交实验报告"))
+        short_what = score_event(self._event(what="补"))
+        self.assertAlmostEqual(long_what - short_what, 0.05, places=4)
+        self.assertGreaterEqual(score_event(self._event(confidence="high")), 0.0)
+        self.assertLessEqual(score_event(self._event(confidence="high")), 1.0)
+
+    def test_missing_confidence_defaults_to_low(self) -> None:
+        self.assertAlmostEqual(
+            score_event(self._event(confidence="")),
+            score_event(self._event(confidence="low")),
+            places=4,
+        )
+
+    def test_score_events_attaches_score_keeps_order_and_length(self) -> None:
+        first = self._event(confidence="high", what="明天下午开会讨论安排")
+        second = self._event(confidence="low", when_start=None, where="", what="补")
+        scored = score_events([first, second], "原文")
+        self.assertIsInstance(scored, list)
+        self.assertEqual(len(scored), 2)
+        self.assertEqual([round(e["score"], 4) for e in scored],
+                         [round(score_event(first), 4), round(score_event(second), 4)])
+        self.assertGreater(scored[0]["score"], scored[1]["score"])
+        for event in scored:
+            self.assertGreaterEqual(event["score"], 0.0)
+            self.assertLessEqual(event["score"], 1.0)
+        # 原始五键不被改写
+        for key in ("when_start", "when_end", "where", "what", "confidence"):
+            self.assertEqual(scored[0][key], first[key])
+
+    def test_score_events_does_not_mutate_input(self) -> None:
+        original = self._event()
+        snapshot = dict(original)
+        score_events([original])
+        self.assertEqual(original, snapshot)
+        self.assertNotIn("score", original)
+
+    def test_score_events_empty_returns_empty_list(self) -> None:
+        self.assertEqual(score_events([]), [])
+
+
+    def test_date_weight_order(self) -> None:
+        event = self._event(confidence="medium")
+        scores = [score_events([event], text, now=NOW)[0]["score"] for text in (
+            "10月30日9点讨论实验结果", "周五9点讨论实验结果", "9点讨论实验结果",
+        )]
+        self.assertAlmostEqual(scores[0] - scores[1], 0.015)
+        self.assertAlmostEqual(scores[1] - scores[2], 0.015)
+
+    def test_outside_time_window(self) -> None:
+        for delta in (-733, 367):
+            with self.subTest(delta=delta):
+                inside = score_event(self._event(), now=NOW)
+                stamp = (NOW + dt.timedelta(days=delta)).isoformat()
+                outside = score_event(self._event(when_start=stamp), now=NOW)
+                self.assertAlmostEqual(inside - outside, 0.03)
+        for delta in (-732, 366):
+            stamp = (NOW + dt.timedelta(days=delta)).isoformat()
+            self.assertEqual(score_event(self._event(when_start=stamp), now=NOW), inside)
+
+    def test_deadline_and_verdict(self) -> None:
+        event = self._event(confidence="medium", what="实验报告")
+        # 「实验报告」起点在第 1 字。截止词起点与它相隔 <=DEADLINE_MAX_GAP 加分，超出不加。
+        near = score_event(event, " 实验报告" + "甲" * 6 + "截止", now=NOW)
+        far = score_event(event, " 实验报告" + "甲" * 12 + "截止", now=NOW)
+        self.assertAlmostEqual(near - far, 0.015)
+
+        near_clock = score_event(event, "9点" + "甲" * 12 + "截止", now=NOW)
+        far_clock = score_event(event, "9点" + "甲" * 13 + "截止", now=NOW)
+        self.assertAlmostEqual(near_clock - far_clock, 0.015)
+
+        for verdict, delta in (("notice", 0.015), ("suspect", 0.0), ("noise", -0.03), ("missing", 0.0)):
+            with self.subTest(verdict=verdict):
+                self.assertAlmostEqual(score_event(event, now=NOW, verdict=verdict) - far, delta)
+
+    def test_level_range_exhaustive(self) -> None:
+        from itertools import product
+
+        scores = {level: [] for level in CONFIDENCE_RANK}
+        cases = list(product(scores, (False, True), (False, True), (False, True), (False, True)))
+        self.assertEqual(len(cases), 48)
+        for level, timed, placed, long, outside in cases:
+            stamp = NOW + dt.timedelta(days=367 if outside else 7)
+            event = self._event(confidence=level, when_start=stamp.isoformat() if timed else None,
+                                where="A楼302" if placed else "", what="交实践表并签字确认" if long else "补")
+            for text, verdict in product(("9点", "下周五9点", "10月30日9点截止"), ("notice", "suspect", "noise")):
+                scores[level].append(score_event(event, text, now=NOW, verdict=verdict))
+        self.assertGreaterEqual(min(scores["high"]), max(scores["medium"]))
+        self.assertGreaterEqual(min(scores["medium"]), max(scores["low"]))
+        self.assertGreaterEqual(min(scores["high"]), max(scores["low"]))
+
+
+class PromotionRateTests(unittest.TestCase):
+    """A2 阈值晋级率：promotion_rate(scores, threshold) 数过线条数，空集合 0。"""
+
+    def test_counts_at_or_above_threshold(self) -> None:
+        self.assertAlmostEqual(promotion_rate([0.8, 0.75, 0.5, 0.2], 0.75), 0.5, places=4)
+
+    def test_boundary_inclusive(self) -> None:
+        self.assertAlmostEqual(promotion_rate([0.75], 0.75), 1.0, places=4)
+
+    def test_empty_returns_zero(self) -> None:
+        self.assertAlmostEqual(promotion_rate([], 0.75), 0.0, places=4)
+
+    def test_rejects_out_of_range_threshold(self) -> None:
+        for bad in (-0.1, 1.1, float("nan"), "0.5", True):
+            with self.assertRaises(ValueError):
+                promotion_rate([0.5], bad)
+            with self.assertRaises(ValueError):
+                promotion_rate([bad], 0.5)
 
 
 if __name__ == "__main__":

@@ -484,7 +484,7 @@ class MirrorCheckTests(SignedManifestCheckMixin, unittest.TestCase):
         return self._real_fetch_manifest(source, timeout)
 
     @staticmethod
-    def _manifest(tag="v1.2.0", version="1.2.0", sha="b" * 64):
+    def _manifest(tag="v1.3.0", version="1.3.0", sha="b" * 64):
         return {
             "version": 1,
             "items": [{
@@ -517,7 +517,7 @@ class MirrorCheckTests(SignedManifestCheckMixin, unittest.TestCase):
         self.assertTrue(result["ok"])
         self.assertEqual(result["source"], "gitee")
         self.assertTrue(result["has_update"])
-        self.assertEqual(result["latest"]["tag"], "v1.2.0")
+        self.assertEqual(result["latest"]["tag"], "v1.3.0")
         self.assertEqual([item["id"] for item in result["sources_tried"]], ["github", "gitee"])
         self.assertFalse(result["sources_tried"][0]["ok"])
         self.assertTrue(result["sources_tried"][1]["ok"])
@@ -552,7 +552,7 @@ class MirrorCheckTests(SignedManifestCheckMixin, unittest.TestCase):
 
         self.assertTrue(result["ok"], result["error"])
         self.assertEqual(result["source"], "gitee")
-        self.assertEqual(result["latest"]["tag"], "v1.2.0")
+        self.assertEqual(result["latest"]["tag"], "v1.3.0")
         self.assertEqual(len(seen), 2, "先试 release/，404 后再退根目录")
         self.assertTrue(seen[0].endswith("/ExpertKT/notice-hub/raw/master/release/update-manifest.json"))
         self.assertTrue(seen[1].endswith("/ExpertKT/notice-hub/raw/master/update-manifest.json"))
@@ -632,7 +632,7 @@ class MirrorCheckTests(SignedManifestCheckMixin, unittest.TestCase):
 
     def test_stable_manifest_excludes_prerelease_tags(self):
         manifest = self._manifest(tag="v1.3.0-beta.1", version="1.3.0-beta.1")
-        manifest["items"].append(self._manifest(tag="v1.2.0", version="1.2.0")["items"][0])
+        manifest["items"].append(self._manifest(tag="v1.3.0", version="1.3.0")["items"][0])
 
         def fake_urlopen(request, timeout=None):
             if "api.github.com" in request.full_url:
@@ -643,12 +643,12 @@ class MirrorCheckTests(SignedManifestCheckMixin, unittest.TestCase):
             with patch.object(updater.urllib.request, "urlopen", fake_urlopen):
                 result = updater.check(channel="stable")
         self.assertTrue(result["ok"])
-        self.assertEqual(result["latest"]["tag"], "v1.2.0")
+        self.assertEqual(result["latest"]["tag"], "v1.3.0")
 
     def test_same_tag_gitee_asset_is_added_as_download_fallback(self):
-        github = release_payload(tag="v1.2.0", digest="sha256:" + "a" * 64)
+        github = release_payload(tag="v1.3.0", digest="sha256:" + "a" * 64)
         github["assets"][0]["browser_download_url"] = "https://github.com/asset.zip"
-        mirror = self._manifest(tag="v1.2.0", version="1.2.0", sha="a" * 64)
+        mirror = self._manifest(tag="v1.3.0", version="1.3.0", sha="a" * 64)
 
         def fake_urlopen(request, timeout=None):
             if "api.github.com" in request.full_url:

@@ -19,7 +19,7 @@
 
 ```
 main.py                    命令行入口（run / tick / preview / doctor / stats / tasks / ...）
-qq_digest.py               文本分析内核：解析消息、抽时间、判通知、调模型精炼
+qq_digest.py               旧命令行和兼容接口，复用 noticehub/ingest/ 内的共用实现
 noticehub/
   bootstrap/               启动装配：命令行、读 Settings、建 Store、挑日志
   domain/                  纯逻辑：时间、消息与事件模型、规则、资格判断（不碰 IO）
@@ -28,7 +28,7 @@ noticehub/
   infrastructure/sqlite/   SQLite 存储实现（同层还有时钟、通知的实现）
   adapters/qq/onebot.py    QQ 的 OneBot 协议适配
   receivers/               收消息入口：OneBot 上报、微信、钉钉、学习通
-  ingest/                  归纳摘要、事件要素抽取
+  ingest/                  文本分析（core.py）、摘要、事件要素抽取、模型精炼（llm_refine.py）和 CodeBuddy CLI（codebuddy_cli.py）
   delivery/                一轮 tick 的编排（service.py）与推送通道（push.py）
   web/                     HTTP 服务、路由表、设置接口、页面与静态文件
   qq/                      NapCat 管理、QQ 消息与群处理、群分类建议

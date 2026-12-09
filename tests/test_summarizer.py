@@ -5,7 +5,10 @@
 
 from __future__ import annotations
 
+import copy
 import datetime as dt
+import tempfile
+import time
 import http.server
 import sys
 import threading
@@ -164,6 +167,18 @@ def push_item(**overrides) -> dict:
     return base
 
 
+class LinkTest(unittest.TestCase):
+    def test_extract_links(self):
+        self.assertEqual(summarizer_module._extract_links(""), [])
+        self.assertEqual(summarizer_module._extract_links("无链接 ftp://a.test"), [])
+        self.assertEqual(
+            summarizer_module._extract_links(
+                "（HTTPS://b.test/a?!） [http://a.test?q=1&x=2] HTTPS://b.test/a."
+            ),
+            ["HTTPS://b.test/a", "http://a.test?q=1&x=2"],
+        )
+
+
 class SummarizerTest(unittest.TestCase):
     def setUp(self) -> None:
         self.settings = settings_for()
@@ -230,7 +245,7 @@ class SummarizerTest(unittest.TestCase):
 
     def test_codebuddy_runs_without_dashscope_key(self) -> None:
         settings = settings_for(dashscope_api_key="", llm_backend="codebuddy")
-        refine_path = "noticehub.ingest.summarizer.qq_digest.refine_with_dashscope"
+        refine_path = "noticehub.ingest.llm_refine.refine_with_dashscope"
         patched = mock.patch(refine_path, side_effect=lambda items, *a, **k: items)
         with patched as refine:
             digest = build_digest(settings, [record("m1", "请各班班长今天18:00前提交材料")], now=NOW)
@@ -239,7 +254,7 @@ class SummarizerTest(unittest.TestCase):
 
     def test_ollama_without_dashscope_key_skips_llm(self) -> None:
         settings = settings_for(dashscope_api_key="", llm_backend="ollama")
-        with mock.patch("noticehub.ingest.summarizer.qq_digest.refine_with_dashscope") as refine:
+        with mock.patch("noticehub.ingest.llm_refine.refine_with_dashscope") as refine:
             digest = build_digest(settings, [record("m1", "请各班班长今天18:00前提交材料")], now=NOW)
         refine.assert_not_called()
         self.assertEqual(digest.llm_error, "未配置 DASHSCOPE_API_KEY")
@@ -247,7 +262,7 @@ class SummarizerTest(unittest.TestCase):
     def test_rejected_deadline_reaches_the_page_as_llm_error(self) -> None:
         """模型确实用了、只是给的截止时间被拦下：条目照留，但页面要能看出时间是模型编的。"""
         settings = settings_for(dashscope_api_key="sk-test", llm_backend="openai")
-        merge = summarizer_module.qq_digest._merge_refined
+        merge = summarizer_module.llm_refine._merge_refined
 
         def fake_refine(items, *args, **kwargs):
             return merge(
@@ -257,7 +272,7 @@ class SummarizerTest(unittest.TestCase):
                 notes=kwargs.get("notes"),
             )
 
-        path = "noticehub.ingest.summarizer.qq_digest.refine_with_dashscope"
+        path = "noticehub.ingest.llm_refine.refine_with_dashscope"
         with mock.patch(path, side_effect=fake_refine):
             digest = build_digest(settings, [record("m1", "请各班班长今天18:00前提交材料")], now=NOW)
 
@@ -293,7 +308,7 @@ class SummarizerTest(unittest.TestCase):
             llm_max_retries=0,
             llm_retry_backoff=0.0,
         )
-        with mock.patch("qq_digest.run_codebuddy") as codebuddy:
+        with mock.patch("noticehub.ingest.codebuddy_cli.run_codebuddy") as codebuddy:
             build_digest(settings, [record("m1", "请各班班长今天18:00前提交材料")], now=NOW)
         codebuddy.assert_not_called()
 
@@ -331,6 +346,29 @@ class SummarizerTest(unittest.TestCase):
         digest = build_digest(self.settings, same_twice, now=NOW)
         self.assertEqual(len(digest.items), 1)
         self.assertEqual(digest.message_count, 2)
+
+    def test_invalid_dedupe_hours_disables_history_dedupe(self) -> None:
+        # 配置读不懂（"bad"）时按关掉历史去重办：同文重发仍然照推，不许被一个猜出来的窗口吞掉。
+        text = "请各班班长今天18:00前提交材料"
+        history = [dict(text=text, group="另一个群", ts="")]
+        settings = settings_for(dedupe_hours="bad")
+        kept, suppressed = summarizer_module.filter_recent_duplicates(
+            [summarizer_module.analyse_records([record("m1", text)])[0]], history, settings
+        )
+        self.assertEqual(1, len(kept))
+        self.assertEqual([], suppressed)
+
+    def test_valid_dedupe_hours_still_suppresses_history(self) -> None:
+        # 合法窗口照旧：窗口内同文被判重复，回到合法值后行为不许变。
+        text = "请各班班长今天18:00前提交材料"
+        history = [dict(text=text, group="另一个群", ts="")]
+        settings = settings_for(dedupe_hours=6)
+        kept, suppressed = summarizer_module.filter_recent_duplicates(
+            [summarizer_module.analyse_records([record("m1", text)])[0]], history, settings
+        )
+        self.assertEqual([], kept)
+        self.assertEqual(1, len(suppressed))
+        self.assertEqual("另一个群", suppressed[0]["suppressed_duplicate"]["group"])
 
     def test_real_notice_deadlines_keep_time_of_day(self) -> None:
         records = [
@@ -788,6 +826,269 @@ class ModelVerdictTest(unittest.TestCase):
         self.assertEqual(plain.items[0]["verdict_method"], "heuristic")
         self.assertEqual(empty.items[0]["verdict_method"], "heuristic")
         self.assertNotIn("verdict", plain.items[0])
+
+
+class BoundaryPairsTests(unittest.TestCase):
+    """B 语义边界三分类：只有词面拿不准的对才问一次模型；失败回旧词面结果。"""
+
+    LEFT = "请各班班长在本周五之前把社会实践表交到学院办公室，逾期不候"
+    RIGHT = "请各班班长在本周六之前把军训服装费交到学院财务室，过期不收"
+
+    def setUp(self) -> None:
+        self.settings = settings_for(dashscope_api_key="sk-test", llm_backend="openai")
+
+    def _items(self) -> list:
+        return analyse_records([record("m1", self.LEFT), record("m2", self.RIGHT)])
+
+    def test_semantic_trace(self) -> None:
+        from noticehub.application.decision_trace import get_trace
+        from noticehub.infrastructure.sqlite.store import Store
+
+        for verdict in ("duplicate_merge", "reminder_keep_latest", "distinct_keep_both"):
+            with self.subTest(verdict=verdict), tempfile.TemporaryDirectory() as directory:
+                store = Store(Path(directory) / "trace.sqlite3")
+                reply = json.dumps([{"left_index": 0, "right_index": 1, "verdict": verdict}])
+                with self._patch_chat(reply):
+                    kept = summarizer_module.classify_boundary_pairs(self._items(), self.settings, store=store)
+                expected = {"duplicate_merge": ["m1"], "reminder_keep_latest": ["m2"], "distinct_keep_both": ["m1", "m2"]}
+                self.assertEqual([item["msg_id"] for item in kept], expected[verdict])
+                for msg_id, other in (("m1", "m2"), ("m2", "m1")):
+                    rows = get_trace(store, msg_id)
+                    self.assertEqual([(row["step"], row["outcome"], row["reason"]) for row in rows], [
+                        ("semantic_merge", "accept", f"{other}:{verdict}"),
+                    ])
+
+    def test_semantic_fallback(self) -> None:
+        from noticehub.application.decision_trace import get_trace
+        from noticehub.infrastructure.sqlite.store import Store
+
+        for failure, reason in (
+            (RuntimeError("fixture transport failure"), "RuntimeError"),
+            (TimeoutError("fixture timeout"), "TimeoutError"),
+            ("not json", "invalid_response"),
+            ("[]", "missing_verdict"),
+            (None, "model_disabled"),
+        ):
+            with self.subTest(reason=reason), tempfile.TemporaryDirectory() as directory:
+                store = Store(Path(directory) / "trace.sqlite3")
+                items = self._items()
+                before = copy.deepcopy(items)
+                settings = self.settings if failure is not None else settings_for(llm_enabled=False)
+                with self._patch_chat(
+                    payload=failure if isinstance(failure, str) else None,
+                    side_effect=failure if isinstance(failure, Exception) else None,
+                ) as chat:
+                    kept = summarizer_module.classify_boundary_pairs(items, settings, store=store)
+                self.assertIs(kept, items, "失败必须返回旧词面判定列表本身")
+                self.assertEqual(kept, before, "失败后的正文、字段与词面判定必须逐字等于改前结果")
+                if failure is None:
+                    chat.assert_not_called()
+                for msg_id in ("m1", "m2"):
+                    rows = get_trace(store, msg_id)
+                    self.assertEqual(len(rows), 1)
+                    self.assertEqual((rows[0]["step"], rows[0]["outcome"]), ("semantic_merge", "skip"))
+                    self.assertIn(reason, rows[0]["reason"])
+
+    def test_semantic_no_store(self) -> None:
+        reply = json.dumps([{"left_index": 0, "right_index": 1, "verdict": "distinct_keep_both"}])
+        for failure in (None, TimeoutError("fixture timeout")):
+            with self.subTest(failure=type(failure).__name__), self._patch_chat(reply, side_effect=failure) as chat:
+                items = self._items()
+                before = copy.deepcopy(items)
+                with mock.patch("noticehub.application.decision_trace.record_step") as trace:
+                    kept = summarizer_module.classify_boundary_pairs(items, self.settings, store=None)
+                trace.assert_not_called()
+                self.assertIs(kept, items)
+                self.assertEqual(kept, before, "store=None不得改变旧字段、正文或词面结果")
+                self.assertIsNone(chat.call_args.kwargs["deadline"])
+        with (
+            self._patch_chat(reply),
+            mock.patch("noticehub.application.decision_trace.record_step", side_effect=OSError("fixture trace failure")),
+            self.assertLogs(summarizer_module.__name__, level="WARNING"),
+        ):
+            items = self._items()
+            before = copy.deepcopy(items)
+            kept = summarizer_module.classify_boundary_pairs(items, self.settings, store=object())
+        self.assertIs(kept, items)
+        self.assertEqual(kept, before, "追溯异常不得改变模型分类结果")
+
+    def test_semantic_deadline(self) -> None:
+        from noticehub.application.decision_trace import get_trace
+        from noticehub.infrastructure.sqlite.store import Store
+
+        reply = json.dumps([{"left_index": 0, "right_index": 1, "verdict": "distinct_keep_both"}])
+        deadline = time.monotonic() + 10
+        with tempfile.TemporaryDirectory() as directory:
+            store = Store(Path(directory) / "trace.sqlite3")
+            with (
+                self._patch_chat(reply) as chat,
+                mock.patch.object(summarizer_module, "_refine_with_model", side_effect=lambda items, *_args, **_kwargs: (items, False, "", False)),
+            ):
+                digest = build_digest(
+                    self.settings, [record("m1", self.LEFT), record("m2", self.RIGHT)],
+                    now=NOW, store=store, deadline=deadline,
+                )
+            chat.assert_called_once()
+            self.assertEqual(chat.call_args.kwargs["deadline"], deadline, "摘要调用方的绝对预算必须原样传到模型出口")
+            self.assertEqual({item["msg_id"] for item in digest.items}, {"m1", "m2"})
+            self.assertEqual(get_trace(store, "m1")[0]["outcome"], "accept", "store也必须透传到真实写库点")
+
+    def test_the_pair_really_is_a_boundary_case(self) -> None:
+        # 前置自检：这对样本必须落在「词面拿不准」区间，否则用例测了个寂寞。
+        self.assertTrue(summarizer_module._boundary_pair(self.LEFT, self.RIGHT))
+        import qq_digest as digest_module
+
+        self.assertFalse(digest_module.similar_text(self.LEFT, self.RIGHT))
+
+    def _patch_chat(self, payload=None, side_effect=None):
+        return mock.patch(
+            "noticehub.ingest.summarizer.chat_completion",
+            return_value=payload,
+            side_effect=side_effect,
+        )
+
+    def test_duplicate_merge_keeps_one_and_merges_groups(self) -> None:
+        reply = json.dumps([
+            {"left_index": 0, "right_index": 1, "verdict": "duplicate_merge"},
+        ])
+        with self._patch_chat(reply) as chat:
+            kept = summarizer_module.classify_boundary_pairs(
+                self._items(), self.settings, moment=NOW
+            )
+        self.assertEqual(chat.call_count, 1)
+        self.assertEqual([item["msg_id"] for item in kept], ["m1"])
+        self.assertIn(GROUP, kept[0].get("duplicate_groups", []))
+
+    def test_reminder_keep_latest_drops_the_older_one(self) -> None:
+        items = analyse_records([
+            record("m1", self.LEFT, minutes_ago=30),
+            record("m2", self.RIGHT, minutes_ago=0),
+        ])
+        reply = json.dumps([
+            {"left_index": 0, "right_index": 1, "verdict": "reminder_keep_latest"},
+        ])
+        with self._patch_chat(reply):
+            kept = summarizer_module.classify_boundary_pairs(items, self.settings, moment=NOW)
+        self.assertEqual([item["msg_id"] for item in kept], ["m2"])
+
+    def test_distinct_keep_both_changes_nothing(self) -> None:
+        reply = json.dumps([
+            {"left_index": 0, "right_index": 1, "verdict": "distinct_keep_both"},
+        ])
+        items = self._items()
+        with self._patch_chat(reply):
+            kept = summarizer_module.classify_boundary_pairs(items, self.settings, moment=NOW)
+        self.assertEqual([item["msg_id"] for item in kept], ["m1", "m2"])
+
+    def test_no_boundary_pair_never_calls_the_model(self) -> None:
+        items = analyse_records([
+            record("m1", "请各班班长今天18:00前提交材料"),
+            record("m2", "图书馆本周六闭馆一天，周日恢复开放"),
+        ])
+        with self._patch_chat("[]") as chat:
+            kept = summarizer_module.classify_boundary_pairs(items, self.settings, moment=NOW)
+        self.assertEqual(chat.call_count, 0)
+        self.assertEqual(len(kept), 2)
+
+    def test_model_failure_falls_back_to_word_level_result(self) -> None:
+        items = self._items()
+        with self._patch_chat(side_effect=RuntimeError("net down")):
+            kept = summarizer_module.classify_boundary_pairs(items, self.settings, moment=NOW)
+        self.assertEqual([item["msg_id"] for item in kept], ["m1", "m2"])
+
+    def test_llm_disabled_skips_classification(self) -> None:
+        settings = settings_for(llm_enabled=False)
+        with self._patch_chat("[]") as chat:
+            kept = summarizer_module.classify_boundary_pairs(self._items(), settings, moment=NOW)
+        self.assertEqual(chat.call_count, 0)
+        self.assertEqual(len(kept), 2)
+
+    def test_unknown_verdict_or_index_is_ignored(self) -> None:
+        reply = json.dumps([
+            {"left_index": 0, "right_index": 1, "verdict": "delete_all"},
+            {"left_index": 5, "right_index": 9, "verdict": "duplicate_merge"},
+        ])
+        with self._patch_chat(reply):
+            kept = summarizer_module.classify_boundary_pairs(self._items(), self.settings, moment=NOW)
+        self.assertEqual([item["msg_id"] for item in kept], ["m1", "m2"])
+
+    def test_merge_five_pairs(self):
+        cases = [
+            ("实践材料", "请各班班长周五前把社会实践表交到学院办公室", "转发学院通知，请提醒参加实践的同学核对姓名和学号，纸质表格要求与原通知完全一致，不需要重复提交"),
+            ("助学金", "请申请助学金的同学周三前提交家庭情况证明", "这是资助中心原文的跨群转发，材料清单和截止时间没有变化，已经提交的同学不必再交一份"),
+            ("讲座报名", "人工智能讲座周四晚七点在学术报告厅举行", "转发给尚未看到通知的同学，本次讲座的地点和时间均以以上原文为准，没有另外安排第二场活动"),
+            ("宿舍检修", "周六上午九点开始对学生宿舍进行停水检修", "后勤通知同步转发到楼层群，请提前准备生活用水，检修范围和恢复时间仍按后勤公布的原通知执行"),
+            ("体测", "请全体大一同学周日下午两点到东操场参加体测", "体育部消息转发到各班，请班长转告没有看到原通知的同学，测试批次和集合要求均与原安排一致"),
+        ]
+        for name, text, extra in cases:
+            with self.subTest(scene=name):
+                right = text + "；" + extra
+                self.assertTrue(summarizer_module._boundary_pair(text, right))
+                items = analyse_records([
+                    record("m1", text, group_name="学院群"),
+                    record("m2", right, group_name="班级群"),
+                ])
+                items[0]["duplicate_groups"] = ["学院群", "已转发群"]
+                items[1]["duplicate_groups"] = ["班级群", "已转发群"]
+                reply = json.dumps([{"left_index": 0, "right_index": 1, "verdict": "duplicate_merge"}])
+                with self._patch_chat(reply) as chat:
+                    kept = summarizer_module.classify_boundary_pairs(items, self.settings, moment=NOW)
+                chat.assert_called_once()
+                self.assertEqual([row["msg_id"] for row in kept], ["m1"])
+                self.assertIs(kept[0], items[0])
+                self.assertEqual(kept[0]["duplicate_groups"], ["学院群", "已转发群", "班级群"])
+
+    def test_remind_five_pairs(self):
+        cases = [
+            ("交实践表", "请各班班长周五前把社会实践表交到学院办公室", "再次催办，目前仍有部分班级没有交齐，已交的不用重复提交，尚未完成的班长请立即联系本班同学"),
+            ("缴考试费", "请参加英语考试的同学周三前完成报名缴费", "最后提醒，尚有几位同学没有缴费，请在原截止时间前完成操作，缴费成功的同学无需再次操作"),
+            ("上传论文", "请毕业班同学周五前在系统上传论文定稿文件", "再次提醒，请还没有上传的同学抓紧完成，文件必须为导师确认后的版本，已上传成功的不需要重复上传"),
+            ("领教材", "请各班学习委员明天下午三点到教务处领取教材", "补充提醒，本次领取地点已调整为图书馆一楼，请按新的地点到场，原来教务处的领取点不再办理"),
+            ("集合出发", "请参加志愿活动的同学周六上午八点在东门集合", "集合时间更新为周六上午七点半，请相互转告提前半小时到场，车辆统一出发，集合地点仍是东门"),
+        ]
+        for index, (name, text, extra) in enumerate(cases):
+            with self.subTest(scene=name):
+                right = text + "；" + extra
+                self.assertTrue(summarizer_module._boundary_pair(text, right))
+                items = analyse_records([
+                    record("m1", text, minutes_ago=30),
+                    record("m2", right, minutes_ago=0),
+                ])
+                latest = items[1]
+                # 部分样本反转输入顺序，必须按时间而非列表末位保留较新条目。
+                if index % 2:
+                    items.reverse()
+                reply = json.dumps([{"left_index": 0, "right_index": 1, "verdict": "reminder_keep_latest"}])
+                with self._patch_chat(reply) as chat:
+                    kept = summarizer_module.classify_boundary_pairs(items, self.settings, moment=NOW)
+                chat.assert_called_once()
+                self.assertEqual([row["msg_id"] for row in kept], ["m2"])
+                self.assertIs(kept[0], latest)
+                self.assertEqual(kept[0]["message"].text, right)
+
+    def test_distinct_five_pairs(self):
+        prefix = "请各班班长通知本班同学，按照学院最新安排，在本周五下午三点到"
+        cases = [
+            ("不同材料", "教务处提交社会实践纸质材料", "财务处领取勤工助学工资存折"),
+            ("不同讲座", "报告厅参加人工智能专题讲座", "实验室参加化学安全操作培训"),
+            ("不同考试", "第一教学楼参加大学英语考试", "第二教学楼参加高等数学补考"),
+            ("不同服务", "学生中心办理校园网络续费", "图书馆服务台归还到期图书"),
+            ("不同活动", "体育馆参加篮球队选拔面试", "音乐厅参加合唱团入团考核"),
+        ]
+        for name, left, right in cases:
+            with self.subTest(scene=name):
+                text, other = prefix + left, prefix + right
+                self.assertTrue(summarizer_module._boundary_pair(text, other))
+                items = analyse_records([record("m1", text), record("m2", other)])
+                reply = json.dumps([{"left_index": 0, "right_index": 1, "verdict": "distinct_keep_both"}])
+                with self._patch_chat(reply) as chat:
+                    kept = summarizer_module.classify_boundary_pairs(items, self.settings, moment=NOW)
+                chat.assert_called_once()
+                self.assertEqual([row["msg_id"] for row in kept], ["m1", "m2"])
+                self.assertIs(kept[0], items[0])
+                self.assertIs(kept[1], items[1])
+                self.assertEqual([row["message"].text for row in kept], [text, other])
+                self.assertTrue(all("duplicate_groups" not in row for row in kept))
 
 
 if __name__ == "__main__":

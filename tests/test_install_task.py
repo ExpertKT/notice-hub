@@ -239,7 +239,7 @@ class WikiTests(unittest.TestCase):
             if name == "未发布" or name.startswith(version.APP_VERSION)
         ]
         self.assertTrue(candidates, "changelog 里既没有「未发布」也没有当前版本小节")
-        for needle in ("字号三档", "四组"):
+        for needle in ("实时入口会拦下纯表情", "事件抽取结果可按原有置信度"):
             if not any(needle in sections[name] for name in candidates):
                 self.fail(
                     f"本批改动 {needle} 既没进未发布、也没进当前版本小节"
@@ -263,6 +263,38 @@ class SkipOnNonWindowsTests(unittest.TestCase):
                 self.assertFalse(_can_run_powershell())
             with mock.patch.object(shutil, "which", return_value="powershell.exe"):
                 self.assertTrue(_can_run_powershell())
+
+
+class LicensePackagingTests(unittest.TestCase):
+    """许可与来源声明必须随每个安装包：文件在、打包脚本也把它们列进复制清单。
+
+    少任何一份，zip 里就没有许可——PolyForm 要求声明随分发走，上游 MIT 也要求
+    保留版权与许可原文。
+    """
+
+    def test_notice_and_upstream_license_exist_at_root(self):
+        for name in ("LICENSE", "NOTICE", "LICENSE-UPSTREAM"):
+            with self.subTest(file=name):
+                path = ROOT / name
+                self.assertTrue(path.is_file(), f"{name} 不在仓库根")
+                self.assertGreater(path.stat().st_size, 0, f"{name} 是空文件")
+
+    def test_build_script_ships_all_license_files(self):
+        script = read("packaging/build.ps1")
+        # 每个许可文件都必须随包；漏任何一个都要在构建时直接失败，不能静默跳过。
+        self.assertIn(
+            "foreach ($item in @('LICENSE', 'NOTICE', 'LICENSE-UPSTREAM', 'LICENSE-NAPCAT')) {", script
+        )
+        for name in ("LICENSE", "NOTICE", "LICENSE-UPSTREAM", "LICENSE-NAPCAT"):
+            with self.subTest(license=name):
+                self.assertTrue((ROOT / name).is_file(), f"{name} 不在仓库根，构建会直接失败")
+
+    def test_notice_names_both_licenses(self):
+        notice = read("NOTICE")
+        self.assertIn("wc985732-lang/qq-live-digest", notice)
+        self.assertIn("MIT", notice)
+        self.assertIn("PolyForm Noncommercial", notice)
+        self.assertIn("Copyright (c) 2026 wc985732-lang", read("LICENSE-UPSTREAM"))
 
 
 class ScriptEncodingTests(unittest.TestCase):

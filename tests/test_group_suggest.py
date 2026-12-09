@@ -19,7 +19,7 @@ class GroupSuggestTest(unittest.TestCase):
         self.settings = Settings(llm_enabled=True, llm_backend="codebuddy", llm_timeout=1)
 
     def test_llm_valid_json(self):
-        with mock.patch("qq_digest.run_codebuddy", return_value={"groups": [{"group_id":"1","category":"course","reason":"课程"},{"group_id":"2","category":"market","reason":"交易"}]}):
+        with mock.patch("noticehub.ingest.codebuddy_cli.run_codebuddy", return_value={"groups": [{"group_id":"1","category":"course","reason":"课程"},{"group_id":"2","category":"market","reason":"交易"}]}):
             result = suggest(self.settings, GROUPS)
         self.assertEqual(result["source"], "llm"); self.assertTrue(result["groups"][0]["suggested"]); self.assertEqual(result["counts"]["market"], 1)
 
@@ -28,7 +28,7 @@ class GroupSuggestTest(unittest.TestCase):
         def fake(prompt, schema, *, cli="", timeout=60):
             captured["schema"] = schema
             return {"groups": [{"group_id":"1","category":"course","reason":"课程"},{"group_id":"2","category":"market","reason":"交易"}]}
-        with mock.patch("qq_digest.run_codebuddy", side_effect=fake):
+        with mock.patch("noticehub.ingest.codebuddy_cli.run_codebuddy", side_effect=fake):
             result = suggest(self.settings, GROUPS)
         self.assertEqual(result["source"], "llm")
         self.assertIsInstance(captured["schema"], str)
@@ -40,7 +40,7 @@ class GroupSuggestTest(unittest.TestCase):
             def __exit__(self, *args): pass
             def read(self): return json.dumps({"choices": [{"message": {"content": json.dumps({"groups": [{"group_id":"1","category":"course","reason":"课程"},{"group_id":"2","category":"market","reason":"交易"}]})}}]}).encode()
         settings = Settings(llm_enabled=True, llm_backend="auto", llm_timeout=1)
-        with mock.patch("qq_digest.run_codebuddy", side_effect=RuntimeError("429")), mock.patch("urllib.request.urlopen", return_value=Response()):
+        with mock.patch("noticehub.ingest.codebuddy_cli.run_codebuddy", side_effect=RuntimeError("429")), mock.patch("urllib.request.urlopen", return_value=Response()):
             result = suggest(settings, GROUPS)
         self.assertEqual(result["source"], "llm")
         self.assertEqual(result["counts"]["course"], 1)
@@ -194,12 +194,12 @@ class GroupSuggestTest(unittest.TestCase):
         self.assertEqual(len(calls), 1)
 
     def test_llm_exception_falls_back(self):
-        with mock.patch("qq_digest.run_codebuddy", side_effect=TimeoutError("timeout")):
+        with mock.patch("noticehub.ingest.codebuddy_cli.run_codebuddy", side_effect=TimeoutError("timeout")):
             result = suggest(self.settings, GROUPS)
         self.assertEqual(result["source"], "heuristic"); self.assertEqual(result["groups"][0]["category"], "course"); self.assertTrue(result["groups"][0]["suggested"])
 
     def test_llm_garbage_falls_back(self):
-        with mock.patch("qq_digest.run_codebuddy", return_value="garbage"):
+        with mock.patch("noticehub.ingest.codebuddy_cli.run_codebuddy", return_value="garbage"):
             result = suggest(self.settings, GROUPS)
         self.assertEqual(result["source"], "heuristic"); self.assertEqual(len(result["groups"]), 2)
 

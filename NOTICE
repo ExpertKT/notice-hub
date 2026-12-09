@@ -1,0 +1,24 @@
+Notice Hub — sources and license scope
+
+Early versions of Notice Hub were based on wc985732-lang/qq-live-digest:
+https://github.com/wc985732-lang/qq-live-digest
+
+Copyright (c) 2026 wc985732-lang
+Upstream code and portions derived from it remain under the MIT License.
+See LICENSE-UPSTREAM for the copyright notice, permission notice and disclaimer.
+
+ExpertKT's own additions are licensed under the PolyForm Noncommercial License
+1.0.0. See LICENSE. Other third-party components retain their respective licenses.
+
+NapCatQQ Shell — third-party component
+Version recorded for the bundled archive: v4.18.42
+Archive: vendor/NapCat.Shell.zip
+SHA-256: 02e5ff0f79916c1e04c81c1b4590056406fb4293f1f1300c955e71fd08b2829d
+Recorded download source (community mirror):
+https://github.com/XingYunStar/NapCatQQ/releases/download/v4.18.42/NapCat.Shell.zip
+The corresponding source tag in the mirror carries the Limited Redistribution
+License for NapCat, Copyright © 2024 Mlikiowa. See LICENSE-NAPCAT for the full
+license text (source:
+https://raw.githubusercontent.com/XingYunStar/NapCatQQ/v4.18.42/LICENSE).
+Dependencies retain their respective licenses. See the license files included
+under node_modules/ in the archive.

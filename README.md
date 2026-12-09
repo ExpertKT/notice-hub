@@ -12,9 +12,9 @@
 [![Tests](https://github.com/ExpertKT/notice-hub/actions/workflows/tests.yml/badge.svg)](https://github.com/ExpertKT/notice-hub/actions/workflows/tests.yml)
 [![Release](https://img.shields.io/github/v/release/ExpertKT/notice-hub?color=12695b&label=release)](https://github.com/ExpertKT/notice-hub/releases)
 
-[下载最新版 v1.1.0](https://github.com/ExpertKT/notice-hub/releases/tag/v1.1.0) · [上一版 v1.0.0](https://github.com/ExpertKT/notice-hub/releases/tag/v1.0.0) · [使用说明](docs/wiki/use.md) · [API 接入](docs/wiki/guides/api-integration.md) · [安卓 App](docs/wiki/guides/android-app.md) · [NapCat 安装](docs/wiki/guides/napcat-setup.md)
+[下载最新版 v1.2.0](https://github.com/ExpertKT/notice-hub/releases/tag/v1.2.0) · [上一版 v1.1.0](https://github.com/ExpertKT/notice-hub/releases/tag/v1.1.0) · [使用说明](docs/wiki/use.md) · [API 接入](docs/wiki/guides/api-integration.md) · [安卓 App](docs/wiki/guides/android-app.md) · [NapCat 安装](docs/wiki/guides/napcat-setup.md)
 
-> **1.1.0 新增**：钉钉群、微信群、学习通跟 QQ 群一起收；待办台、月历、公告面板重做；设置页能一键更新，下载后复算 SHA-256；Linux 也能跑。更早的版本见[更新日志](docs/wiki/changelog.md)。
+> **1.2.0 新增**：入站闸门与置信度打分（纯表情、同一来源近期重复正文直接拦下；抽取结果可按时间、地点、事项打分后再决定进不进待办）；模糊时间与跨表述归并在一次批量请求里做完；收件箱能按消息编号查判定步骤；配置体检多出闸门过滤率、通知占比、每千条模型调用数三项指标；模型调用带缓存与额度，超限自动退回规则结果。更早的版本见[更新日志](docs/wiki/changelog.md)。
 
 <p>
   <img src="docs/screenshots/desktop-tasks.png" alt="桌面端待办台：今日概览、置顶日程、本周小结与快捷操作" width="880" />
@@ -214,6 +214,8 @@ NapCat 没跑，或者端口不对。点「一键接入」或「启动并登录�
 ## License
 
 个人与非商业使用免费；商业使用请联系 jkl2755908073@qq.com 获取授权。详见 [LICENSE](LICENSE)。
+
+1.2.0 之前本项目源自 wc985732-lang/qq-live-digest，两边有共同的 Git 历史；那部分上游代码与衍生代码仍按 MIT 处理，原文在 [LICENSE-UPSTREAM](LICENSE-UPSTREAM)，两份许可的边界写在 [NOTICE](NOTICE)。1.2.0 起不再同步上游实现。
 
 ---
 

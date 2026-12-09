@@ -38,6 +38,24 @@ SETTINGS_JS_SOURCE = (PROJECT_ROOT / "noticehub" / "web" / "web_static" / "js" /
     encoding="utf-8")
 PUSH_FIELD_PAIRS = re.findall(r"\['([a-z_]+)','(push-[a-z_\-]+)'\]", SETTINGS_JS_SOURCE)
 
+# 今日概览「空态」的真实契约（page.html renderUpcomingSlide 的 `if (!group)` 分支 +
+# syncUpcomingMinHeight 的 `if (!pages.length)` 分支）。产品早已删掉 is-empty 这个死类名，
+# 并且 test_webapp.py 明令禁止它回来，所以空态只能按行为认：
+#   卡片留在原地（root.hidden === false）、列表里一条 li 都没有、计数文案是「0 件」
+#   （今天有件但全逾期时是「N 件已逾期」）、列表与日期行的锁高都被清掉。
+# 写成表达式，便于 `() => ...` 与 `() => !...` 两种等待条件共用同一份定义。
+EMPTY_STATE_JS = """(() => {
+    const root = document.getElementById('upcoming-carousel');
+    const list = document.getElementById('upcoming-tasks');
+    const count = document.getElementById('upcoming-count');
+    const date = document.getElementById('upcoming-date');
+    if (!root || root.hidden) return false;
+    if (!list || list.children.length) return false;
+    const text = (count ? count.textContent : '').trim();
+    if (text !== '0 件' && !/^\\d+ 件已逾期$/.test(text)) return false;
+    return list.style.minHeight === '' && (!date || date.style.minHeight === '');
+})()"""
+
 from noticehub.infrastructure.sqlite.store import Store  # noqa: E402
 from noticehub.platform.config import Settings  # noqa: E402
 from noticehub.web.webapp import SESSION_COOKIE_NAME, TaskWebServer  # noqa: E402
@@ -51,7 +69,7 @@ from tests import (  # noqa: E402
 BROWSER_CHANNEL = os.environ.get("NH_BROWSER_CHANNEL", "msedge")
 
 try:
-    from playwright.sync_api import sync_playwright
+    from playwright.sync_api import expect, sync_playwright
     HAVE_PLAYWRIGHT = True
 except ImportError:  # pragma: no cover - 无 playwright 的环境走 skip
     HAVE_PLAYWRIGHT = False
@@ -662,7 +680,13 @@ class QrViewportBrowserTest(unittest.TestCase):
             return {height: Math.round(rect.height * 10) / 10,
                     cssHeight: parseFloat(getComputedStyle(box).height),
                     top: Math.round(rect.top * 10) / 10,
-                    empty: box.classList.contains('is-empty'),
+                    empty: (() => { const l = document.getElementById('upcoming-tasks');
+                        const c = document.getElementById('upcoming-count');
+                        const d = document.getElementById('upcoming-date');
+                        const t = (c ? c.textContent : '').trim();
+                        return !box.hidden && l && !l.children.length
+                            && (t === '0 件' || /^\d+ 件已逾期$/.test(t))
+                            && l.style.minHeight === '' && (!d || d.style.minHeight === ''); })(),
                     headline: top('#headline'), subline: top('#subline'),
                     card: top('.summary'),
                     bottom: top('.ov-foot'), bar: top('.ov-foot .bar')};}"""
@@ -679,9 +703,7 @@ class QrViewportBrowserTest(unittest.TestCase):
                         # 概览卡的呼吸动效会给祖先加缩放，量绝对 top 会飘 1–2px（transform 不改布局，
                         # 但会缩放 getBoundingClientRect）。所以位置断言一律容 2px，高度断言用计算值。
                         page.wait_for_selector("#upcoming-carousel", state="visible", timeout=15000)
-                        page.wait_for_function(
-                            "() => document.getElementById('upcoming-carousel').classList.contains('is-empty')",
-                            timeout=15000)
+                        page.wait_for_function(EMPTY_STATE_JS, timeout=15000)
                         empty = page.evaluate(measure)
                         self.assertTrue(empty["empty"], empty)
                         self.assertLess(empty["cssHeight"], tall - 40,
@@ -700,9 +722,7 @@ class QrViewportBrowserTest(unittest.TestCase):
                         post("/api/tasks/create", {"summary": "空态收缩测试",
                                                    "deadline": deadline})
                         page.evaluate("() => loadTasks()")
-                        page.wait_for_function(
-                            "() => !document.getElementById('upcoming-carousel').classList.contains('is-empty')",
-                            timeout=15000)
+                        page.wait_for_function("!" + EMPTY_STATE_JS, timeout=15000)
                         filled = page.evaluate(measure)
                         # 新 UI 的轮播没有固定 200px 轨道，高度跟随内容（实测 1 条 ≈ +13px）：
                         # 契约改为「有数据时确实比空态撑开、清空后缩回空态高度」（见下面 cleared 断言）。
@@ -716,9 +736,7 @@ class QrViewportBrowserTest(unittest.TestCase):
 
                         mark_all_done()
                         page.evaluate("() => loadTasks()")
-                        page.wait_for_function(
-                            "() => document.getElementById('upcoming-carousel').classList.contains('is-empty')",
-                            timeout=15000)
+                        page.wait_for_function(EMPTY_STATE_JS, timeout=15000)
                         cleared = page.evaluate(measure)
                         # 清空后标题/副标题的文案本身会变（「今天 0 件」vs「今天 1 件」），绝对 top 不可比；
                         # 要比的是布局：轮播高度回到空态值，且按钮仍在轮播下面、不重叠。
@@ -831,10 +849,14 @@ class QrViewportBrowserTest(unittest.TestCase):
             const list = document.getElementById('upcoming-tasks');
             const box = document.getElementById('upcoming-carousel');
             const date = document.getElementById('upcoming-date');
+            const count = document.getElementById('upcoming-count');
+            const text = (count ? count.textContent : '').trim();
             return {locked: list.style.minHeight,
                     dateLocked: date ? date.style.minHeight : '',
                     cssHeight: parseFloat(getComputedStyle(box).height),
-                    empty: box.classList.contains('is-empty')};
+                    empty: !box.hidden && !list.children.length
+                        && (text === '0 件' || /^\d+ 件已逾期$/.test(text))
+                        && list.style.minHeight === '' && (!date || date.style.minHeight === '')};
         }"""
 
         with sync_playwright() as playwright:
@@ -904,9 +926,7 @@ class QrViewportBrowserTest(unittest.TestCase):
 
                         state["with_pages"] = False
                         page.evaluate("() => loadTasks()")
-                        page.wait_for_function(
-                            "() => document.getElementById('upcoming-carousel').classList.contains('is-empty')",
-                            timeout=15000)
+                        page.wait_for_function(EMPTY_STATE_JS, timeout=15000)
                         empty = page.evaluate(measure_empty)
                         self.assertTrue(empty["empty"], empty)
                         self.assertEqual(empty["locked"], "", "空态还留着列表锁高：%s" % (empty,))
@@ -950,11 +970,33 @@ class QrViewportBrowserTest(unittest.TestCase):
         }
 
     def test_upcoming_date_line_locked_when_it_wraps(self) -> None:
-        """390 宽 + 很大档：「今天 · 11月13日周五」折两行、远日期一行，日期行也得锁高。
+        """390 宽 + 很大档：「今天 · 12月31日周四」折两行、远日期一行，日期行也得锁高。
 
         只锁列表不锁日期行时，两页日期高度差 39px，整轮 .ov-foot 就跟着抖 39px。
+
+        折行与否取决于「今天」那页的日期文案长度：390 宽 + xlarge 下 #upcoming-date 实测
+        font-size 30px、行高 39px、可用宽度 277px，「今天 · 12月8日周二」正好 39px 一行，
+        「今天 · 12月31日周四」才是 78px 两行。所以这里把浏览器时钟钉在 12-31，夹具日期也按它造，
+        让「长的一页两行、短的一页一行」这个前提不随跑测当天是几号而漂。
         """
-        payload = self._upcoming_payload(far=True)
+        # 时钟钉死后，payload 的日期必须跟着同一组日期走，否则「今天 · 」前缀不会出现。
+        today_stamp = "2026-12-31"
+        far_stamp = "2027-02-06"
+        payload = {
+            "today": [self._upcoming_row(1, "交周报", today_stamp + " 23:59")],
+            "week": [],
+            "later": [
+                self._upcoming_row(2, "把第三季度的客户回访记录整理成表，发给运营和客服两个组",
+                                   far_stamp + " 10:00"),
+                self._upcoming_row(3, "确认新版安装包的签名证书有效期，并更新发版说明里的截图",
+                                   far_stamp + " 14:00"),
+                self._upcoming_row(4, "和供应商核对下月排产计划里的两处数量差异，回邮件确认",
+                                   far_stamp + " 18:00"),
+            ],
+            "pinned": [], "done": [], "candidates": [],
+            "stats": {"open": 4, "done": 0, "overdue": 0},
+            "headline": "今天 1 件", "subline": "", "progress": 0,
+        }
 
         measure = """() => {
             const date = document.getElementById('upcoming-date');
@@ -998,6 +1040,9 @@ class QrViewportBrowserTest(unittest.TestCase):
             try:
                 context = browser.new_context(viewport={"width": 390, "height": 900})
                 page = context.new_page()
+                # 时钟钉在 12-31：日期行折行靠的是「今天 · 12月31日周四」这一串长度，
+                # 跑测当天是几号会让文案漂移，前提就立不住（见方法 docstring 的实测数据）。
+                page.clock.set_fixed_time("2026-12-31T10:00:00+08:00")
                 try:
                     page.add_init_script(
                         "localStorage.setItem('nh_font_scale','xlarge');"
@@ -1307,6 +1352,59 @@ class QrViewportBrowserTest(unittest.TestCase):
             finally:
                 browser.close()
 
+    def test_inbox_trace_loads_on_open_and_keeps_body_on_failure(self) -> None:
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch(channel=BROWSER_CHANNEL, headless=True)
+            try:
+                context = browser.new_context(viewport={"width": 390, "height": 844})
+                try:
+                    page = context.new_page()
+                    requests = []
+
+                    def trace_stub(route):
+                        url = route.request.url
+                        requests.append(url.rsplit("?", 1)[-1])
+                        reply = {"ok": True, "steps": []}
+                        if url.endswith("msg_id=trace-ok"):
+                            reply["steps"] = [
+                                {"step": "extract", "outcome": "pass", "reason": "认出了时间"},
+                                {"step": "candidate", "outcome": "pending", "reason": "需要确认"},
+                            ]
+                        elif url.endswith("msg_id=trace-failed"):
+                            reply = {"ok": False, "steps": [], "error": "内部错误"}
+                        route.fulfill(json=reply)
+
+                    page.route("**/api/inbox/trace?*", trace_stub)
+                    open_authed_page(context, page, self.base, TOKEN)
+                    page.evaluate("""() => {
+                        const list = document.createElement('ul');
+                        list.id = 'trace-test-cards';
+                        for (const msg_id of ['trace-ok', 'trace-empty', 'trace-failed']) {
+                            list.appendChild(renderInboxItem({msg_id, content: '消息正文'}));
+                        }
+                        document.body.appendChild(list);
+                    }""")
+                    cards = page.locator("#trace-test-cards details")
+                    self.assertEqual(requests, [])
+                    expect(cards.first.locator(".inbox-trace")).to_be_hidden()
+                    cards.first.locator("summary").click()
+                    expect(cards.first.locator(".inbox-trace li")).to_have_text([
+                        "要素抽取：通过 · 认出了时间", "通知判定：待确认 · 需要确认",
+                    ])
+                    cards.first.locator("summary").click()
+                    cards.first.locator("summary").click()
+                    expect(cards.first.locator(".inbox-trace li")).to_have_count(2)
+                    cards.nth(1).locator("summary").click()
+                    expect(cards.nth(1).locator(".inbox-trace")).to_have_text("暂无步骤记录")
+                    cards.nth(2).locator("summary").click()
+                    expect(cards.nth(2).locator(".inbox-trace")).to_have_text("步骤记录暂不可用")
+                    expect(cards.nth(2).get_by_text("消息正文", exact=True)).to_be_visible()
+                    self.assertEqual(requests, ["msg_id=trace-ok", "msg_id=trace-empty", "msg_id=trace-failed"])
+                finally:
+                    safe_close(context)
+            finally:
+                browser.close()
+
     def test_inbox_kind_chips_filter_and_hide_placeholder_noise(self) -> None:
         """收件箱类型筛选：默认隐藏占位符噪声，点一下才带对应参数。
 
@@ -1511,15 +1609,28 @@ class QrViewportBrowserTest(unittest.TestCase):
             }
             lines.sort((a,b)=>a.r.top-b.r.top||a.r.left-b.r.left);
             if(!lines.length)throw Error('No rendered text line');
-            const first=lines[0],r=first.r,hit=document.elementFromPoint((r.left+r.right)/2,(r.top+r.bottom)/2);
-            const fixed=Array.from(document.querySelectorAll('*')).filter(e=>/^(fixed|sticky)$/.test(getComputedStyle(e).position)).map(e=>{
+            // 吸顶浮岛（.masthead-row）允许压住滚动中的正文：它半透明+模糊，正文透得上来。
+            // 契约：它不许让正文失去可读性（自身高度 ≤ 一成半视口、底要么模糊要么够实），
+            // 也不参与下面「其余浮层不许盖住正文」那条检查；弹窗/提示/toast/子导航仍必须 area==0。
+            const nav=document.querySelector('.masthead-row'),navRect=nav.getBoundingClientRect(),navStyle=getComputedStyle(nav);
+            const covered=l=>l.r.bottom>navRect.top&&l.r.top<navRect.bottom;
+            const first=lines.filter(l=>!covered(l))[0];
+            const r=first?first.r:null;
+            const hit=r?document.elementFromPoint((r.left+r.right)/2,(r.top+r.bottom)/2):null;
+            const fixed=Array.from(document.querySelectorAll('*')).filter(e=>/^(fixed|sticky)$/.test(getComputedStyle(e).position)&&e!==nav).map(e=>{
                 const q=e.getBoundingClientRect(),s=getComputedStyle(e);
-                return {id:e.id,classes:e.className,area:q.width&&q.height&&s.visibility!=='hidden'?Math.max(0,Math.min(q.right,r.right)-Math.max(q.left,r.left))*Math.max(0,Math.min(q.bottom,r.bottom)-Math.max(q.top,r.top)):0};
+                return {id:e.id,classes:e.className,area:q.width&&q.height&&s.visibility!=='hidden'&&r?Math.max(0,Math.min(q.right,r.right)-Math.max(q.left,r.left))*Math.max(0,Math.min(q.bottom,r.bottom)-Math.max(q.top,r.top)):0};
             });
+            const bg=navStyle.backgroundColor,m=bg.match(/rgba?\(([^)]+)\)/);
+            const parts=m?m[1].split(',').map(Number):[];
+            if(!first)throw Error('浮岛之外没有一条完整可见的文字行');
             return {selfHit:!!hit&&(hit===first.e||first.e.contains(hit)),fixed,
-                navPosition:getComputedStyle(document.querySelector('.masthead-row')).position,
+                navPosition:navStyle.position,
+                navHeight:navRect.height,
+                navBackdrop:navStyle.backdropFilter||navStyle.webkitBackdropFilter||'',
+                navAlpha:parts.length===4?parts[3]:1,
                 paddingBottom:parseFloat(getComputedStyle(document.body).paddingBottom),
-                width:document.documentElement.scrollWidth,viewport:innerWidth};
+                width:document.documentElement.scrollWidth,viewport:innerWidth,innerHeight:window.innerHeight};
         }"""
         with sync_playwright() as runner:
             browser = runner.chromium.launch(channel=BROWSER_CHANNEL, headless=True)
@@ -1548,7 +1659,14 @@ class QrViewportBrowserTest(unittest.TestCase):
                             self.assertTrue(result['selfHit'], result)
                             self.assertTrue(all(e['area'] == 0 for e in result['fixed']), result)
                             self.assertLessEqual(result['width'], result['viewport'], result)
-                            self.assertEqual(result['navPosition'], 'relative' if width == 1280 else 'fixed')
+                            # 吸顶浮岛不许把正文糊掉：底要么带模糊，要么不透明度 ≥ 0.8；且高度 ≤ 一成半视口。
+                            self.assertTrue(
+                                'blur' in (result['navBackdrop'] or '') or result['navAlpha'] >= 0.8,
+                                result)
+                            self.assertLessEqual(result['navHeight'], result['innerHeight'] * 0.15, result)
+                            # 桌面浮岛是有意改成 sticky 吸顶的（page.html .masthead-row 注释写明），
+                            # 窄屏仍是 fixed 底/顶条。契约：桌面不许退回「跟着内容滚走」的 relative。
+                            self.assertEqual(result['navPosition'], 'sticky' if width == 1280 else 'fixed')
                             if width == 390:
                                 self.assertGreaterEqual(result['paddingBottom'], 72)
                     # 代表位置覆盖顶部和页尾；完整逐步扫描保留在临时探针。

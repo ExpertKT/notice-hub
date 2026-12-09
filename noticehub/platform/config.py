@@ -294,6 +294,12 @@ class Settings:
     llm_enabled: bool = True
     # 规则抽不到事件要素时，允许再问一次模型（关掉就只走规则）。
     llm_events_enabled: bool = True
+    # high 最低 0.75，medium 最高 0.60；默认等价于原来的 high 晋级门槛。
+    event_min_score: float = 0.75
+    event_cost_enabled: bool = True
+    event_cache_seconds: int = 600
+    event_window_seconds: int = 3600
+    event_call_limit: int = 60
     # 模型答里不合规的条目，允许只重问那几条一次（关掉就回到单发+丢弃）。
     llm_events_repair_enabled: bool = True
     include_raw: bool = False
@@ -318,6 +324,7 @@ class Settings:
 
     # 截止提醒：早上列今天要做的，晚上再提醒一次
     deadline_reminders_enabled: bool = True
+    daily_copy_enabled: bool = False
     deadline_morning: str = "07:30"
     deadline_evening: str = "21:00"
 
@@ -588,6 +595,7 @@ class Settings:
                 "auth": bool(self.web_token),
             },
             "transaction_loop": {
+                "event_min_score": self.event_min_score,
                 "candidate_push": bool(self.candidate_push_enabled),
                 "candidate_min_confidence": self.candidate_min_confidence,
                 "candidate_reminder_hours": self.candidate_reminder_hours,

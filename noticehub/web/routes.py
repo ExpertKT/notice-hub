@@ -32,6 +32,7 @@ GET_ROUTES: dict[str, tuple[str, bool]] = {
     '/api/inbox': ('_route_get_api_inbox', False),  # GET
     '/api/inbox/classify/status': ('_route_get_api_inbox_classify_status', False),  # GET
     '/api/inbox/image': ('_route_get_api_inbox_image', False),  # GET
+    '/api/inbox/trace': ('_route_get_api_inbox_trace', False),  # GET
     '/api/insights': ('_route_get_api_insights', False),  # GET
     '/api/lab/rules': ('_route_get_api_lab_rules', False),  # GET
     '/api/lab/search': ('_route_get_api_lab_search', False),  # GET

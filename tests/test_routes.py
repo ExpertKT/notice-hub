@@ -193,14 +193,20 @@ class RoutesTableTests(unittest.TestCase):
 
     def test_only_documented_extra_post_route(self) -> None:
         self.assertEqual(_labels("POST") - set(BASELINE_POST), BASELINE_MISSED)
-        self.assertEqual(_labels("GET") - set(BASELINE_GET), set())
+        self.assertEqual(_labels("GET") - set(BASELINE_GET), {"/api/inbox/trace"})
+
+    def test_trace_route_private(self) -> None:
+        self.assertEqual(
+            routes.GET_ROUTES["/api/inbox/trace"],
+            ("_route_get_api_inbox_trace", False),
+        )
 
     def test_counts(self) -> None:
-        self.assertEqual(len(routes.GET_ROUTES), 62)
+        self.assertEqual(len(routes.GET_ROUTES), 63)  # + /api/inbox/trace
         self.assertEqual(len(routes.POST_ROUTES), 42)  # + /api/tunnel/stop、/api/update/rollback
         self.assertEqual(len(routes.GET_PATTERN_ROUTES), 1)   # /js/*
         self.assertEqual(len(routes.POST_PATTERN_ROUTES), 1)  # /api/tasks/<id>
-        self.assertEqual(len(_labels("GET")), 63)  # 62 + /js/* 前缀
+        self.assertEqual(len(_labels("GET")), 64)  # 63 + /js/* 前缀
         self.assertEqual(len(_labels("POST")), 43)  # 42 + /api/tasks/<id>，另含基线漏登的 wechat/scan
 
     def test_every_registered_handler_exists(self) -> None:
@@ -212,7 +218,7 @@ class RoutesTableTests(unittest.TestCase):
             *((p, h, pub, lab) for p, h, pub, lab in routes.POST_PATTERN_ROUTES),
         ):
             handlers.add(handler)
-        self.assertEqual(len(handlers), 100, "98 个普通 handler + 2 个前缀 handler")
+        self.assertEqual(len(handlers), 101, "99 个普通 handler + 2 个前缀 handler")
         for name in handlers:
             _handler_node(name)
 

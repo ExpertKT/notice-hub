@@ -3,13 +3,17 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import logging
 import socket
 import sys
 import tempfile
 import unittest
 import urllib.error
 import urllib.request
+from datetime import datetime
 from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
 
 _ROOT = Path(__file__).resolve().parents[1]
 if str(_ROOT) not in sys.path:
@@ -168,6 +172,130 @@ class OneBotReceiverTest(unittest.TestCase):
         self.assertEqual(status, 204)
         self.assertTrue(body["ignored"])
         self.assertEqual(len(self.received), 1)
+
+    def test_storage_failure_is_http_error_and_same_message_can_retry(self) -> None:
+        from noticehub.application.ingest import accept_message
+        from noticehub.domain.message import MessageEvent
+
+        settings = receiver_settings(group_aliases={GROUP: "学院通知群"})
+        store = mock.Mock()
+        store.insert_message.side_effect = [OSError("disk full"), True]
+        service = SimpleNamespace(
+            store=store,
+            settings=SimpleNamespace(
+                dingtalk_group_whitelist=[], chaoxing_enabled=False, chaoxing_group_whitelist=[],
+                wechat_enabled=False, wechat_group_whitelist=[], lab_rules=False,
+                dedupe_hours=1, accepts_group=lambda _group: True, group_name=lambda group: group,
+            ),
+            logger=logging.getLogger("test.receiver.storage"),
+            ingest_counters={},
+            now=lambda: datetime(2026, 12, 8, 12, 0, 0),
+        )
+
+        def on_message(record: dict) -> bool:
+            event = MessageEvent.from_mapping(record)
+            return accept_message(event, service=service, record=record, now=service.now)
+
+        receiver = OneBotReceiver(settings, on_message)
+        first_status, first = receiver.handle_payload(group_event())
+        self.assertEqual(first_status, 500)
+        self.assertFalse(first["ok"])
+        self.assertEqual(first["error"], "消息入库失败，请检查存储状态后重试。")
+
+        second_status, second = receiver.handle_payload(group_event())
+        self.assertEqual(second_status, 200)
+        self.assertTrue(second["ok"])
+        self.assertTrue(second["inserted"])
+        self.assertEqual(store.insert_message.call_count, 2)
+
+    def test_attachments_dispatch_only_after_successful_insert(self) -> None:
+        """入库失败（含噪声拒收）不得先派发附件；入库成功才派发，且顺序在消息之后。"""
+        calls: list[str] = []
+        outcomes = iter([False, True])
+
+        def on_message(record: dict) -> bool:
+            calls.append("message")
+            return next(outcomes)
+
+        def on_attachment(attachment) -> bool:
+            calls.append("attachment")
+            return True
+
+        receiver = OneBotReceiver(receiver_settings(), on_message, on_attachment)
+        first_status, first = receiver.handle_payload(group_event())
+        self.assertEqual(first_status, 200)
+        self.assertFalse(first["inserted"])
+        self.assertEqual(first["attachments"], 0)
+        self.assertEqual(calls, ["message"])
+
+        second_status, second = receiver.handle_payload(group_event(message_id=1025))
+        self.assertEqual(second_status, 200)
+        self.assertTrue(second["inserted"])
+        self.assertEqual(second["attachments"], 1)
+        self.assertEqual(calls, ["message", "message", "attachment"])
+
+    def test_storage_error_never_dispatches_attachments(self) -> None:
+        from noticehub.application.ingest import accept_message
+        from noticehub.domain.message import MessageEvent
+
+        store = mock.Mock()
+        store.insert_message.side_effect = OSError("disk full")
+        service = SimpleNamespace(
+            store=store,
+            settings=SimpleNamespace(
+                dingtalk_group_whitelist=[], chaoxing_enabled=False, chaoxing_group_whitelist=[],
+                wechat_enabled=False, wechat_group_whitelist=[], lab_rules=False,
+                dedupe_hours=1, accepts_group=lambda _group: True, group_name=lambda group: group,
+            ),
+            logger=logging.getLogger("test.receiver.storage.attach"),
+            ingest_counters={},
+            now=lambda: datetime(2026, 12, 8, 12, 0, 0),
+        )
+        dispatched: list = []
+
+        def on_message(record: dict) -> bool:
+            return accept_message(MessageEvent.from_mapping(record), service=service, record=record, now=service.now)
+
+        def on_attachment(attachment) -> bool:
+            dispatched.append(attachment)
+            return True
+
+        receiver = OneBotReceiver(receiver_settings(), on_message, on_attachment)
+        status, body = receiver.handle_payload(group_event())
+        self.assertEqual(status, 500)
+        self.assertEqual(body["attachments"], 0)
+        self.assertEqual(dispatched, [])
+
+    def test_concurrent_identical_messages_insert_only_once(self) -> None:
+        from concurrent.futures import ThreadPoolExecutor
+        from noticehub.application.ingest import accept_message
+        from noticehub.domain.message import MessageEvent
+
+        settings = receiver_settings(group_aliases={GROUP: "学院通知群"})
+        store = mock.Mock()
+        store.insert_message.return_value = True
+        service = SimpleNamespace(
+            store=store,
+            settings=SimpleNamespace(
+                dingtalk_group_whitelist=[], chaoxing_enabled=False, chaoxing_group_whitelist=[],
+                wechat_enabled=False, wechat_group_whitelist=[], lab_rules=False,
+                dedupe_hours=1, accepts_group=lambda _group: True, group_name=lambda group: group,
+            ),
+            logger=logging.getLogger("test.receiver.concurrent"),
+            ingest_counters={},
+            now=lambda: datetime(2026, 12, 8, 12, 0, 0),
+        )
+
+        def on_message(record: dict) -> bool:
+            return accept_message(MessageEvent.from_mapping(record), service=service, record=record, now=service.now)
+
+        receiver = OneBotReceiver(settings, on_message)
+        payloads = [group_event(message_id=str(index), message=[{"type": "text", "data": {"text": "相同的消息正文"}}]) for index in range(12)]
+        with ThreadPoolExecutor(max_workers=12) as pool:
+            results = list(pool.map(receiver.handle_payload, payloads))
+        self.assertEqual(sum(int(body["inserted"]) for _, body in results), 1)
+        self.assertEqual(store.insert_message.call_count, 1)
+        self.assertEqual(sum(status == 200 for status, _ in results), 12)
 
     def test_http_server_auth(self) -> None:
         self.receiver.health_provider = self._health

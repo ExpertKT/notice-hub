@@ -2,6 +2,17 @@
   "version": 1,
   "items": [
     {
+      "tag": "v1.2.0",
+      "version": "1.2.0",
+      "name": "群务台 1.2.0",
+      "notes": "入站多了一道闸门：纯表情、只有占位符、同一来源同群近期重复的相同正文直接拦下，不进分析也不推送；抽取结果按原有置信度、时间、地点、事项长度合成 0 到 1 的分值，默认门槛 0.75，不到分的不进待办；模糊时间与跨表述归并折进同一次批级请求；收件箱可按消息编号查判定步骤；配置体检多了闸门过滤率、通知占比、每千条模型调用数三项指标；模型调用带缓存与额度，超限退回规则结果。升级不用重新配置，data 与 .env 都会保留。",
+      "published_at": "2026-12-09T11:00:00+08:00",
+      "asset_name": "QQ-Notice-Hub.zip",
+      "size": 106157134,
+      "sha256": "beb8ed30ce36b6acae997fe11ecaf064c3bd35203caa431e850c230b31eece60",
+      "download_url": "https://gitee.com/ExpertKT/notice-hub-mirror/releases/download/v1.2.0/QQ-Notice-Hub.zip"
+    },
+    {
       "tag": "v1.1.0",
       "version": "1.1.0",
       "name": "群务台 1.1.0",
@@ -55,22 +66,11 @@
       "size": 52284271,
       "sha256": "3deff72b5a699da4b52f1e55ddd2699ddf907ba6ef7d63639b6d7ec1ed9af31c",
       "download_url": "https://gitee.com/ExpertKT/notice-hub-mirror/releases/download/v1.1.0-beta.16/QQ-Notice-Hub.zip"
-    },
-    {
-      "tag": "v1.1.0-beta.15",
-      "version": "1.1.0-beta.15",
-      "name": "群务台 1.1.0-beta.15（测试版）",
-      "notes": "收件箱能看到真图片：普通消息和历史回溯消息的图片也会留存原图，列表直接显示缩略图，点开看大图。自动整理规则的关键词改成一条条加的标签，回车或逗号生成、点 × 单独删。设置页自检从 76–84 秒降到几秒，点退出不再等 40 秒。日历订阅时间不再偏 8 小时；NapCat 安装有进度；手机端与网页端各修了一批交互问题。",
-      "published_at": "2026-10-31T08:07:21+08:00",
-      "asset_name": "QQ-Notice-Hub.zip",
-      "size": 51039911,
-      "sha256": "90d6b2b1612ea0eed13855f06a80c752b081dcb60376452f3de76d971a11703a",
-      "download_url": "https://gitee.com/ExpertKT/notice-hub-mirror/releases/download/v1.1.0-beta.15/QQ-Notice-Hub.zip"
     }
   ],
   "signature": {
     "alg": "RS256",
     "key_id": "nh-2026-1",
-    "value": "HZvMIjZEUTL2a1KOO21yBxCSC8sW0_5Z5c-v_9vGmAa3byxq1Ck6w-tgE8C2qrQUsmmaoqTajgZQLIgp9zs0SgtSRQ6_hqq7ZdL9pBc7ZngOPOLkDDV-EeWLKvZv7EO3J-S0fXBul3IJvs-jZtlgl1zBx5YMbu86mNA7T8kSCNH6ZQIpVKEgPbQ6dJQZIqU_4vKN5t5I1pvUd6_h-iefA95WU-f-RqQxmi8zZcZajmJjOvoJDe7KTQHqlPy_G3A_2iB5QJn9O_4NvHAL999MGTelQQT_tPx1FCXyW-ven7ICTlPxfMOQiGEa1WCRR6_ygM-8mwmDfnIQkDx11DtQ14SjJEVSBnoQlNFd63aiQjuAx4hr4Khhqcr0g2EDWArvYdwuMxIxC0ubycHJxJRkGBp7XDBpqfDezHGBiRKADLWaGD9S4FRIlvT2bYX47Grhvj9Hor7Bhrt38G6WmqQYGCyp2zqaT95kIDexTf3bSm1fxX5duyIE8d2dfkhdt4r6"
+    "value": "K5Rs0ZfIKufHEJ8P3sh8pBYKeLHMwXayMpPVYyAC1pkSlT0Rr7SdD4tuiWD4gkrAIR4dLJ-QtIlvLf-_rFJDnvHO_C6-nFSth1wBWmAoaIJps_jB5qk1FKpF4xCxJ7vMqhGnRi5j_LXqbnQtbO0vvgB2MoYeryE4MCtw81y8LyU2VITfjB6mYrtTS0Hv4XKYMOiMoXoen7Tooj8-uepoZtl9bVCHdhV5pIpRKb1xhDPLI6ZMZaIQaxL1SsqgzWk5fxwXJt4MMcTQHXDP_cAe7h6Zvj6BGiGN29O0BC-323sqlWak2yenTU6_Y4GmnhL0WSzqRnt70arg_HnmY6zF64hsZ7dpmQOKg9twuvMs1k7JV8heuvystiK_u2rr9ZIaM-FqxsS-01GOq9GWDrITx4q3DVw1Qz-liGHosIwSp_MMqnyoTvPhgPB_43Pcd37s1R7DCsfaXjP954HEz3XrYxEpPYTKBo1ypH-byIURDTvL7YpWumXXRHEalSm_IPWO"
   }
 }

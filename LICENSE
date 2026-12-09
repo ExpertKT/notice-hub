@@ -71,3 +71,9 @@ The **licensor** is the individual or entity offering these terms, and the **sof
 **Your licenses** are all the licenses granted to you for the software under these terms.
 
 **Use** means anything you do with the software requiring one of your licenses.
+
+---
+
+## Project notice on scope
+
+In this repository the PolyForm Noncommercial License 1.0.0 applies to ExpertKT's own additions. Code from wc985732-lang/qq-live-digest and portions derived from it remain under the MIT License, with the copyright notice `Copyright (c) 2026 wc985732-lang`. See [LICENSE-UPSTREAM](LICENSE-UPSTREAM) and [NOTICE](NOTICE). Other third-party components retain their respective licenses.

@@ -116,6 +116,8 @@
 
 PolyForm Noncommercial 1.0.0：个人与非商业使用免费，按「原样」提供、不附带担保；商业使用需另行授权，请联系 jkl2755908073@qq.com（见根目录 [LICENSE](../../LICENSE)）。
 
-早期版本里出现过「上游部分适用 MIT」的说明，自 1.1.0-beta.16 起不再适用；本仓库的代码、测试与文档里不再包含上游代码。
+1.1.0-beta.16 之前，这个项目是从 wc985732-lang/qq-live-digest 发展出来的，两边有共同的 Git 历史。那部分上游代码与由它衍生的代码仍按上游的 MIT 许可处理，版权与许可原文保存在根目录 [LICENSE-UPSTREAM](../../LICENSE-UPSTREAM)；本项目自己新写的部分按 PolyForm Noncommercial 1.0.0，两份许可各管哪一部分写在 [NOTICE](../../NOTICE) 里。自 1.1.0-beta.16 起不再同步上游实现。
 
-详见根目录 [LICENSE](../../LICENSE)。
+安装包会把 `LICENSE`、`NOTICE`、`LICENSE-UPSTREAM` 三份一起放进 zip；打包脚本发现少任何一份就直接构建失败，不会打出一个没有许可的包。
+
+详见根目录 [LICENSE](../../LICENSE)、[NOTICE](../../NOTICE) 与 [LICENSE-UPSTREAM](../../LICENSE-UPSTREAM)。

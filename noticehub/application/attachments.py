@@ -30,6 +30,10 @@ def _now():
     return SystemClock().now()
 
 
+def _message_id(attachment: Any) -> str:
+    return f"onebot:{attachment.group_id}:attach:{attachment.key}"
+
+
 class AttachmentWorker:
     """单线程后台队列：下载 → 解析 → 摘要 → 交给 on_record。"""
 
@@ -198,7 +202,7 @@ class AttachmentWorker:
         if len(text) > len(source_text):
             source_text += "\n\n……（文件较长，仅保留并分析前 %d 字）" % len(source_text)
         try:
-            summary = parsers.summarize_document(source_text, self.settings, attachment.name)
+            summary = parsers.summarize_document(source_text, self.settings, attachment.name, msg_id=_message_id(attachment))
         except parsers.AttachmentError as error:
             self.logger.info("附件结构化提取失败，改用正文截断：%s（%s）", attachment.name, error)
             summary = source_text[:400]
@@ -219,7 +223,7 @@ class AttachmentWorker:
             body = f"【文件】{attachment.name}（{size or '大小未知'}，{note}）"
         content = body[: _parsers().MAX_RECORD_CHARS]
         record = {
-            "msg_id": f"onebot:{attachment.group_id}:attach:{attachment.key}",
+            "msg_id": _message_id(attachment),
             "source": "onebot-attachment",
             "event": "GROUP_ATTACHMENT",
             "group_id": attachment.group_id,

@@ -8,11 +8,11 @@ retrieve 取开放待办 + 近期消息文本；decide 用 json_schema strict �
 - llm_enabled=False 或 auto/openai 无 key → 整层跳过（照抄 schedule._verdicts 的门）；
 - langgraph/langchain_openai 未安装 → arm_a 语义（similar_text≥0.88→merge 否则 new）；
 - decide 抛任何异常（含 401/超时/坏 JSON）→ arm_a 语义，error 记进 verdict；
-- 预算耗尽（model_budget<=0）→ 直接 new，不问模型。
+- 绝对截止已过 → 不问模型；检索期间耗尽预算时，用已取到的候选走规则臂并记录错误。
+- 未传绝对截止的旧调用，model_budget<=0 时仍直接 new。
 
-LLM 出口是魔改的 ChatOpenAI（nh-tmp/fw-02-lc-exit.py 原型搬入）：max_retries=0，
-外层 call_with_retries+llm_should_retry 保留产品重试语义（401 不重试）；
-timeout 是单请求超时，总时限由调用方 model_budget 控制，两层不相乘。
+ChatOpenAI 的 max_retries=0，外层保留产品重试语义（401 不重试）。
+传入 monotonic 截止时，每次请求和重试都受剩余预算限制。
 KS-T1：首问 max_tokens=600，被 length 截断（正文 0 token）时抬到 1200 再问一次、
 只问一次；两次都截断才降级，reason 带 "length" 说明是截断而不是模型答错。
 
@@ -25,13 +25,16 @@ import datetime as dt
 import json
 import logging
 import re
+import time
+from difflib import SequenceMatcher
 from typing import Any, TypedDict
 
-import qq_digest
+from noticehub.application.pipeline_metrics import record_model_call
 from noticehub.domain.time import iso
 from noticehub.platform.retry import (
     LLMRequestError,
     LLMResponseError,
+    _delay_for,
     call_with_retries,
     llm_should_retry,
 )
@@ -96,11 +99,34 @@ def _time_words(text: str) -> set[str]:
     return set(_TIME_RE.findall(text))
 
 
+_MATCH_INVISIBLE = str.maketrans("", "", "\u200b\u200c\u200d\ufeff")
+_MATCH_MARKS = re.compile(r"[^\w\s]|_")
+
+
+def _match_key(text: str) -> str:
+    text = text.translate(_MATCH_INVISIBLE)
+    return " ".join(_MATCH_MARKS.sub("", text.lower()).split())
+
+
+def _similar_text(left: str, right: str, threshold: float = 0.88) -> bool:
+    a, b = _match_key(left), _match_key(right)
+    if not a or not b:
+        return False
+    if a == b:
+        return True
+    size_a, size_b = len(a), len(b)
+    if min(size_a, size_b) < 12:
+        return False
+    if min(size_a, size_b) >= 0.7 * max(size_a, size_b) and (a in b or b in a):
+        return True
+    return SequenceMatcher(None, a, b).ratio() >= threshold
+
+
 def arm_a(prior: list[dict[str, Any]], item: dict[str, Any]) -> dict[str, Any]:
     """降级臂：纯文本相似度（similar_text≥0.88→merge），与旧去重同口径。"""
     text = str(item.get("summary") or "")
     for task in prior:
-        if qq_digest.similar_text(text, str(task.get("summary") or "")):
+        if _similar_text(text, str(task.get("summary") or "")):
             return {"action": "merge", "target": int(task["id"]), "reason": "arm_a similar"}
     return {"action": "new", "target": None, "reason": "arm_a no match"}
 
@@ -130,7 +156,7 @@ def guard(verdict: dict[str, Any], prior: list[dict[str, Any]], item: dict[str, 
         hits = []
         for task in prior:
             other = str(task.get("summary") or "")
-            if qq_digest.similar_text(summary, other, threshold=0.5) or (times & _time_words(other)):
+            if _similar_text(summary, other, threshold=0.5) or (times & _time_words(other)):
                 hits.append(int(task["id"]))
         if len(hits) >= 2:
             return (
@@ -156,6 +182,8 @@ def chat_completion_lc(
     max_tokens: int = _VERDICT_MAX_TOKENS,
     response_format: dict[str, Any] | None = None,
     temperature: float = 0.1,
+    deadline: float | None = None,
+    msg_id: str = "",
 ) -> str:
     """魔改 ChatOpenAI 出口（fw-02-lc-exit.py 原型）。
 
@@ -164,6 +192,7 @@ def chat_completion_lc(
     401 不重试的语义不变。max_retries=0：SDK 内层不重试，避免与外层相乘。
     """
     from langchain_openai import ChatOpenAI  # 懒加载：主环境没装也能 import 本模块
+    from noticehub.ingest.attachments import sanitize_llm_messages
     import httpx
     import openai
 
@@ -173,12 +202,15 @@ def chat_completion_lc(
     budget = max(15, int(timeout))
 
     def _build(with_format: bool) -> Any:
+        remaining = budget if deadline is None else min(timeout, deadline - time.monotonic())
+        if remaining <= 0:
+            raise TimeoutError("budget exhausted")
         kwargs: dict[str, Any] = {
             "model": name,
             "api_key": key or "no-key",
             "base_url": _base_url(endpoint),
             "temperature": temperature,
-            "timeout": budget,
+            "timeout": remaining,
             "max_retries": 0,
             "reasoning_effort": "none",
             "max_tokens": max_tokens,
@@ -192,14 +224,11 @@ def chat_completion_lc(
     def _map_error(error: Exception) -> Exception:
         if isinstance(error, openai.APIStatusError):
             status = int(error.status_code)
-            body = ""
-            try:
-                body = str(error.response.text)[:300]
-            except Exception:  # noqa: BLE001 - 响应体读不到不影响状态码映射
-                pass
-            return LLMRequestError("大模型 HTTP %s: %s" % (status, body), status=status)
+            return LLMRequestError(
+                "大模型 HTTP %s，请检查模型端点或稍后重试" % status, status=status
+            )
         if isinstance(error, (openai.APIConnectionError, openai.APITimeoutError, httpx.HTTPError)):
-            return LLMRequestError("大模型连接失败: %s" % str(error)[:200], status=0)
+            return LLMRequestError("大模型连接失败，请检查模型端点或稍后重试", status=0)
         return error
 
     def _post(client: Any, *, with_format: bool) -> str:
@@ -208,7 +237,9 @@ def chat_completion_lc(
             "llm.http", transport="sdk", attempt=attempt_no,
             max_tokens=max_tokens, with_format=with_format,
         ):
-            response = client.invoke(messages)
+            prompt = sanitize_llm_messages(messages)
+            record_model_call(stage="task_verdict", msg_id=msg_id)
+            response = client.invoke(prompt)
         content = response.content
         if isinstance(content, list):
             content = "".join(
@@ -240,10 +271,28 @@ def chat_completion_lc(
                     raise _map_error(retry_error) from retry_error
             raise mapped from error
 
+    retries = int(getattr(settings, "llm_max_retries", 2))
+    backoff = float(getattr(settings, "llm_retry_backoff", 1.5))
+    if deadline is not None:
+        retry_no = 0
+        while True:
+            try:
+                return _attempt()
+            except Exception as error:
+                if retry_no >= retries or not llm_should_retry(error):
+                    raise
+                retry_no += 1
+                delay = _delay_for(backoff, retry_no)
+                if delay >= deadline - time.monotonic():
+                    raise
+                LOGGER.warning("待办裁决模型第 %d 次失败，准备重试：%s", retry_no, error)
+                if delay > 0:
+                    time.sleep(delay)
+
     return call_with_retries(
         _attempt,
-        retries=int(getattr(settings, "llm_max_retries", 2)),
-        backoff=float(getattr(settings, "llm_retry_backoff", 1.5)),
+        retries=retries,
+        backoff=backoff,
         should_retry=llm_should_retry,
         label="待办裁决模型",
     )
@@ -255,6 +304,7 @@ class _State(TypedDict, total=False):
     now: str
     settings: Any
     budget: float
+    deadline: float | None
     verdict: dict[str, Any]
     error: str
 
@@ -278,13 +328,25 @@ def _ask_model(state: _State, messages: list[dict[str, str]], *, timeout: float)
     第二次仍被截断就抛带 "length" 字样的 LLMResponseError，让降级 reason 说清是截断，
     不是模型答错；其它错误原样抛出，不额外重问。
     """
-    kwargs: dict[str, Any] = dict(
-        timeout=timeout, response_format=_VERDICT_SCHEMA, temperature=0.1,
-    )
-    try:
+    deadline = state.get("deadline")
+
+    def _call(max_tokens: int) -> str:
+        kwargs: dict[str, Any] = {}
+        remaining = timeout
+        if deadline is not None:
+            remaining = min(timeout, deadline - time.monotonic())
+            if remaining <= 0:
+                raise TimeoutError("budget exhausted")
+            kwargs["deadline"] = deadline
         return chat_completion_lc(
-            state["settings"], messages, max_tokens=_VERDICT_MAX_TOKENS, **kwargs,
+            state["settings"], messages, max_tokens=max_tokens, timeout=remaining,
+            response_format=_VERDICT_SCHEMA, temperature=0.1,
+            msg_id=str((state.get("item") or {}).get("msg_id") or ""),
+            **kwargs,
         )
+
+    try:
+        return _call(_VERDICT_MAX_TOKENS)
     except Exception as error:  # noqa: BLE001 - 只对 length 截断加一问，其余照旧降级
         if not _length_limited(error):
             raise
@@ -293,9 +355,7 @@ def _ask_model(state: _State, messages: list[dict[str, str]], *, timeout: float)
         _VERDICT_MAX_TOKENS, _VERDICT_MAX_TOKENS_RETRY,
     )
     try:
-        return chat_completion_lc(
-            state["settings"], messages, max_tokens=_VERDICT_MAX_TOKENS_RETRY, **kwargs,
-        )
+        return _call(_VERDICT_MAX_TOKENS_RETRY)
     except Exception as error:  # noqa: BLE001
         if _length_limited(error):
             raise LLMResponseError(
@@ -322,8 +382,15 @@ def _decide_inner(state: _State) -> _State:
     item = state["item"]
     if not prior:
         return {"verdict": {"action": "new", "target": None, "reason": "empty prior"}}
+    deadline = state.get("deadline")
     if float(state.get("budget") or 0) <= 0:
         return {"verdict": {"action": "new", "target": None, "reason": "budget exhausted"}}
+    if deadline is not None and deadline <= time.monotonic():
+        error = TimeoutError("budget exhausted")
+        verdict = arm_a(prior, item)
+        verdict["reason"] = "degraded: %s" % str(error)[:120]
+        verdict["error"] = str(error)[:200]
+        return {"verdict": verdict, "error": str(error)[:200]}
     ids = {int(t["id"]) for t in prior}
     slim = [
         {"id": int(t["id"]), "summary": str(t.get("summary") or ""),
@@ -340,10 +407,12 @@ def _decide_inner(state: _State) -> _State:
         )},
     ]
     try:
-        raw = _ask_model(
-            state, messages,
-            timeout=min(45, max(15, float(state.get("budget") or 45))),
-        )
+        timeout = min(45, max(15, float(state.get("budget") or 45)))
+        if deadline is not None:
+            timeout = min(timeout, deadline - time.monotonic())
+            if timeout <= 0:
+                raise TimeoutError("budget exhausted")
+        raw = _ask_model(state, messages, timeout=timeout)
         data = json.loads(raw)
         action = str(data.get("action") or "")
         if action not in {"merge", "update", "dismiss", "new"}:
@@ -408,6 +477,7 @@ def decide_verdict(
     *,
     model_budget: float,
     now: dt.datetime | None = None,
+    deadline: float | None = None,
 ) -> dict[str, Any]:
     """对一条即将 upsert 的通知裁决与已有待办的关系。
 
@@ -416,15 +486,27 @@ def decide_verdict(
     """
     if not model_available(settings):
         return {"action": "new", "target": None, "reason": "llm disabled"}
+
+    def fallback(error: BaseException, prior: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+        verdict = arm_a(prior or [], item)
+        verdict["reason"] = "degraded: %s" % str(error)[:120]
+        verdict["error"] = str(error)[:200]
+        return verdict
+
+    if deadline is not None and deadline <= time.monotonic():
+        return fallback(TimeoutError("budget exhausted before retrieve"))
     try:
         prior = store.list_open_tasks(limit=800)
-    except Exception:  # noqa: BLE001 - 检索失败不值得中断推送
+    except Exception as error:  # noqa: BLE001 - 检索失败不值得中断推送
         LOGGER.warning("待办裁决检索失败，本条按新事项处理", exc_info=True)
-        return {"action": "new", "target": None, "reason": "retrieve failed"}
+        return fallback(error)
+    if deadline is not None and deadline <= time.monotonic():
+        return fallback(TimeoutError("budget exhausted after retrieve"), prior)
     stamp = (now or dt.datetime.now()).replace(microsecond=0).isoformat(timespec="seconds")
     state: _State = {
         "prior": prior, "item": item, "now": stamp,
-        "settings": settings, "budget": float(model_budget),
+        "settings": settings,
+        "budget": float(model_budget), "deadline": deadline,
     }
     try:
         result = _graph().invoke(state)
@@ -488,6 +570,7 @@ def apply_verdict(
         store.upsert_task(task_key=str(target_row.get("task_key") or task_key), **merged)
         return tid
     if action == "dismiss":
-        store.apply_task_action(tid, "dismiss", detail=reason or "自动裁决：通知取消")
+        if not store.apply_task_action(tid, "dismiss", detail=reason or "自动裁决：通知取消"):
+            return None
         return tid
     return None

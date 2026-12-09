@@ -53,7 +53,9 @@ class NapcatInstallSafetyTests(unittest.TestCase):
             target.mkdir()
             original = target / "config.bin"
             original.write_bytes(b"old-install-bytes")
-            with patch.object(na.urllib.request, "urlopen", side_effect=OSError("offline")):
+            # 仓库根现在真带着 vendor/NapCat.Shell.zip（bundled_package() 会命中），
+            # 这条测的是「没有随包文件时的下载失败」，所以把内置包显式钉成没有。
+            with patch.object(na, "bundled_package", return_value=None), patch.object(na.urllib.request, "urlopen", side_effect=OSError("offline")):
                 result = na.install(type("S", (), {"data_dir": data})())
             self.assertFalse(result["ok"])
             self.assertEqual(original.read_bytes(), b"old-install-bytes")

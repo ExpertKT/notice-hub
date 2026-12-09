@@ -101,7 +101,28 @@ class AuditSourceTests(unittest.TestCase):
         self.assertEqual(item["source"], "auto")
         self.assertEqual(item["value"], "http://127.0.0.1:3002")
 
-    def test_all_ten_keys_present_in_order(self) -> None:
+    def test_event_cost_env(self) -> None:
+        item = self._audit(
+            "NOTICEHUB_EVENT_WINDOW_SECONDS=120\nNOTICEHUB_EVENT_CALL_LIMIT=0\n"
+            "NOTICEHUB_EVENT_CACHE_SECONDS=0\nNOTICEHUB_EVENT_COST_ENABLED=1\n",
+            {"NOTICEHUB_EVENT_COST_ENABLED": "0"},
+        )["event_cost_enabled"]
+        self.assertEqual(item["value"], "关闭")
+        self.assertEqual(item["source"], "env")
+        self.assertEqual(item["shadowed"], {"value": "1", "source": "dotenv"})
+
+    def test_event_cost_defaults(self) -> None:
+        item = _by_key(audit_config(Settings()))["event_cost_enabled"]
+        self.assertEqual(item["value"], "每 3600 秒最多 60 次传输，缓存 600 秒")
+
+    def test_daily_copy_env(self) -> None:
+        with mock.patch.dict(os.environ, {}, clear=True):
+            item = self._audit("QQ_DIGEST_DAILY_COPY_ENABLED=yes\n")["daily_copy_enabled"]
+        self.assertEqual(item["value"], "开启")
+        self.assertEqual(item["source"], "dotenv")
+        self.assertEqual(_by_key(audit_config(Settings()))["daily_copy_enabled"]["value"], "关闭")
+
+    def test_all_fourteen_keys(self) -> None:
         keys = [item["key"] for item in audit_config(Settings())]
         self.assertEqual(
             keys,
@@ -116,8 +137,68 @@ class AuditSourceTests(unittest.TestCase):
                 "update_channel",
                 "llm_model",
                 "attachments_enabled",
+                "pipeline_events",
+                "decision_trace_switch",
+                "event_cost_enabled",
+                "daily_copy_enabled",
             ],
         )
+
+
+class AuditPipelineItemsTests(unittest.TestCase):
+    """处理线事件表与决策溯源开关两项体检：只读探库，缺什么如实报什么。"""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        with mock.patch.dict(os.environ, {}, clear=False):
+            for key in ("QQ_DIGEST_DATA_DIR", "NOTICEHUB_DATA_DIR"):
+                os.environ.pop(key, None)
+            self.settings = Settings.from_env(env_file=self.root / ".env")
+        self.settings.data_dir = self.root / "data"
+
+    def _items(self) -> dict[str, dict]:
+        return _by_key(audit_config(self.settings))
+
+    def test_no_database_reports_unset_with_reason(self) -> None:
+        item = self._items()["pipeline_events"]
+        self.assertEqual(item["value"], UNSET)
+        self.assertEqual(item["source"], "unset")
+        self.assertTrue(item["note"])
+
+    def test_store_created_database_reports_set(self) -> None:
+        Store(self.settings.data_dir / "digest.sqlite3")
+        item = self._items()["pipeline_events"]
+        self.assertEqual(item["value"], SET)
+        self.assertEqual(item["source"], "auto")
+
+    def test_legacy_database_without_table_reports_unset(self) -> None:
+        import sqlite3
+
+        (self.settings.data_dir).mkdir(parents=True, exist_ok=True)
+        path = self.settings.data_dir / "digest.sqlite3"
+        connection = sqlite3.connect(path)
+        connection.execute("CREATE TABLE messages (msg_id TEXT)")
+        connection.commit()
+        connection.close()
+        item = self._items()["pipeline_events"]
+        self.assertEqual(item["value"], UNSET)
+        self.assertIn("补上", item["note"])
+
+    def test_unreadable_database_reports_unknown_not_default(self) -> None:
+        (self.settings.data_dir).mkdir(parents=True, exist_ok=True)
+        path = self.settings.data_dir / "digest.sqlite3"
+        path.write_bytes(b"this is not a sqlite database at all")
+        item = self._items()["pipeline_events"]
+        self.assertEqual(item["source"], "unknown")
+        self.assertIn("读不出来", item["note"])
+
+    def test_decision_trace_switch_is_honestly_absent(self) -> None:
+        item = self._items()["decision_trace_switch"]
+        self.assertEqual(item["value"], "未实现开关")
+        self.assertEqual(item["source"], "unset")
+        self.assertTrue(item["note"])
 
 
 class AuditSecretTests(unittest.TestCase):
@@ -149,7 +230,7 @@ class AuditSideEffectTests(unittest.TestCase):
                 mock.patch.object(subprocess, "run", side_effect=AssertionError("不许起子进程")) as run, \
                 mock.patch.object(subprocess, "check_output", side_effect=AssertionError("不许起子进程")) as check:
             items = audit_config(Settings())
-        self.assertEqual(len(items), 10)
+        self.assertEqual(len(items), 14)
         self.assertEqual(popen.call_count + run.call_count + check.call_count, 0)
 
 
@@ -226,7 +307,7 @@ class AuditRouteTests(unittest.TestCase):
         with urllib.request.urlopen(request, timeout=10) as response:
             return json.loads(response.read().decode("utf-8"))
 
-    def test_returns_ten_items_in_fixed_order_with_token(self) -> None:
+    def test_audit_order_with_token(self) -> None:
         body = self._get(self.TOKEN)
         self.assertIs(body["ok"], True)
         self.assertEqual(
@@ -242,6 +323,10 @@ class AuditRouteTests(unittest.TestCase):
                 "update_channel",
                 "llm_model",
                 "attachments_enabled",
+                "pipeline_events",
+                "decision_trace_switch",
+                "event_cost_enabled",
+                "daily_copy_enabled",
             ],
         )
 
@@ -264,7 +349,7 @@ class AuditRouteTests(unittest.TestCase):
                 mock.patch.object(subprocess, "run", side_effect=boom) as run, \
                 mock.patch.object(subprocess, "check_output", side_effect=boom) as check:
             body = self._get(self.TOKEN)
-        self.assertEqual(len(body["items"]), 10)
+        self.assertEqual(len(body["items"]), 14)
         self.assertEqual(popen.call_count + run.call_count + check.call_count, 0)
 
 
