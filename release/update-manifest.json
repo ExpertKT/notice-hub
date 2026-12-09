@@ -8,8 +8,8 @@
       "notes": "入站多了一道闸门：纯表情、只有占位符、同一来源同群近期重复的相同正文直接拦下，不进分析也不推送；抽取结果按原有置信度、时间、地点、事项长度合成 0 到 1 的分值，默认门槛 0.75，不到分的不进待办；模糊时间与跨表述归并折进同一次批级请求；收件箱可按消息编号查判定步骤；配置体检多了闸门过滤率、通知占比、每千条模型调用数三项指标；模型调用带缓存与额度，超限退回规则结果。升级不用重新配置，data 与 .env 都会保留。",
       "published_at": "2026-12-09T11:00:00+08:00",
       "asset_name": "QQ-Notice-Hub.zip",
-      "size": 106157134,
-      "sha256": "beb8ed30ce36b6acae997fe11ecaf064c3bd35203caa431e850c230b31eece60",
+      "size": 71017405,
+      "sha256": "efbc18455f1aa1edc4c85fc39998f1bad1956cfd8f2a8745bf094ba46bddbfcf",
       "download_url": "https://gitee.com/ExpertKT/notice-hub-mirror/releases/download/v1.2.0/QQ-Notice-Hub.zip"
     },
     {
@@ -71,6 +71,6 @@
   "signature": {
     "alg": "RS256",
     "key_id": "nh-2026-1",
-    "value": "K5Rs0ZfIKufHEJ8P3sh8pBYKeLHMwXayMpPVYyAC1pkSlT0Rr7SdD4tuiWD4gkrAIR4dLJ-QtIlvLf-_rFJDnvHO_C6-nFSth1wBWmAoaIJps_jB5qk1FKpF4xCxJ7vMqhGnRi5j_LXqbnQtbO0vvgB2MoYeryE4MCtw81y8LyU2VITfjB6mYrtTS0Hv4XKYMOiMoXoen7Tooj8-uepoZtl9bVCHdhV5pIpRKb1xhDPLI6ZMZaIQaxL1SsqgzWk5fxwXJt4MMcTQHXDP_cAe7h6Zvj6BGiGN29O0BC-323sqlWak2yenTU6_Y4GmnhL0WSzqRnt70arg_HnmY6zF64hsZ7dpmQOKg9twuvMs1k7JV8heuvystiK_u2rr9ZIaM-FqxsS-01GOq9GWDrITx4q3DVw1Qz-liGHosIwSp_MMqnyoTvPhgPB_43Pcd37s1R7DCsfaXjP954HEz3XrYxEpPYTKBo1ypH-byIURDTvL7YpWumXXRHEalSm_IPWO"
+    "value": "a8Q_u0aIUxmOIiw_sdLGpkGWg_uqWqw99En5LIijYPDpzG4aq5gxzrQPI0xFNlybTPrN9ZJHtPvW1Hjw0Ldkja0njtqFcfSnmpnEZ9qNqBvfGmB7HCvv-rjDt2XQbMPyQrQa1YfEDaeMwpVO7d_yFi551vF1ErUAKGq3YWoRutAIqtzTURu2sdrYT6nwUIBRGjm0gzW6-dkKOsyzoHv2Yi591Dca0L6BejNLQf-Y64pT9FNct1f_9vkNL9ToMj3tsceCFypjN-x3UcSC5cVqLg4rnYNkj3CuChafMBPeoz-uP1JB9sYWYANvrK-o0uKsVq8vTkFzjJsSPp-cLmOsoWeUzuC5mriOkDN3aLKg2QvlONoTbZjADN0t0nOHdzGAEZlHg5GnAoc8bxhM9oON_ZBd-o1mxojDDMMBoiQMfcEDVmRYNRT6J6fXietCHBskwk2naJAzWL-5DXj1v6WgbPiTDgcUGHMjXfAxoNQhVRleVyjtkTi7LR1p-kTkGda1"
   }
 }
